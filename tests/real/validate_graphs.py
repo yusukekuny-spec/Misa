@@ -52,6 +52,16 @@ for fam, t, variants in (("qwen_image_edit_2511", L.QWEN, ({"steps": "4", "cfg":
                           loras=[("style.safetensors", 1.0), ("angles.safetensors", 0.8)])
         graphs[fam + "+refs" + ("+cfg1" if ov else "")] = g
 A.RT.overrides = {}
+# the 3D graph (TRELLIS.2): every switch Misa's plan and memory ladder can flip
+L.write_3d_set(os.path.join(root, "models"))
+m3, miss3 = A.models_3d(A.Settings())
+assert not miss3, miss3
+for res in (512, 1024, 1536, 2048):
+    for tex, bake, rbg in ((True, True, True), (True, False, True), (False, False, True), (True, True, False)):
+        p3 = {"res": res, "texture": tex, "texture_size": 1024 if res == 512 else 2048, "faces": 20000, "bake": bake,
+              "remove_bg": rbg, "remesh": 768 if res >= 1024 else 512, "notes": []}
+        graphs[f"3d-{res}" + ("" if tex else "-notex") + ("" if bake or not tex else "-nobake") + ("" if rbg else "-alpha")] = \
+            A.build_graph3d(m3, p3, "misa-init-test.png", 1, prefix="misa-3d/test")
 L.write_st(os.path.join(root, "models", "upscale_models", "RealESRGAN_x4plus.safetensors"), {"model.0.weight": ("F32", [64, 3, 3, 3])})
 os.makedirs(os.path.join(root, "inputs"), exist_ok=True)
 A.png_write(os.path.join(root, "inputs", "misa-init-test.png"), 64, 64, bytes(range(192)) * 64)

@@ -61,6 +61,26 @@ QWEN3_4B = {"model.embed_tokens.weight": ("BF16", [151936, 2560])}
 QWEN25VL = {"model.embed_tokens.weight": ("BF16", [152064, 3584])}
 VAE16 = {"decoder.conv_in.weight": ("F32", [512, 16, 3, 3])}
 VAE4 = {"decoder.conv_in.weight": ("F32", [512, 4, 3, 3])}
+TRELLIS2 = {"img2shape.t_embedder.mlp.0.weight": ("BF16", [1536, 256]),
+            "shape2txt.t_embedder.mlp.0.weight": ("BF16", [1536, 256])}
+TRELLIS2_INT8 = dict(TRELLIS2, **{"img2shape.blocks.0.attn.qkv.weight": ("I8", [4608, 1536])})
+PIXAL3D = dict(TRELLIS2, **{"img2shape.blocks.0.cross_attn.proj_linear.weight": ("BF16", [1536, 1536])})
+SHAPE_VAE = {"shape_dec.blocks.1.16.to_subdiv.weight": ("BF16", [8, 64])}
+TEXTURE_VAE = {"txt_dec.blocks.3.4.conv2.weight": ("BF16", [64, 64, 3])}
+DINO3 = {"layer.23.attention.o_proj.bias": ("F32", [1024])}
+BIREFNET = {"bb.layers.1.blocks.0.attn.relative_position_index": ("I64", [144, 144])}
+SET_3D = (("diffusion_models", "trellis_2_int8_convrot.safetensors", TRELLIS2_INT8),
+          ("vae", "trellis_2_shape_vae_bf16.safetensors", SHAPE_VAE),
+          ("vae", "trellis_2_texture_vae_bf16.safetensors", TEXTURE_VAE),
+          ("clip_vision", "dino_v3_L_naf_fp32.safetensors", DINO3),
+          ("background_removal", "birefnet.safetensors", BIREFNET))
+
+
+def write_3d_set(models_dir):
+    """The five TRELLIS.2 files (tiny, with the header keys Misa detects them by)."""
+    return [write_st(os.path.join(models_dir, f, n), t) for f, n, t in SET_3D]
+
+
 LORA = {"lora_unet_down_blocks_0_attentions_0_proj_in.lora_down.weight": ("F16", [8, 320])}
 
 
@@ -74,6 +94,7 @@ def make_root(tmp, misa=None, with_engine=True, flags=None):
         os.makedirs(os.path.join(comfy, "comfy"), exist_ok=True)
         os.makedirs(os.path.join(comfy, "custom_nodes"), exist_ok=True)
         shutil.copy2(os.path.join(FAKE, "fake_comfy.py"), os.path.join(comfy, "main.py"))
+        shutil.copy2(os.path.join(FAKE, "glb_tools.py"), os.path.join(comfy, "glb_tools.py"))
         with open(os.path.join(comfy, "comfyui_version.py"), "w") as f:
             f.write('__version__ = "0.99.0"\n')
         open(os.path.join(comfy, "requirements.txt"), "w").close()

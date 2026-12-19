@@ -8,11 +8,18 @@ Behaviour can be changed with mode.json next to this file:
   {"black_unless_fp32": true}        pictures are black unless ComfyUI was started with --fp32-vae
   {"slow": 0.5}                      seconds per sampling step
   {"missing_nodes": ["X"]}           /object_info/X answers {}
+3D jobs (graphs with SaveGLB) write a small valid textured GLB (glb_tools.py) and answer under "3d". Modes:
+  {"oom_3d_upsample": true}          3D jobs with an upsample stage (resolution 1024+) run out of memory
+  {"oom_3d_texture_over": 1024}      3D jobs whose texture bake is larger than this run out of memory
+  {"hipblas_unless_off": true}       3D jobs fail with HIPBLAS_STATUS_INVALID_VALUE unless TORCH_BLAS_PREFER_HIPBLASLT=0
+  {"int8_fails": true}               3D jobs with an INT8 TRELLIS.2 file fail like an unsupported convrot kernel
+  {"glb_cut": true}                  the GLB written is cut short (broken)
 """
 import json, os, struct, sys, threading, time, uuid, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 argv = sys.argv[1:]
 mode = {}
 try:
@@ -62,7 +69,44 @@ def png(path, w, h, value):
         f.write(data)
 
 
+def fail(pid, node_type, msg):
+    print(msg, flush=True)
+    HISTORY[pid] = {"status": {"status_str": "error", "completed": False, "messages": [
+        ["execution_error", {"node_type": node_type, "exception_message": msg}]]}, "outputs": {}}
+
+
+def run_job_3d(pid, graph):
+    import glb_tools
+    cls = {n.get("class_type"): n.get("inputs", {}) for n in graph.values()}
+    for i in range(1, 5):
+        print(f"{i * 25:3d}%|####| {i}/4 [00:01<00:00]", flush=True)
+        time.sleep(float(mode.get("slow", 0.02)))
+    if mode.get("hipblas_unless_off") and os.environ.get("TORCH_BLAS_PREFER_HIPBLASLT") != "0":
+        return fail(pid, "KSampler", "RuntimeError: CUDA error: HIPBLAS_STATUS_INVALID_VALUE when calling hipblasLtMatmul")
+    if mode.get("int8_fails") and "int8" in str(cls.get("UNETLoader", {}).get("unet_name", "")):
+        return fail(pid, "KSampler", "RuntimeError: convrot int8 matmul not supported on this device")
+    if mode.get("oom_3d_upsample") and "Trellis2UpsampleStage" in cls:
+        return fail(pid, "KSampler", "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 6.00 GiB")
+    bake = cls.get("BakeTextureFromVoxel", {}).get("resolution") or cls.get("UnwrapMesh", {}).get("resolution") or 0
+    if mode.get("oom_3d_texture_over") and int(bake or 0) > int(mode["oom_3d_texture_over"]):
+        return fail(pid, "BakeTextureFromVoxel", "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 1.50 GiB")
+    prefix = cls["SaveGLB"].get("filename_prefix", "mesh/ComfyUI")
+    sub = os.path.dirname(prefix)
+    os.makedirs(os.path.join(OUT, sub), exist_ok=True)
+    with LOCK:
+        COUNTER[0] += 1
+        name = f"{os.path.basename(prefix)}_{COUNTER[0]:05d}_.glb"
+    glb_tools.make_glb(os.path.join(OUT, sub, name), size=(0.5, 0.8, 0.3), min_y=-0.4, textured="ApplyTextureToMesh" in cls,
+                       truncate=40 if mode.get("glb_cut") else 0)
+    with open(os.path.join(HERE, "last_3d_graph.json"), "w") as f:
+        json.dump(graph, f)
+    HISTORY[pid] = {"status": {"status_str": "success", "completed": True, "messages": []},
+                    "outputs": {"40": {"3d": [{"filename": name, "subfolder": sub, "type": "output"}]}}}
+
+
 def run_job(pid, graph):
+    if any(n.get("class_type") == "SaveGLB" for n in graph.values()):
+        return run_job_3d(pid, graph)
     steps, w, h, prefix = 4, 64, 64, "ComfyUI"
     for n in graph.values():
         ins = n.get("inputs", {})

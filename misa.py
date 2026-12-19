@@ -21,13 +21,16 @@ Usage:  python misa.py              -> interactive menu
         python misa.py --scan       -> print hardware + plan and exit
 """
 
+import array
 import atexit
 import contextlib
 import errno
+import filecmp
 import glob
 import hashlib
 import http.client
 import json
+import math
 import os
 import platform
 import random
@@ -101,6 +104,9 @@ class Paths:
         "versions": lambda p: os.path.join(p.root, "versions"),      # snapshots of misa.py for rollback
         "perf_f": lambda p: os.path.join(p.data, "perf.json"),
         "history_f": lambda p: os.path.join(p.data, "history.jsonl"),
+        "assets": lambda p: os.path.join(p.root, "assets"),          # one folder per 3D asset (yours: never deleted)
+        "tool_home": lambda p: os.path.join(p.data, "tool-home"),    # Blender/Godot settings and caches
+        "godot_check": lambda p: os.path.join(p.data, "godot-check"),  # scratch project for the import check
     }
 
     def __init__(self, root):
@@ -185,6 +191,22 @@ DEFAULT_SETTINGS = {
     "wizard_fp": "",
     "keep_server": "auto",        # auto | keep | stop: what happens to ComfyUI when the GUI (menu 2) closes
     "date_folders": True,         # pictures go into outputs/<yyyy-mm-dd>/ (off = straight into outputs/)
+    # --- 3D (picture -> TRELLIS.2 -> Blender -> GLB for Godot)
+    "model_3d": "",               # TRELLIS.2 diffusion model under models/ (blank = the INT8 file, else any)
+    "res3d": "auto",              # auto | 512 | 1024 | 1536 | 2048   (TRELLIS.2 voxel resolution: detail vs memory)
+    "faces_3d": 20000,            # triangle budget of the game model (ComfyUI decimates to it; Blender checks it)
+    "texture_3d": True,           # PBR textures (off = shape only, much faster)
+    "texture_size_3d": "auto",    # auto | 512 | 1024 | 2048 | 4096
+    "bake_3d": True,              # also bake normal + ambient-occlusion maps from the dense mesh
+    "remove_bg_3d": True,         # cut the object out of its background (BiRefNet); off = use the picture's transparency
+    "size_m": "1.0",              # size of the game model in metres (its longest side, or its height)
+    "size_axis_3d": "longest",    # longest | height
+    "previews_3d": True,          # render preview pictures in Blender
+    "blender": "auto",            # auto = Misa's own portable Blender in bin/blender, or the path of a Blender program
+    "godot": "auto",              # auto = Misa's own portable Godot in bin/godot, or the path of a Godot program
+    "godot_project": "",          # your Godot project folder (the one with project.godot)
+    "godot_folder": "assets/misa",  # where assets go inside the project
+    "hipblaslt": "auto",          # auto | off   (off = TORCH_BLAS_PREFER_HIPBLASLT=0, a fix for some RDNA3 errors)
 }
 
 SETTING_CHOICES = {
@@ -200,6 +222,10 @@ SETTING_CHOICES = {
     "python": ("auto", "portable", "system"),
     "torch_channel": ("stable", "nightly"),
     "keep_server": ("auto", "keep", "stop"),
+    "res3d": ("auto", "512", "1024", "1536", "2048"),
+    "texture_size_3d": ("auto", "512", "1024", "2048", "4096"),
+    "size_axis_3d": ("longest", "height"),
+    "hipblaslt": ("auto", "off"),
 }
 SETTING_AUTO_OR_NUMBER = frozenset({"reserve_vram_gb", "width", "height", "steps", "cfg"})
 SETTING_PORTS = frozenset({"port"})
@@ -216,6 +242,15 @@ def setting_problem(key, value):
     if key == "batch":
         ok_ = isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 16
         return None if ok_ else "must be a whole number 1-16"
+    if key == "faces_3d":
+        ok_ = isinstance(value, int) and not isinstance(value, bool) and 500 <= value <= 2_000_000
+        return None if ok_ else "must be a whole number 500-2000000"
+    if key == "size_m":
+        ok_ = isinstance(value, str) and re.fullmatch(r"[0-9]+(\.[0-9]+)?", value.strip()) and 0.01 <= float(value) <= 1000
+        return None if ok_ else "must be a size in metres, 0.01-1000"
+    if key == "godot_folder":
+        ok_ = isinstance(value, str) and value.strip() and ".." not in value.replace("\\", "/").split("/") and not os.path.isabs(value)
+        return None if ok_ else "must be a folder inside the project, such as assets/misa"
     if isinstance(default, int):
         return None if isinstance(value, int) and not isinstance(value, bool) else "must be a whole number"
     if key in SETTING_CHOICES:
@@ -458,7 +493,7 @@ def save_json(path, data):
 
 def ensure_dirs():
     for d in (PATHS.bin, PATHS.models, PATHS.outputs, PATHS.inputs, PATHS.workflows, PATHS.conf, PATHS.data,
-              PATHS.logs):
+              PATHS.logs, PATHS.assets):
         os.makedirs(d, exist_ok=True)
     for sub in MODEL_DIRS:
         os.makedirs(os.path.join(PATHS.models, sub), exist_ok=True)
@@ -1208,6 +1243,8 @@ def list_models():
             mi = model_info(p)
             if mi.get("role") in ("lora",) or (mi.get("role") and not mi.get("family")):
                 continue
+            if not mi.get("family") and p.lower().endswith(".safetensors") and info_3d(p).get("role"):
+                continue                       # a 3D model (TRELLIS.2), not a picture model
             out.append(p)
     return out
 
@@ -1541,7 +1578,10 @@ def download(url, dest, digest=None, limit=MAX_DOWNLOAD, ask_unverified=True, qu
     """Download url to dest with a progress bar; verify SHA256 when a 'sha256:<hex>' digest is given.
     A mismatch always aborts; a missing digest asks before keeping the file. A cut download keeps dest.part and
     the next call continues it (HTTP Range) instead of starting again."""
-    h = hashlib.sha256()
+    algo = (digest or "").split(":", 1)[0].lower() if ":" in (digest or "") else "sha256"
+    if algo not in ("sha256", "sha512"):
+        raise ValueError(f"unknown checksum type {algo}")
+    h = hashlib.new(algo)
     part = dest + ".part"
     have = os.path.getsize(part) if os.path.isfile(part) else 0
     try:
@@ -1618,9 +1658,9 @@ def download(url, dest, digest=None, limit=MAX_DOWNLOAD, ask_unverified=True, qu
     if want:
         if h.hexdigest() != want:
             os.remove(part)
-            raise RuntimeError("SHA256 mismatch - download discarded (corrupt or tampered).")
+            raise RuntimeError(f"{algo.upper()} mismatch - download discarded (corrupt or tampered).")
         if not quiet:
-            ok("SHA256 verified.")
+            ok(f"{algo.upper()} verified.")
     elif ask_unverified:
         warn("No checksum is published for this file, so it cannot be verified.")
         if not yes("Keep the unverified file anyway?", False):
@@ -2199,7 +2239,7 @@ def node_requirements(py, settings):
                                     r"(conflict|ResolutionImpossible).*\btorch", tail_, re.I | re.S)
             warn(f"The packages of custom node {d} did not install"
                  + (": it asks for a different PyTorch than the one built for your card, which Misa keeps. The node "
-                    "may not work; switch it off in menu 6 if ComfyUI complains." if torch_clash else
+                    "may not work; switch it off in menu 8 -> Custom nodes if ComfyUI complains." if torch_clash else
                     " (see logs/install.log)."))
 
 
@@ -2486,6 +2526,8 @@ def server_status(settings):
 def server_env(settings, hw):
     env = engine_env(settings, hw)
     env["MISA_OWNER"] = PATHS.root
+    if settings.get("hipblaslt") == "off":
+        env["TORCH_BLAS_PREFER_HIPBLASLT"] = "0"
     return env
 
 
@@ -2516,7 +2558,8 @@ def start_server_background(settings, hw, plan, port=None):
 def server_sig(settings, plan):
     """What the server was started with: a different signature means a restart is needed."""
     return hashlib.sha256(json.dumps([plan["launch"], settings.get("offline"), settings.get("custom_nodes"),
-                                      settings.get("manager"), settings.get("host"), comfy_version()]).encode()).hexdigest()[:16]
+                                      settings.get("manager"), settings.get("host"), comfy_version(),
+                                      settings.get("hipblaslt")]).encode()).hexdigest()[:16]
 
 
 def log_since_start():
@@ -2618,6 +2661,11 @@ FAILURES = (   # (kind, pattern, plain message)
      "the graphics card stopped with a fault (on AMD often a wrong HSA override or a too-old kernel/firmware)"),
     ("port", r"address already in use|Errno 98|Errno 48|only one usage of each socket address",
      "the port is already used by another program"),
+    ("hipblas", r"HIPBLAS_STATUS_INVALID_VALUE|HIPBLAS_STATUS_NOT_SUPPORTED|hipblasLt.*(?:error|fail)",
+     "AMD's hipBLASLt maths library refused an operation (known on some RDNA3 setups)"),
+    ("int8", r"convrot[^\n]*(?:not supported|unsupported|failed|error)|No module named 'triton'|"
+             r"int8[^\n]*(?:not (?:implemented|supported)|unsupported)",
+     "the INT8 model weights need maths this card or PyTorch build does not have"),
     ("module", r"ModuleNotFoundError: No module named|ImportError: cannot import name|"
                r"Please install the missing dependencies|not installed properly|requirements are missing",
      "a Python package ComfyUI needs is missing or too old"),
@@ -3425,12 +3473,20 @@ def prepare_model(settings, hw, mi=None, quiet=False):
     return mi, comps
 
 
-def remember_fix(settings, key, value, why):
-    """A setting Misa changed by itself after a failure: saved for this model and said once, plainly."""
+def remember_fix(settings, key, value, why, scope="model"):
+    """A setting Misa changed by itself after a failure: saved (for this picture model, or for 3D on this PC) and
+    said once, plainly."""
     settings[key] = value
     save_settings(settings)
+    label = next((lab for lab, k, _ in SETTING_ROWS if k == key), key)
+    if scope == "3d":
+        st = load_state()
+        st.setdefault("fixes_3d", {})[key] = {"value": value, "why": why, "time": time.strftime("%Y-%m-%d %H:%M")}
+        save_state(st)
+        warn(f"Adjusted for 3D on this PC: {label} = {_fmt(value)} ({why}). Manual Settings can change it back.")
+        return
     remember_profile(settings, fix=(key, value, why))
-    warn(f"Adjusted for this model: {key} = {value} ({why}). Manual Settings can change it back.")
+    warn(f"Adjusted for this model: {label} = {_fmt(value)} ({why}). Manual Settings can change it back.")
 
 
 def active_fixes(settings):
@@ -3573,6 +3629,1568 @@ def memory_fallback(settings, plan, tried):
                 settings["height"] = str(_round8(g["height"] * 0.75))
             return key, value, why
     return None
+
+
+# --------------------------------------------------------------------------
+# 3D models: TRELLIS.2 through ComfyUI's own nodes (no custom nodes, no CUDA-only extensions)
+# --------------------------------------------------------------------------
+MIN_COMFY_3D = (0, 34, 0)          # first ComfyUI release with native TRELLIS.2 / Pixal3D nodes
+
+# (role, folders it may live in, header keys that identify it (any of them, matched as a name suffix), plain label)
+ROLES_3D = (
+    ("trellis2", ("diffusion_models", "unet"), ("img2shape.t_embedder.mlp.0.weight",), "TRELLIS.2 diffusion model"),
+    ("shape_vae", ("vae",), ("shape_dec.blocks.1.16.to_subdiv.weight",), "TRELLIS.2 shape VAE"),
+    ("texture_vae", ("vae",), ("txt_dec.blocks.3.4.conv2.weight",), "TRELLIS.2 texture VAE"),
+    ("dino", ("clip_vision",), ("layer.23.attention.o_proj.bias",), "DINOv3 image encoder (clip_vision)"),
+    ("bg_removal", ("background_removal",), ("bb.layers.1.blocks.0.attn.relative_position_index",
+                                             "decoder.pyramid_necks.0.weight"), "background removal (BiRefNet)"),
+)
+ROLE_LABEL_3D = {r: lab for r, _, _, lab in ROLES_3D}
+
+
+def _has_key(keys, suffix):
+    return any(k == suffix or k.endswith("." + suffix) for k in keys)
+
+
+def info_3d(path):
+    """What a file is for the 3D pipeline: {'role', 'int8', 'pixal3d', 'texture', 'error'} from its header only."""
+    try:
+        st = os.stat(path)
+    except OSError as e:
+        return {"path": path, "error": f"cannot read it ({e.strerror or e})"}
+    ck = ("3d", path, st.st_size, int(st.st_mtime))
+    if ck in RT.model_cache:
+        return RT.model_cache[ck]
+    out = {"path": path, "name": os.path.basename(path), "mb": st.st_size / 2**20}
+    try:
+        hdr = read_safetensors_header(path)
+    except (ValueError, OSError) as e:
+        out["error"] = str(e)
+        RT.model_cache[ck] = out
+        return out
+    keys = [k for k in hdr if k != "__metadata__"]
+    folder = comfy_folder(path)
+    for role, folders, ids, _ in ROLES_3D:
+        if folder in folders and any(_has_key(keys, s) for s in ids):
+            out["role"] = role
+            break
+    if out.get("role") == "trellis2":
+        out["pixal3d"] = _has_key(keys, "img2shape.blocks.0.cross_attn.proj_linear.weight")
+        out["texture"] = _has_key(keys, "shape2txt.t_embedder.mlp.0.weight")
+        out["int8"] = any(isinstance(v, dict) and v.get("dtype") in ("I8", "U8") for k, v in hdr.items()
+                          if k != "__metadata__") or "int8" in out["name"].lower()
+    RT.model_cache[ck] = out
+    return out
+
+
+def scan_3d():
+    """Every usable file per role: {role: [info, ...]} (TRELLIS.2 files that are Pixal3D or shape-only are left out)."""
+    found = {}
+    seen = set()
+    for _, folders, _, _ in ROLES_3D:
+        for sub in folders:
+            if sub in seen:
+                continue
+            seen.add(sub)
+            for p in _walk_models(sub):
+                if not p.lower().endswith(".safetensors"):
+                    continue
+                mi = info_3d(p)
+                r = mi.get("role")
+                if not r or mi.get("error") or (r == "trellis2" and (mi.get("pixal3d") or not mi.get("texture"))):
+                    continue
+                found.setdefault(r, []).append(mi)
+    return found
+
+
+def models_3d(settings):
+    """(chosen {role: info}, missing roles) for the current settings. The TRELLIS.2 file is the one set in Manual
+    Settings, else the INT8 one (smaller, the ComfyUI template's choice), else any."""
+    found = scan_3d()
+    chosen = {}
+    want = settings.get("model_3d")
+    for role, items in found.items():
+        items = sorted(items, key=lambda m: m["name"])
+        if role == "trellis2":
+            pick = next((m for m in items if want and os.path.abspath(os.path.join(PATHS.root, want)) == os.path.abspath(m["path"])), None)
+            pick = pick or next((m for m in items if m.get("int8")), None) or items[0]
+        elif role == "bg_removal":
+            pick = next((m for m in items if m["name"] == "birefnet.safetensors"), items[0])
+        else:
+            pick = items[0]
+        chosen[role] = pick
+    needed = [r for r, _, _, _ in ROLES_3D if r != "bg_removal" or settings.get("remove_bg_3d")]
+    return chosen, [r for r in needed if r not in chosen]
+
+
+def comfy_version_tuple():
+    v = comfy_version()
+    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", v or "")
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def compute_plan3d(settings, hw, plan):
+    """The 3D job's values from settings + the card: resolution, texture size, triangle budget. Pure function.
+    Hand-set values win; RT.overrides (command line) win over both."""
+    if RT.overrides:
+        settings = dict(settings, **RT.overrides)
+    free = plan.get("free_mb") or 0
+    cpu = plan.get("vram_mode") == "cpu"
+    notes = []
+    res = settings.get("res3d")
+    if res == "auto":
+        # 1024 is TRELLIS.2's sweet spot (community runs on a 24 GB Radeon: about 90 s); 1536 is the template's
+        # maximum and Tune's job to prove; small cards and the CPU start at 512
+        res = 512 if cpu or (free and free < 14000) else 1024
+        if res == 512 and not cpu:
+            notes.append(f"3D resolution 512 (the card has {human_mb(free)} free; 1024 wants about 14 GB)")
+    res = int(res)
+    tex = settings.get("texture_size_3d")
+    if tex == "auto":
+        tex = 1024 if cpu or (free and free < 10000) else 2048
+    tex = int(tex)
+    texture = bool(settings.get("texture_3d"))
+    faces = int(settings.get("faces_3d"))
+    return {"res": res, "texture": texture, "texture_size": tex, "faces": faces,
+            "bake": bool(settings.get("bake_3d")) and texture, "remove_bg": bool(settings.get("remove_bg_3d")),
+            "remesh": 768 if res >= 1024 else 512, "notes": notes}
+
+
+def build_graph3d(models, p3, image, seed, prefix="misa-3d/asset"):
+    """ComfyUI API graph for picture -> textured mesh -> GLB, following ComfyUI's own TRELLIS.2 template
+    (3d_pixal3d_trellis2_image_to_model, TRELLIS.2 branch): structure -> shape (-> upsample) -> texture, then
+    remesh, decimate to the triangle budget, UV unwrap, bake PBR + normal + AO maps from the dense mesh, save GLB."""
+    n = {}
+
+    def add(nid, cls, **inputs):
+        n[str(nid)] = {"class_type": cls, "inputs": inputs}
+        return str(nid)
+
+    name = lambda role: comfy_name(models[role]["path"])
+    add(1, "LoadImage", image=image)
+    if p3["remove_bg"]:
+        add(2, "LoadBackgroundRemovalModel", bg_removal_name=name("bg_removal"))
+        add(3, "RemoveBackground", bg_removal_model=["2", 0], image=["1", 0])
+        mask = ["3", 0]
+    else:
+        mask = ["1", 1]                       # the picture's own transparency
+    add(4, "ImageCropToMask", images=["1", 0], masks=mask, width=1024, height=1024, pad_factor=1.0, grow_mask=0,
+        background="#000000")
+    add(5, "CLIPVisionLoader", clip_name=name("dino"))
+    add(6, "Trellis2Conditioning", clip_vision_model=["5", 0], image=["4", 0])
+    add(7, "UNETLoader", unet_name=name("trellis2"), weight_dtype="default")
+    # sampling as the template ("to match the original default pipeline behaviour")
+    add(8, "CFGOverride", model=["7", 0], cfg=1.0, start_percent=0.667, end_percent=1.0)
+    add(9, "RescaleCFG", model=["8", 0], multiplier=0.7)
+    add(10, "ModelSamplingSD3", model=["9", 0], shift=5.0)
+    add(11, "EmptyTrellis2LatentStructure", batch_size=1)
+    add(12, "KSampler", model=["10", 0], seed=seed, steps=12, cfg=7.5, sampler_name="euler", scheduler="normal",
+        positive=["6", 0], negative=["6", 1], latent_image=["11", 0], denoise=1.0)
+    add(13, "VAELoader", vae_name=name("shape_vae"))
+    add(14, "VaeDecodeStructureTrellis2", samples=["12", 0], vae=["13", 0], resolution="32")
+    add(15, "Trellis2ShapeStage", positive=["6", 0], negative=["6", 1], voxel=["14", 0])
+    add(16, "CFGOverride", model=["7", 0], cfg=1.0, start_percent=0.769, end_percent=1.0)
+    add(17, "RescaleCFG", model=["16", 0], multiplier=0.5)
+    add(18, "KSampler", model=["17", 0], seed=seed + 1, steps=20, cfg=7.5, sampler_name="euler", scheduler="normal",
+        positive=["15", 0], negative=["15", 1], latent_image=["15", 2], denoise=1.0)
+    shape, cond = ["18", 0], "15"
+    if p3["res"] >= 1024:
+        add(19, "Trellis2UpsampleStage", positive=["15", 0], negative=["15", 1], shape_latent=["18", 0], vae=["13", 0],
+            target_resolution=int(p3["res"]))
+        add(20, "KSampler", model=["17", 0], seed=seed + 2, steps=12, cfg=7.5, sampler_name="euler", scheduler="simple",
+            positive=["19", 0], negative=["19", 1], latent_image=["19", 2], denoise=1.0)
+        shape, cond = ["20", 0], "19"
+    add(21, "VaeDecodeShapeTrellis", samples=shape, vae=["13", 0])
+    add(30, "RemeshMesh", mesh=["21", 0], resolution=int(p3["remesh"]), sign_mode="solid", **{
+        "sign_mode.fill": 20.0, "sign_mode.qef": False}, band=1.0, project_back=0.0, fix_poles=False, smooth_iters=20,
+        drop_small_components=0.01, precluster_max_verts=20000000)
+    add(31, "DecimateMesh", mesh=["30", 0], target_face_count=int(p3["faces"]), placement_mode="midpoint")
+    add(32, "MeshSmoothNormals", mesh=["31", 0], crease_angle=180.0)
+    final = ["32", 0]
+    if p3["texture"]:
+        tex = int(p3["texture_size"])
+        add(22, "Trellis2TextureStage", positive=[cond, 0], negative=[cond, 1], shape_latent=shape)
+        add(23, "KSampler", model=["7", 0], seed=seed + 3, steps=12, cfg=1.0, sampler_name="euler", scheduler="normal",
+            positive=["22", 0], negative=["22", 1], latent_image=["22", 2], denoise=1.0)
+        add(24, "VAELoader", vae_name=name("texture_vae"))
+        add(25, "VaeDecodeTextureTrellis", samples=["23", 0], vae=["24", 0], shape_subdivides=["21", 1])
+        add(33, "UnwrapMesh", mesh=["32", 0], segmenter="pec", resolution=tex, padding=1, weld_distance=0.0002)
+        add(34, "BakeTextureFromVoxel", mesh=["33", 0], voxel_colors=["25", 0], texture_size=tex, reference_mesh=["21", 0])
+        maps = {"base_color": ["34", 0], "metallic": ["34", 1], "roughness": ["34", 2]}
+        if p3["bake"]:
+            add(35, "BakeNormalMapFromMesh", low_poly=["33", 0], high_poly=["30", 0], resolution=tex, cage_distance=0.05,
+                ignore_backfaces=True)
+            add(36, "BakeAmbientOcclusion", low_poly=["33", 0], high_poly=["30", 0], resolution=min(tex, 1024),
+                samples=64, max_distance=0.71, strength=1.0, bias=0.01)
+            maps.update(normal_map=["35", 0], occlusion=["36", 0])
+        add(37, "ApplyTextureToMesh", mesh=["33", 0], **maps)
+        add(38, "MeshSmoothNormals", mesh=["37", 0], crease_angle=180.0)
+        final = ["38", 0]
+    add(40, "SaveGLB", mesh=final, filename_prefix=prefix)
+    return n
+
+
+def saved_files(entry, kind="images"):
+    """Paths of the files a finished prompt saved under Misa's outputs/ ('images' or '3d')."""
+    out = []
+    for node in (entry.get("outputs") or {}).values():
+        for im in node.get(kind) or []:
+            if not isinstance(im, dict) or im.get("type", "output") != "output":
+                continue
+            p = os.path.abspath(os.path.join(PATHS.outputs, im.get("subfolder") or "", im.get("filename") or ""))
+            if os.path.commonpath([p, os.path.abspath(PATHS.outputs)]) == os.path.abspath(PATHS.outputs) and os.path.isfile(p):
+                out.append(p)
+    return out
+
+
+def memory_fallback3d(settings, p3, plan, tried):
+    """Next thing to try after a 3D job ran out of graphics memory, cheapest loss first. Command-line values
+    (--res, --texture-size) are the person's choice and are not changed."""
+    steps = []
+    if p3["res"] > 1024 and "res3d" not in RT.overrides:
+        steps.append(("res3d", "1024", "ran out of memory; 3D resolution 1024"))
+    if plan.get("vram_mode") in ("normal", "high", "gpu_only"):
+        steps.append(("vram_mode", "low", "ran out of memory; ComfyUI low-memory mode"))
+    if p3["res"] > 512 and "res3d" not in RT.overrides:
+        steps.append(("res3d", "512", "ran out of memory; 3D resolution 512"))
+    if p3["texture"] and p3["texture_size"] > 1024 and "texture_size_3d" not in RT.overrides:
+        steps.append(("texture_size_3d", "1024", "ran out of memory; 1024 px textures"))
+    if p3["bake"]:
+        steps.append(("bake_3d", False, "ran out of memory; no normal/AO map bake"))
+    for key, value, why in steps:
+        if (key, str(value)) not in tried:
+            tried.add((key, str(value)))
+            return key, value, why
+    return None
+
+
+def asset_slug(text):
+    s = re.sub(r"[^a-z0-9]+", "_", (text or "").lower()).strip("_")[:40].strip("_")
+    return s or "asset"
+
+
+def new_asset_id(base):
+    base = asset_slug(base)
+    os.makedirs(PATHS.assets, exist_ok=True)
+    for i in range(1, 10000):
+        aid = f"{base}_{i:03d}"
+        if not os.path.exists(os.path.join(PATHS.assets, aid)):
+            return aid
+    raise RuntimeError("too many assets with this name")
+
+
+def list_assets():
+    """[(asset id, qa dict or {})] newest first."""
+    out = []
+    with contextlib.suppress(OSError):
+        for d in os.listdir(PATHS.assets):
+            p = os.path.join(PATHS.assets, d)
+            if os.path.isdir(p) and os.path.isfile(os.path.join(p, "spec.json")):
+                out.append((os.path.getmtime(p), d, load_json(os.path.join(p, "qa.json"), {})))
+    return [(d, q if isinstance(q, dict) else {}) for _, d, q in sorted(out, reverse=True)]
+
+
+def ready_3d(settings):
+    """True when the engine and the 3D models are there; otherwise says what is missing and how to get it."""
+    v = comfy_version_tuple()
+    if not engine_installed():
+        err("ComfyUI is not installed yet: start ./misa.sh once (or ./misa.sh --yes 7).")
+        return False
+    if v and v < MIN_COMFY_3D:
+        err(f"ComfyUI {comfy_version()} is too old for TRELLIS.2 (needs {'.'.join(map(str, MIN_COMFY_3D))} or newer): "
+            "menu 7 (Update) installs the newest release, tested.")
+        return False
+    _, missing = models_3d(settings)
+    if missing:
+        err("The 3D models are not all there. Missing:")
+        for r in missing:
+            print(f"     - {ROLE_LABEL_3D[r]}")
+        print("    Menu 5 -> Download a starter model -> 'TRELLIS.2 3D set' gets all of them (checked with SHA256).")
+        return False
+    return True
+
+
+def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=None):
+    """Picture -> TRELLIS.2 in ComfyUI -> raw GLB -> Blender (clean, scale, previews, .blend) -> game GLB -> Godot
+    import check -> qa.json, all in assets/<id>/. Self-adjusts once per failure kind and remembers the fix.
+    Returns the asset id, or None (the message says why and what to do)."""
+    if not ready_3d(settings):
+        return None
+    models, _ = models_3d(settings)
+    try:
+        image = stage_init_image(picture)
+    except (ValueError, OSError) as e:
+        err(str(e))
+        return None
+    aid = new_asset_id(name or os.path.splitext(os.path.basename(picture))[0])
+    adir = os.path.join(PATHS.assets, aid)
+    for sub in ("reference", "raw", "work", "previews", "exports"):
+        os.makedirs(os.path.join(adir, sub), exist_ok=True)
+    ref = os.path.join(adir, "reference", os.path.basename(picture))
+    shutil.copy2(os.path.expanduser(picture), ref)
+    seed = random.randint(0, 2**31 - 1) if seed is None else int(seed)
+    spec = {"id": aid, "created": time.strftime("%Y-%m-%d %H:%M:%S"), "reference": rel_to_root(ref), "seed": seed,
+            "source": source or {"picture": os.path.basename(picture)},
+            "size_m": to_num(RT.overrides.get("size_m", settings.get("size_m")), 1.0),
+            "triangle_budget": int(RT.overrides.get("faces_3d", settings.get("faces_3d"))),
+            "misa": MISA_VERSION, "comfyui": comfy_version(),
+            "models": {r: m["name"] for r, m in models.items()}}
+    save_json(os.path.join(adir, "spec.json"), spec)
+    info(f"New asset {aid} (seed {seed}).")
+    tried, plan = set(), None
+    while True:
+        plan = plan or compute_plan(settings, hw, None)
+        p3 = compute_plan3d(settings, hw, plan)
+        models, _ = models_3d(settings)
+        port = ensure_server(settings, hw, plan, quiet=quiet)
+        if not port:
+            return None
+        g = build_graph3d(models, p3, image, seed, prefix=f"misa-3d/{aid}")
+        for nt in p3["notes"]:
+            info(nt)
+        info(f"Making the 3D model: TRELLIS.2 at {p3['res']}, "
+             + (f"{p3['texture_size']} px PBR textures" + (" + normal/AO maps" if p3["bake"] else "") if p3["texture"] else "no texture")
+             + f", up to {p3['faces']:,} triangles ...")
+        t0 = time.time()
+        before = log_size()
+        try:
+            with MemSampler(settings, port) as ms:
+                pid = queue_prompt(settings, g, port)
+                entry = wait_result(settings, pid, port, timeout=7200, show=not quiet, since=before)
+            files = saved_files(entry, "3d")
+            if not files:
+                raise RuntimeError("ComfyUI finished but saved no 3D model (see logs/comfyui.log)")
+            break
+        except ComfyError as e:
+            err("ComfyUI refused the 3D job: " + str(e))
+            print("    Menu 10 (Status) lists missing model files; an outdated ComfyUI is updated in menu 7.")
+            return None
+        except RuntimeError as e:
+            kind, msg, _ = classify_failure(str(e) + "\n" + log_since_start()[-3000:])
+            fix = None
+            if kind == "memory":
+                fix = memory_fallback3d(settings, p3, plan, tried)
+            elif kind == "hipblas" and settings.get("hipblaslt") != "off" and ("hipblaslt", "off") not in tried:
+                tried.add(("hipblaslt", "off"))
+                fix = ("hipblaslt", "off", "AMD's hipBLASLt refused an operation (known on RDNA3); use hipBLAS instead")
+            elif kind == "int8" and ("model_3d", "bf16") not in tried:
+                tried.add(("model_3d", "bf16"))
+                bf = next((m for m in scan_3d().get("trellis2", []) if not m.get("int8")), None)
+                if bf:
+                    fix = ("model_3d", rel_to_root(bf["path"]), "the INT8 TRELLIS.2 weights do not run on this card")
+            if fix:
+                key, value, why = fix
+                with contextlib.suppress(ComfyError, *NET_ERRORS):
+                    api(settings, "/free", {"unload_models": True, "free_memory": True}, port=port)
+                remember_fix(settings, key, value, why, scope="3d")
+                plan = None
+                continue
+            err(f"The 3D model failed: {e}")
+            if kind != "unknown":
+                print(f"    ({msg})")
+            if kind == "gpu_fault":
+                print(GPU_FAULT_HELP)
+            elif kind == "int8":
+                print("    Menu 5 -> Download a starter model -> 'TRELLIS.2 full-precision weights' (10 GB) works on every card.")
+            elif kind == "memory":
+                print("    Misa already tried everything it can change" + (f" ({', '.join(sorted(k for k, _ in tried))})" if tried else "")
+                      + ".\n    Next: close other programs that use the graphics card, or set a lower 3D resolution in Manual Settings.")
+            save_json(os.path.join(adir, "qa.json"), {"verdict": "failed", "stage": "generate", "error": clean_text(str(e))[:400]})
+            return None
+    dt = time.time() - t0
+    raw = os.path.join(adir, "raw", f"{aid}_raw.glb")
+    shutil.move(files[0], raw)
+    for extra in files[1:]:
+        with contextlib.suppress(OSError):
+            os.remove(extra)
+    peak = ms.peak_used
+    ok(f"3D model made in {dt:.0f} s" + (f", peak graphics memory {human_mb(peak)}" if peak else "") + ".")
+    spec.update({"generate": {"seconds": round(dt, 1), "res": p3["res"], "texture_size": p3["texture_size"] if p3["texture"] else 0,
+                              "bake": p3["bake"], "faces": p3["faces"], "peak_vram_mb": int(peak) if peak else None,
+                              "gpu": plan.get("gpu")}})
+    save_json(os.path.join(adir, "spec.json"), spec)
+    perf_add({"kind": "3d", "model": models["trellis2"]["name"], "gpu": plan.get("gpu"), "seconds": round(dt, 1),
+              "res": p3["res"], "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+    history_add({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "kind": "3d", "asset": aid, "seed": seed,
+                 "seconds": round(dt, 1), "files": [rel_to_root(raw)]})
+    finish_asset(settings, hw, aid, quiet=quiet)
+    return aid
+
+
+# --------------------------------------------------------------------------
+# GLB reader (stdlib): checks any GLB without Blender or Godot
+# --------------------------------------------------------------------------
+GLB_COMPONENTS = {5120: ("b", 1), 5121: ("B", 1), 5122: ("h", 2), 5123: ("H", 2), 5125: ("I", 4), 5126: ("f", 4)}
+GLB_NCOMP = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT2": 4, "MAT3": 9, "MAT4": 16}
+
+
+def _mat_mul(a, b):
+    return [sum(a[r + 4 * k] * b[k + 4 * cidx] for k in range(4)) for cidx in range(4) for r in range(4)]
+
+
+def _node_matrix(node):
+    """Column-major 4x4 of a glTF node (matrix, or translation * rotation * scale)."""
+    if isinstance(node.get("matrix"), list) and len(node["matrix"]) == 16:
+        return [float(x) for x in node["matrix"]]
+    tx, ty, tz = (node.get("translation") or [0, 0, 0])[:3]
+    x, y, z, w = (node.get("rotation") or [0, 0, 0, 1])[:4]
+    sx, sy, sz = (node.get("scale") or [1, 1, 1])[:3]
+    r = [1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w),
+         2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
+         2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)]
+    return [r[0] * sx, r[1] * sx, r[2] * sx, 0, r[3] * sy, r[4] * sy, r[5] * sy, 0,
+            r[6] * sz, r[7] * sz, r[8] * sz, 0, tx, ty, tz, 1]
+
+
+def _image_size(b):
+    if b[:8] == b"\x89PNG\r\n\x1a\n" and len(b) >= 24:
+        return struct.unpack(">II", b[16:24])
+    if b[:2] == b"\xff\xd8":
+        i = 2
+        while i + 9 < len(b):
+            if b[i] != 0xFF:
+                i += 1
+                continue
+            mk = b[i + 1]
+            if mk in (0xC0, 0xC1, 0xC2):
+                h, w = struct.unpack(">HH", b[i + 5:i + 9])
+                return w, h
+            i += 2 + struct.unpack(">H", b[i + 2:i + 4])[0]
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP" and b[12:16] == b"VP8X" and len(b) >= 30:
+        return 1 + int.from_bytes(b[24:27], "little"), 1 + int.from_bytes(b[27:30], "little")
+    return None
+
+
+def glb_info(path):
+    """Facts and problems of a GLB file: triangles, vertices, materials, textures (with sizes), size in metres
+    (Y up), UVs, normals, broken data (cut file, NaN positions, indices past the vertex list). Stdlib only."""
+    out = {"ok": False, "problems": [], "file": os.path.basename(path)}
+    pr = out["problems"]
+    try:
+        with open(path, "rb") as f:
+            data = f.read(2 * 2**30)
+    except OSError as e:
+        pr.append(f"cannot read it ({e.strerror or e})")
+        return out
+    out["bytes"] = len(data)
+    if len(data) < 20 or data[:4] != b"glTF":
+        pr.append("not a GLB file")
+        return out
+    ver, total = struct.unpack_from("<II", data, 4)
+    if ver != 2:
+        pr.append(f"glTF version {ver} (Godot needs 2)")
+    if total != len(data):
+        pr.append("the file is cut short or has extra bytes (length does not match its header)")
+    off, gl, binb = 12, None, b""
+    while off + 8 <= len(data):
+        clen, ctype = struct.unpack_from("<I4s", data, off)
+        chunk = data[off + 8: off + 8 + clen]
+        if len(chunk) < clen:
+            pr.append("a data block is cut short")
+            break
+        if ctype == b"JSON" and gl is None:
+            try:
+                gl = json.loads(chunk.decode("utf-8").rstrip(" \x00"))
+            except (UnicodeDecodeError, ValueError):
+                pr.append("the JSON part is damaged")
+                return out
+        elif ctype == b"BIN\x00" and not binb:
+            binb = chunk
+        off += 8 + ((clen + 3) & ~3) if clen % 4 else 8 + clen
+    if not isinstance(gl, dict):
+        pr.append("no JSON part")
+        return out
+    out["generator"] = clean_text(str((gl.get("asset") or {}).get("generator", "")))[:80]
+    acc, views = gl.get("accessors") or [], gl.get("bufferViews") or []
+
+    def read_acc(i, limit=50_000_000):
+        a = acc[i]
+        fmt, size = GLB_COMPONENTS[a["componentType"]]
+        nc = GLB_NCOMP[a["type"]]
+        cnt = int(a["count"])
+        if "bufferView" not in a:
+            return array.array(fmt, bytes(size * nc * cnt))
+        bv = views[a["bufferView"]]
+        if bv.get("buffer", 0) != 0:
+            raise ValueError("external buffer")
+        start = int(bv.get("byteOffset", 0)) + int(a.get("byteOffset", 0))
+        stride = int(bv.get("byteStride", 0) or size * nc)
+        end = start + stride * (cnt - 1) + size * nc if cnt else start
+        if end > len(binb) or end > int(bv.get("byteOffset", 0)) + int(bv["byteLength"]):
+            raise ValueError("data past the end of its buffer")
+        if cnt * nc > limit:
+            raise ValueError("too large to check")
+        arr = array.array(fmt)
+        if stride == size * nc:
+            arr.frombytes(binb[start:end])
+        else:
+            for k in range(cnt):
+                arr.frombytes(binb[start + k * stride: start + k * stride + size * nc])
+        if sys.byteorder != "little":
+            arr.byteswap()
+        return arr
+
+    meshes = gl.get("meshes") or []
+    tris = verts = prims = 0
+    has_uv = has_norm = True
+    nan = bad_idx = False
+    mesh_box = {}
+    for mi_, m in enumerate(meshes):
+        lo, hi = [math.inf] * 3, [-math.inf] * 3
+        for p in m.get("primitives") or []:
+            prims += 1
+            attrs = p.get("attributes") or {}
+            if p.get("mode", 4) != 4:
+                pr.append("a part is not made of triangles (points or lines)")
+                continue
+            if "POSITION" not in attrs:
+                pr.append("a part has no vertex positions")
+                continue
+            try:
+                pa = acc[attrs["POSITION"]]
+                n = int(pa["count"])
+                verts += n
+                pos = read_acc(attrs["POSITION"])
+                if any(x != x or x in (math.inf, -math.inf) for x in pos):
+                    nan = True
+                for k in range(3):
+                    vals = pos[k::3]
+                    if vals:
+                        lo[k], hi[k] = min(lo[k], min(vals)), max(hi[k], max(vals))
+                if "indices" in p:
+                    ia = acc[p["indices"]]
+                    tris += int(ia["count"]) // 3
+                    idx = read_acc(p["indices"])
+                    if idx and max(idx) >= n:
+                        bad_idx = True
+                else:
+                    tris += n // 3
+            except (KeyError, IndexError, ValueError, TypeError, struct.error) as e:
+                pr.append(f"a part's data is broken ({e})")
+                continue
+            has_uv = has_uv and "TEXCOORD_0" in attrs
+            has_norm = has_norm and "NORMAL" in attrs
+        if lo[0] <= hi[0]:
+            mesh_box[mi_] = (lo, hi)
+    if nan:
+        pr.append("some vertex positions are not numbers (NaN/inf)")
+    if bad_idx:
+        pr.append("triangles point past the end of the vertex list")
+    # size in the scene: every mesh's box through its node transforms (the default scene, or all root nodes)
+    nodes = gl.get("nodes") or []
+    scenes = gl.get("scenes") or []
+    roots = (scenes[gl.get("scene", 0)].get("nodes") if scenes and isinstance(gl.get("scene", 0), int)
+             and gl.get("scene", 0) < len(scenes) else None) or list(range(len(nodes)))
+    lo, hi = [math.inf] * 3, [-math.inf] * 3
+    stack = [(r, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], 0) for r in roots if isinstance(r, int) and r < len(nodes)]
+    while stack:
+        ni, parent, depth = stack.pop()
+        if depth > 64:
+            continue
+        nd = nodes[ni]
+        mw = _mat_mul(parent, _node_matrix(nd))
+        if nd.get("mesh") in mesh_box:
+            blo, bhi = mesh_box[nd["mesh"]]
+            for cx in (blo[0], bhi[0]):
+                for cy in (blo[1], bhi[1]):
+                    for cz in (blo[2], bhi[2]):
+                        wpt = [mw[r] * cx + mw[4 + r] * cy + mw[8 + r] * cz + mw[12 + r] for r in range(3)]
+                        for k in range(3):
+                            lo[k], hi[k] = min(lo[k], wpt[k]), max(hi[k], wpt[k])
+        stack += [(ch, mw, depth + 1) for ch in nd.get("children") or [] if isinstance(ch, int) and ch < len(nodes)]
+    if lo[0] <= hi[0]:
+        out["size_m"] = [round(hi[k] - lo[k], 4) for k in range(3)]
+        out["min_y"] = round(lo[1], 4)
+    images = []
+    for im in gl.get("images") or []:
+        e = {"mime": im.get("mimeType", "")}
+        with contextlib.suppress(KeyError, IndexError, TypeError, ValueError):
+            bv = views[im["bufferView"]]
+            b = binb[int(bv.get("byteOffset", 0)): int(bv.get("byteOffset", 0)) + int(bv["byteLength"])]
+            e["bytes"] = len(b)
+            sz = _image_size(b)
+            if sz:
+                e["size"] = list(sz)
+        if "uri" in im:
+            e["external"] = True
+        images.append(e)
+    mats = gl.get("materials") or []
+    textured = any((m.get("pbrMetallicRoughness") or {}).get("baseColorTexture") for m in mats if isinstance(m, dict))
+    if textured and not has_uv:
+        pr.append("the material has a texture but the mesh has no UV coordinates")
+    if not tris:
+        pr.append("no triangles")
+    out.update({"triangles": tris, "vertices": verts, "meshes": len(meshes), "primitives": prims, "materials": len(mats),
+                "textured": bool(textured), "images": images, "has_uv": has_uv and prims > 0, "has_normals": has_norm and prims > 0,
+                "normal_map": any(m.get("normalTexture") for m in mats if isinstance(m, dict)),
+                "occlusion_map": any(m.get("occlusionTexture") for m in mats if isinstance(m, dict))})
+    out["ok"] = not pr
+    return out
+
+
+# --------------------------------------------------------------------------
+# Blender and Godot: portable copies inside Misa's folder (downloaded, checksum-verified, never system-wide)
+# --------------------------------------------------------------------------
+BLENDER_RELEASES = "https://download.blender.org/release/"
+GODOT_GIT = "https://github.com/godotengine/godot.git"
+GODOT_DL = "https://github.com/godotengine/godot/releases/download/"
+TOOL_LABEL = {"blender": "Blender", "godot": "Godot"}
+
+
+def _tool_arch():
+    m = platform.machine().lower()
+    return "x64" if m in ("x86_64", "amd64") else "arm64" if m in ("aarch64", "arm64") else m
+
+
+def _vtuple(text):
+    return tuple(int(x) for x in re.findall(r"\d+", text or ""))
+
+
+def latest_blender():
+    """(version, archive url, checksum-file url) of the newest Blender for Linux, read from blender.org's release
+    folders (newest series first)."""
+    if IS_WIN or IS_MAC:
+        raise RuntimeError("Misa's portable Blender is for Linux; on this system set Manual Settings -> Blender to your Blender")
+    if _tool_arch() != "x64":
+        raise RuntimeError(f"blender.org publishes Linux builds for x64 only (this PC is {platform.machine()}); "
+                           "set Manual Settings -> Blender to a Blender you installed")
+    with http_open(BLENDER_RELEASES, 30) as r:
+        html = r.read(4_000_000).decode("utf-8", "replace")
+    series = sorted({(int(a), int(b)) for a, b in re.findall(r'href="Blender(\d+)\.(\d+)/"', html)}, reverse=True)
+    for a, b in series[:4]:
+        base = f"{BLENDER_RELEASES}Blender{a}.{b}/"
+        with http_open(base, 30) as r:
+            page = r.read(4_000_000).decode("utf-8", "replace")
+        vers = sorted({m for m in re.findall(r'href="blender-(\d+\.\d+\.\d+)-linux-x64\.tar\.xz"', page)}, key=_vtuple)
+        if vers:
+            ver = vers[-1]
+            return ver, f"{base}blender-{ver}-linux-x64.tar.xz", f"{base}blender-{ver}.sha256"
+    raise RuntimeError("no Linux Blender release found on blender.org")
+
+
+def latest_godot():
+    """(tag, archive url, checksum-file url) of the newest stable Godot 4 for this Linux PC (git ls-remote: no
+    GitHub API, no rate limit)."""
+    if IS_WIN or IS_MAC:
+        raise RuntimeError("Misa's portable Godot is for Linux; on this system set Manual Settings -> Godot to your Godot")
+    arch = {"x64": "x86_64", "arm64": "arm64"}.get(_tool_arch())
+    if not arch:
+        raise RuntimeError(f"no Godot build for this processor ({platform.machine()})")
+    r = git_cmd("ls-remote", "--tags", GODOT_GIT, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError("cannot reach GitHub to look for Godot" + (": " + r.stderr.strip().splitlines()[-1][:160] if r.stderr.strip() else ""))
+    tags = {m.group(1) for m in re.finditer(r"refs/tags/((\d+)\.(\d+)(?:\.(\d+))?-stable)$", r.stdout, re.M) if int(m.group(2)) >= 4}
+    if not tags:
+        raise RuntimeError("no stable Godot 4 release found")
+    tag = max(tags, key=_vtuple)
+    return tag, f"{GODOT_DL}{tag}/Godot_v{tag}_linux.{arch}.zip", f"{GODOT_DL}{tag}/SHA512-SUMS.txt"
+
+
+def published_sum(url, filename):
+    """The checksum for `filename` from a published sums file ('<hex>  <name>' lines)."""
+    with http_open(url, 30) as r:
+        text = r.read(2_000_000).decode("utf-8", "replace")
+    for ln in text.splitlines():
+        parts = ln.strip().split()
+        if len(parts) >= 2 and parts[-1].lstrip("*") == filename and re.fullmatch(r"[0-9a-fA-F]{64}|[0-9a-fA-F]{128}", parts[0]):
+            return parts[0].lower()
+    raise RuntimeError(f"{filename} is not listed in {url.rsplit('/', 1)[-1]}")
+
+
+def tool_env():
+    """Blender and Godot keep their settings and caches inside Misa's folder, never in the home folder."""
+    env = os.environ.copy()
+    home = PATHS.tool_home
+    for k, sub in (("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache"),
+                   ("BLENDER_USER_RESOURCES", "blender")):
+        env[k] = os.path.join(home, sub)
+        os.makedirs(env[k], exist_ok=True)
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    return env
+
+
+def tool_exe(settings, tool):
+    """The Blender/Godot program Misa uses: the one set in Manual Settings, else Misa's own portable copy. None if
+    there is none (or the set one is gone)."""
+    s = settings.get(tool)
+    if s and s != "auto":
+        p = os.path.expanduser(s)
+        return p if os.path.isfile(p) and os.access(p, os.X_OK) else None
+    st = load_state().get(tool) or {}
+    p = os.path.join(PATHS.root, st["exe"]) if st.get("exe") else None
+    return p if p and os.path.isfile(p) and os.access(p, os.X_OK) else None
+
+
+def tool_version(settings, tool):
+    s = settings.get(tool)
+    if s and s != "auto":
+        exe = tool_exe(settings, tool)
+        if not exe:
+            return None
+        try:
+            ck = ("toolver", exe, int(os.stat(exe).st_mtime))
+        except OSError:
+            return None
+        if ck in RT.model_cache:
+            return RT.model_cache[ck]
+        out = run_quiet([exe, "--version"] if tool == "godot" else [exe, "--background", "--factory-startup", "--version"],
+                        timeout=60, env=tool_env())
+        m = re.search(r"Blender (\d+\.\d+(?:\.\d+)?)", out) if tool == "blender" else re.search(r"(\d+\.\d+(?:\.\d+)?)\.\w+", out)
+        RT.model_cache[ck] = m.group(1) if m else "?"
+        return RT.model_cache[ck]
+    return (load_state().get(tool) or {}).get("version")
+
+
+def install_tool(settings, tool, quiet=False):
+    """Download the newest Blender/Godot into bin/<tool>/<version>/, verify its published checksum, prove that it
+    starts, then switch to it (the previous copy is kept for rollback). Returns the program path or None."""
+    try:
+        ver, url, sums = latest_blender() if tool == "blender" else latest_godot()
+    except (RuntimeError, *NET_ERRORS) as e:
+        err(f"Cannot look up {TOOL_LABEL[tool]}: {e}")
+        return None
+    st = load_state().get(tool) or {}
+    cur = tool_exe(settings, tool)
+    if cur and st.get("version") == ver:
+        if not quiet:
+            ok(f"{TOOL_LABEL[tool]} {ver} is the newest and already installed.")
+        return cur
+    base = os.path.join(PATHS.bin, tool)
+    os.makedirs(base, exist_ok=True)
+    fname = url.rsplit("/", 1)[-1]
+    archive = os.path.join(base, fname)
+    try:
+        digest = published_sum(sums, fname)
+        info(f"Downloading {TOOL_LABEL[tool]} {ver} ({fname}) ...")
+        download(url, archive, ("sha512:" if len(digest) == 128 else "sha256:") + digest, quiet=quiet)
+        tmp = os.path.join(base, f".extract-{ver}")
+        shutil.rmtree(tmp, ignore_errors=True)
+        info(f"Unpacking {TOOL_LABEL[tool]} ...")
+        safe_extract(archive, tmp)
+        dest = os.path.join(base, ver)
+        shutil.rmtree(dest, ignore_errors=True)
+        inner = [os.path.join(tmp, d) for d in os.listdir(tmp)]
+        if tool == "blender" and len(inner) == 1 and os.path.isdir(inner[0]):
+            os.replace(inner[0], dest)
+            shutil.rmtree(tmp, ignore_errors=True)
+            exe = os.path.join(dest, "blender")
+        else:
+            os.replace(tmp, dest)
+            exe = next((os.path.join(dest, f) for f in sorted(os.listdir(dest)) if f.startswith("Godot_v") and not f.endswith(".zip")), "")
+        if not exe or not os.path.isfile(exe):
+            raise RuntimeError("the archive does not contain the program")
+        os.chmod(exe, os.stat(exe).st_mode | 0o755)
+        out = run_quiet([exe, "--version"] if tool == "godot" else [exe, "--background", "--factory-startup", "--version"],
+                        timeout=120, env=tool_env())
+        if (tool == "blender" and "Blender" not in out) or (tool == "godot" and not re.search(r"\d+\.\d+", out)):
+            raise RuntimeError(f"the new {TOOL_LABEL[tool]} does not start here: " + (out.strip().splitlines() or ["no output"])[-1][:160])
+    except (RuntimeError, OSError, *NET_ERRORS) as e:
+        err(f"{TOOL_LABEL[tool]} could not be installed: {e}")
+        if isinstance(e, DownloadCut):
+            print("    Run it again: the download continues where it stopped.")
+        return None
+    finally:
+        if os.path.isfile(archive) and not os.path.isfile(archive + ".part"):
+            with contextlib.suppress(OSError):
+                os.remove(archive)
+    st_all = load_state()
+    prev = st_all.get(tool)
+    st_all[tool] = {"version": ver, "exe": rel_to_root(exe), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+    if prev and prev.get("version") != ver:
+        st_all[tool + "_prev"] = prev
+    save_state(st_all)
+    keep = {ver, (prev or {}).get("version")}
+    for d in os.listdir(base):                         # only the current and the previous copy stay
+        if d not in keep and not d.startswith(".") and os.path.isdir(os.path.join(base, d)):
+            shutil.rmtree(os.path.join(base, d), ignore_errors=True)
+    ok(f"{TOOL_LABEL[tool]} {ver} is installed in {rel_to_root(dest)}.")
+    return exe
+
+
+def rollback_tool(settings, tool):
+    st = load_state()
+    prev = st.get(tool + "_prev")
+    if not prev or not os.path.isfile(os.path.join(PATHS.root, prev.get("exe", ""))):
+        info(f"There is no earlier {TOOL_LABEL[tool]} to go back to.")
+        return False
+    st[tool], st[tool + "_prev"] = prev, st.get(tool)
+    save_state(st)
+    ok(f"Back to {TOOL_LABEL[tool]} {prev.get('version')}.")
+    return True
+
+
+def ensure_tool(settings, tool, why):
+    """The program, installing Misa's portable copy first if there is none (asks; --yes answers yes)."""
+    exe = tool_exe(settings, tool)
+    if exe or RT.read_only:
+        return exe
+    if settings.get(tool) not in ("", "auto"):
+        warn(f"Manual Settings -> {TOOL_LABEL[tool]} points to {settings.get(tool)}, which is not a program here.")
+        return None
+    size = "about 400 MB" if tool == "blender" else "about 70 MB"
+    if not yes(f"{TOOL_LABEL[tool]} is needed {why}. Download Misa's own copy ({size}, from "
+               f"{'blender.org' if tool == 'blender' else 'GitHub'}, checksum-verified)?", True):
+        return None
+    return install_tool(settings, tool)
+
+
+BLENDER_SCRIPT = r'''# Misa's Blender step (runs inside Blender: blender --background --factory-startup --python this.py -- job.json).
+# Written out by misa.py; do not edit the copy in data/ (it is replaced on every run).
+# Job: import the raw GLB, make it one clean game object (scale in metres, base at the origin, triangle budget),
+# save an editable .blend, export the game GLB, render previews, and write a JSON report. Every step that fails
+# is reported, never hidden: the report's "errors" list is empty only when everything worked.
+import json, math, os, sys, time, traceback
+
+import bpy
+import bmesh
+from mathutils import Vector, Matrix
+
+job = json.load(open(sys.argv[sys.argv.index("--") + 1], encoding="utf-8"))
+rep = {"blender": bpy.app.version_string, "errors": [], "warnings": [], "steps": {}}
+
+
+def save_report():
+    tmp = job["report"] + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(rep, f, indent=1)
+    os.replace(tmp, job["report"])
+
+
+def step(name):
+    def wrap(fn):
+        def run(*a, **k):
+            t0 = time.time()
+            try:
+                out = fn(*a, **k)
+                rep["steps"][name] = round(time.time() - t0, 2)
+                return out
+            except Exception as e:    # noqa: BLE001 - every failure goes into the report
+                rep["errors"].append(f"{name}: {type(e).__name__}: {e}")
+                rep["steps"][name] = "failed"
+                traceback.print_exc()
+                return None
+        return run
+    return wrap
+
+
+def tri_count(me):
+    return sum(len(p.vertices) - 2 for p in me.polygons)
+
+
+def world_bbox(obj):
+    mw = obj.matrix_world
+    pts = [mw @ v.co for v in obj.data.vertices] or [mw @ Vector(c) for c in obj.bound_box]
+    lo = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+    hi = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+    return lo, hi
+
+
+@step("import")
+def do_import():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.import_scene.gltf(filepath=job["input"])
+    meshes = [o for o in bpy.context.scene.objects if o.type == "MESH"]
+    if not meshes:
+        raise RuntimeError("the GLB has no mesh")
+    return meshes
+
+
+@step("join")
+def do_join(meshes):
+    bpy.ops.object.select_all(action="DESELECT")
+    for o in meshes:
+        o.select_set(True)
+        if o.parent:
+            mw = o.matrix_world.copy()
+            o.parent = None
+            o.matrix_world = mw
+    bpy.context.view_layer.objects.active = meshes[0]
+    if len(meshes) > 1:
+        bpy.ops.object.join()
+    obj = bpy.context.view_layer.objects.active
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+    for o in list(bpy.context.scene.objects):      # empties and cameras from the import are not part of the asset
+        if o is not obj:
+            bpy.data.objects.remove(o, do_unlink=True)
+    obj.name = obj.data.name = job["name"]
+    return obj
+
+
+@step("clean")
+def do_clean(obj):
+    me = obj.data
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    before_v, before_f = len(bm.verts), len(bm.faces)
+    bmesh.ops.dissolve_degenerate(bm, edges=bm.edges[:], dist=1e-7)
+    loose = [v for v in bm.verts if not v.link_faces]
+    bmesh.ops.delete(bm, geom=loose, context="VERTS")
+    # floaters: separate pieces much smaller than the main body (generators leave crumbs around the object)
+    bm.faces.ensure_lookup_table()
+    seen, parts = set(), []
+    for f in bm.faces:
+        if f.index in seen:
+            continue
+        stack, part = [f], []
+        seen.add(f.index)
+        while stack:
+            cur = stack.pop()
+            part.append(cur)
+            for e in cur.edges:
+                for nb in e.link_faces:
+                    if nb.index not in seen:
+                        seen.add(nb.index)
+                        stack.append(nb)
+        parts.append(part)
+    parts.sort(key=len, reverse=True)
+    removed = 0
+    if len(parts) > 1 and job.get("drop_floaters", True):
+        keep = max(1, len(parts[0]))
+        crumbs = [p for p in parts[1:] if len(p) < keep * job.get("floater_ratio", 0.005)]
+        geom = [f for p in crumbs for f in p]
+        removed = len(crumbs)
+        if geom:
+            bmesh.ops.delete(bm, geom=geom, context="FACES")
+            loose = [v for v in bm.verts if not v.link_faces]
+            bmesh.ops.delete(bm, geom=loose, context="VERTS")
+    bm.to_mesh(me)
+    bm.free()
+    me.update()
+    rep["clean"] = {"verts_before": before_v, "faces_before": before_f, "parts": len(parts), "floaters_removed": removed}
+
+
+@step("decimate")
+def do_decimate(obj):
+    budget = int(job.get("max_triangles") or 0)
+    tris = tri_count(obj.data)
+    rep["triangles_in"] = tris
+    if budget and tris > budget * 1.05:
+        mod = obj.modifiers.new("MisaDecimate", "DECIMATE")
+        mod.decimate_type = "COLLAPSE"
+        mod.ratio = max(0.001, budget / tris)
+        mod.use_collapse_triangulate = True
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+        rep["decimated"] = {"from": tris, "to": tri_count(obj.data), "budget": budget}
+
+
+@step("scale")
+def do_scale(obj):
+    lo, hi = world_bbox(obj)
+    dims = hi - lo
+    size = float(job.get("size_m") or 0)
+    axis = job.get("size_axis", "longest")
+    ref = dims.z if axis == "height" else max(dims)
+    if size > 0 and ref > 1e-9:
+        f = size / ref
+        obj.data.transform(Matrix.Scale(f, 4))
+        obj.data.update()
+        lo, hi = world_bbox(obj)
+    # base of the object at the origin, centred on X/Y (Blender is Z-up; Godot gets Y-up from the glTF export)
+    shift = Vector((-(lo.x + hi.x) / 2, -(lo.y + hi.y) / 2, -lo.z if job.get("origin", "bottom") == "bottom" else -(lo.z + hi.z) / 2))
+    obj.data.transform(Matrix.Translation(shift))
+    obj.data.update()
+    obj.location = (0, 0, 0)
+    lo, hi = world_bbox(obj)
+    rep["size_m"] = {"x": round(hi.x - lo.x, 4), "y_depth": round(hi.y - lo.y, 4), "z_height": round(hi.z - lo.z, 4)}
+
+
+@step("shading")
+def do_shading(obj):
+    # glTF carries its own normals; keep them. Only meshes without custom normals get smooth shading.
+    me = obj.data
+    if not me.has_custom_normals:
+        for p in me.polygons:
+            p.use_smooth = True
+
+
+@step("inspect")
+def do_inspect(obj):
+    me = obj.data
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    nonman = sum(1 for e in bm.edges if not e.is_manifold)
+    boundary = sum(1 for e in bm.edges if e.is_boundary)
+    bm.free()
+    imgs = []
+    for img in bpy.data.images:
+        if img.size[0]:
+            imgs.append({"name": img.name, "size": [img.size[0], img.size[1]]})
+    rep["mesh"] = {"triangles": tri_count(me), "vertices": len(me.vertices), "uv_layers": len(me.uv_layers),
+                   "materials": [m.name for m in me.materials if m], "non_manifold_edges": nonman,
+                   "boundary_edges": boundary, "images": imgs}
+
+
+@step("save_blend")
+def do_save_blend():
+    if job.get("blend"):
+        with_suppress = True
+        try:
+            bpy.ops.file.pack_all()
+        except RuntimeError as e:
+            rep["warnings"].append(f"could not pack textures into the .blend: {e}")
+        bpy.ops.wm.save_as_mainfile(filepath=job["blend"], compress=True)
+        return with_suppress
+
+
+@step("export")
+def do_export():
+    kw = dict(filepath=job["output"], export_format="GLB", export_yup=True, export_apply=True)
+    try:
+        bpy.ops.export_scene.gltf(**kw, export_image_format="AUTO")
+    except TypeError:
+        bpy.ops.export_scene.gltf(**kw)
+    if not os.path.isfile(job["output"]) or os.path.getsize(job["output"]) < 100:
+        raise RuntimeError("the exporter wrote no file")
+
+
+def pick_device(scene):
+    """Cycles on the graphics card when Blender sees one (HIP on AMD, OptiX/CUDA on NVIDIA), else the CPU."""
+    want = job.get("device", "auto")
+    scene.cycles.device = "CPU"
+    if want == "cpu":
+        return "CPU"
+    try:
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+    except KeyError:
+        return "CPU"
+    for kind in ("HIP", "OPTIX", "CUDA", "ONEAPI", "METAL"):
+        try:
+            prefs.compute_device_type = kind
+        except TypeError:
+            continue
+        prefs.refresh_devices()
+        devs = [d for d in prefs.devices if d.type == kind]
+        if devs:
+            for d in prefs.devices:
+                d.use = d.type == kind
+            scene.cycles.device = "GPU"
+            return f"{kind}: " + ", ".join(d.name for d in devs)
+    return "CPU"
+
+
+@step("render")
+def do_render(obj):
+    if not job.get("previews_dir"):
+        return
+    os.makedirs(job["previews_dir"], exist_ok=True)
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+    rep["render_device"] = pick_device(scene)
+    scene.cycles.samples = int(job.get("samples", 24))
+    with_denoise = True
+    try:
+        scene.cycles.use_denoising = with_denoise
+    except AttributeError:
+        pass
+    px = int(job.get("preview_px", 512))
+    scene.render.resolution_x = scene.render.resolution_y = px
+    scene.render.film_transparent = False
+    scene.render.image_settings.file_format = "PNG"
+    world = bpy.data.worlds.new("MisaWorld")
+    scene.world = world
+    if not world.node_tree:
+        world.use_nodes = True
+    bg = world.node_tree.nodes.get("Background")
+    if bg:
+        bg.inputs[0].default_value = (0.42, 0.44, 0.47, 1.0)
+        bg.inputs[1].default_value = 0.6
+    lo, hi = world_bbox(obj)
+    center = (lo + hi) / 2
+    radius = max((hi - lo).length / 2, 1e-3)
+    # key, fill and rim lights scaled to the object
+    for name, energy, d in (("Key", 900, Vector((1.0, -1.2, 1.4))), ("Fill", 300, Vector((-1.4, -0.6, 0.6))),
+                            ("Rim", 500, Vector((0.2, 1.5, 1.0)))):
+        ld = bpy.data.lights.new(name, "AREA")
+        ld.energy = energy * radius * radius
+        ld.size = radius * 1.5
+        lo_ = bpy.data.objects.new(name, ld)
+        scene.collection.objects.link(lo_)
+        lo_.location = center + d.normalized() * radius * 4
+        lo_.rotation_euler = (center - lo_.location).to_track_quat("-Z", "Y").to_euler()
+    cam_d = bpy.data.cameras.new("MisaCam")
+    cam_d.lens = 50
+    cam = bpy.data.objects.new("MisaCam", cam_d)
+    scene.collection.objects.link(cam)
+    scene.camera = cam
+    fov = cam_d.angle
+    dist = radius / math.sin(fov / 2) * 1.08
+    views = {"front": (0, -1, 0.25), "right": (1, 0, 0.25), "back": (0, 1, 0.25), "three_quarter": (0.8, -0.8, 0.6)}
+    files = []
+    for name in job.get("views") or views:
+        v = Vector(views[name]).normalized()
+        cam.location = center + v * dist
+        cam.rotation_euler = (center - cam.location).to_track_quat("-Z", "Y").to_euler()
+        cam_d.clip_start, cam_d.clip_end = dist / 100, dist * 10
+        path = os.path.join(job["previews_dir"], f"{job['name']}_{name}.png")
+        scene.render.filepath = path
+        bpy.ops.render.render(write_still=True)
+        files.append(path)
+    rep["previews"] = files
+    for o in [o for o in scene.objects if o.type in ("LIGHT", "CAMERA")]:
+        bpy.data.objects.remove(o, do_unlink=True)
+
+
+meshes = do_import()
+if meshes:
+    obj = do_join(meshes)
+    if obj:
+        do_clean(obj)
+        do_decimate(obj)
+        do_scale(obj)
+        do_shading(obj)
+        do_inspect(obj)
+        do_export()
+        do_render(obj)
+        do_save_blend()
+rep["ok"] = not rep["errors"]
+save_report()
+sys.exit(0 if rep["ok"] else 1)
+'''
+
+GODOT_CHECK_SCRIPT = r'''extends SceneTree
+# Misa's Godot import check: loads the imported GLB the way a game would and reports what Godot sees.
+
+func _walk(n: Node, xf: Transform3D, acc: Dictionary) -> void:
+	var t := xf
+	if n is Node3D:
+		t = xf * (n as Node3D).transform
+	if n is MeshInstance3D and (n as MeshInstance3D).mesh != null:
+		var mi := n as MeshInstance3D
+		var mesh := mi.mesh
+		acc["meshes"] += 1
+		for s in range(mesh.get_surface_count()):
+			acc["surfaces"] += 1
+			var arr := mesh.surface_get_arrays(s)
+			var idx = arr[Mesh.ARRAY_INDEX]
+			var vtx = arr[Mesh.ARRAY_VERTEX]
+			acc["vertices"] += vtx.size()
+			acc["triangles"] += (idx.size() if idx != null and idx.size() > 0 else vtx.size()) / 3
+			if arr[Mesh.ARRAY_TEX_UV] == null or arr[Mesh.ARRAY_TEX_UV].size() == 0:
+				acc["surfaces_without_uv"] += 1
+			var mat = mi.get_active_material(s)
+			if mat == null:
+				acc["surfaces_without_material"] += 1
+			elif mat is BaseMaterial3D:
+				var bm := mat as BaseMaterial3D
+				if bm.albedo_texture != null:
+					acc["textures"]["albedo"] = true
+				if bm.normal_enabled and bm.normal_texture != null:
+					acc["textures"]["normal"] = true
+				if bm.metallic_texture != null or bm.roughness_texture != null:
+					acc["textures"]["orm"] = true
+				if bm.ao_enabled and bm.ao_texture != null:
+					acc["textures"]["ao"] = true
+		var box: AABB = t * mesh.get_aabb()
+		if acc["has_box"]:
+			acc["box"] = (acc["box"] as AABB).merge(box)
+		else:
+			acc["box"] = box
+			acc["has_box"] = true
+	for ch in n.get_children():
+		_walk(ch, t, acc)
+
+func _init() -> void:
+	var path := "res://asset.glb"
+	var out := {"ok": false, "godot": Engine.get_version_info()["string"]}
+	var res = load(path)
+	if res == null or not (res is PackedScene):
+		out["error"] = "Godot could not load the imported GLB"
+		print("MISA_CHECK " + JSON.stringify(out))
+		quit(1)
+		return
+	var root: Node = (res as PackedScene).instantiate()
+	var acc := {"meshes": 0, "surfaces": 0, "vertices": 0, "triangles": 0, "surfaces_without_uv": 0,
+		"surfaces_without_material": 0, "textures": {}, "has_box": false, "box": AABB()}
+	_walk(root, Transform3D.IDENTITY, acc)
+	root.free()
+	var box: AABB = acc["box"]
+	out["meshes"] = acc["meshes"]
+	out["surfaces"] = acc["surfaces"]
+	out["vertices"] = acc["vertices"]
+	out["triangles"] = acc["triangles"]
+	out["surfaces_without_uv"] = acc["surfaces_without_uv"]
+	out["surfaces_without_material"] = acc["surfaces_without_material"]
+	out["textures"] = (acc["textures"] as Dictionary).keys()
+	out["size_m"] = [box.size.x, box.size.y, box.size.z]
+	out["min_y"] = box.position.y
+	out["ok"] = acc["meshes"] > 0 and acc["triangles"] > 0
+	print("MISA_CHECK " + JSON.stringify(out))
+	quit(0 if out["ok"] else 1)
+'''
+
+
+def write_tool_script(name, text):
+    p = os.path.join(PATHS.data, name)
+    if read_small(p, None) != text:
+        os.makedirs(PATHS.data, exist_ok=True)
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(p + ".tmp", p)
+    return p
+
+
+def run_blender(exe, job, log_path, timeout=1800):
+    """Run Misa's Blender script on a job; returns (report dict or None, short error text or '')."""
+    script = write_tool_script("misa_blender.py", BLENDER_SCRIPT)
+    jobf = os.path.splitext(log_path)[0] + "-job.json"
+    save_json(jobf, job)
+    with contextlib.suppress(OSError):
+        os.remove(job["report"])
+    cmd = [exe, "--background", "--factory-startup", "--python", script, "--", jobf]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=tool_env(), errors="replace")
+        text = (r.stdout or "") + (r.stderr or "")
+    except subprocess.TimeoutExpired:
+        return None, f"Blender did not finish in {timeout // 60} min"
+    except OSError as e:
+        return None, f"Blender could not start ({e.strerror or e})"
+    with contextlib.suppress(OSError):
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write(text)
+    rep = load_json(job["report"], None)
+    if not isinstance(rep, dict):
+        last = [ln for ln in text.strip().splitlines() if ln.strip()]
+        return None, "Blender stopped without a report" + (f": {last[-1][:200]}" if last else "")
+    return rep, "; ".join(rep.get("errors") or [])
+
+
+def godot_check(exe, glb, timeout=600):
+    """Import a GLB into a scratch Godot project (headless) and load it the way a game does. Returns a dict:
+    ok, what Godot sees (meshes, triangles, size, textures), and Godot's own ERROR lines."""
+    proj = PATHS.godot_check
+    shutil.rmtree(proj, ignore_errors=True)
+    os.makedirs(proj, exist_ok=True)
+    with open(os.path.join(proj, "project.godot"), "w", encoding="utf-8") as f:
+        f.write('; Misa import check (rebuilt for every check)\nconfig_version=5\n\n[application]\n'
+                'config/name="Misa import check"\n')
+    with open(os.path.join(proj, "misa_check.gd"), "w", encoding="utf-8") as f:
+        f.write(GODOT_CHECK_SCRIPT)
+    shutil.copy2(glb, os.path.join(proj, "asset.glb"))
+    out = {"ok": False, "errors": []}
+    logs = []
+    for args, t in ((["--headless", "--path", proj, "--import"], timeout), (["--headless", "--path", proj, "--script", "res://misa_check.gd"], 300)):
+        try:
+            r = subprocess.run([exe] + args, capture_output=True, text=True, timeout=t, env=tool_env(), errors="replace")
+        except subprocess.TimeoutExpired:
+            out["errors"].append(f"Godot did not finish in {t} s")
+            return out
+        except OSError as e:
+            out["errors"].append(f"Godot could not start ({e.strerror or e})")
+            return out
+        logs.append(re.sub(r"\x1b\[[0-9;]*m", "", (r.stdout or "") + (r.stderr or "")))
+    text = "\n".join(logs)
+    out["errors"] = [ln.strip()[:240] for ln in text.splitlines() if re.match(r"\s*(ERROR|SCRIPT ERROR):", ln)][:20]
+    m = re.search(r"^MISA_CHECK (\{.*\})\s*$", text, re.M)
+    if not m:
+        out["errors"].append("Godot gave no result" + (f" (last line: {text.strip().splitlines()[-1][:160]})" if text.strip() else ""))
+        return out
+    with contextlib.suppress(ValueError):
+        out.update(json.loads(m.group(1)))
+    out["ok"] = bool(out.get("ok")) and not out["errors"]
+    return out
+
+
+def finish_asset(settings, hw, aid, quiet=False):
+    """Blender clean-up + previews + .blend, the game GLB, the Godot import check and qa.json for an asset whose
+    raw GLB exists. Safe to run again (menu 6 -> Check an asset again)."""
+    adir = os.path.join(PATHS.assets, aid)
+    spec = load_json(os.path.join(adir, "spec.json"), {})
+    raw = os.path.join(adir, "raw", f"{aid}_raw.glb")
+    export = os.path.join(adir, "exports", f"{aid}.glb")
+    qa = {"asset": aid, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "misa": MISA_VERSION, "fails": [], "warnings": []}
+    qa["raw"] = glb_info(raw)
+    if not qa["raw"]["ok"]:
+        qa["fails"].append("the generated model is broken: " + "; ".join(qa["raw"]["problems"]))
+    budget = int(spec.get("triangle_budget") or settings.get("faces_3d"))
+    size_m = to_num(spec.get("size_m"), 1.0)
+    exe = ensure_tool(settings, "blender", "to clean the model up, set its size and render previews")
+    blend_ok = False
+    if exe and qa["raw"]["ok"]:
+        info("Blender: clean-up, size, previews ...")
+        for f in glob.glob(os.path.join(adir, "previews", "*.png")):
+            with contextlib.suppress(OSError):
+                os.remove(f)
+        job = {"input": raw, "output": export + ".tmp.glb", "blend": os.path.join(adir, "work", f"{aid}.blend"),
+               "previews_dir": os.path.join(adir, "previews") if settings.get("previews_3d") else "",
+               "report": os.path.join(adir, "work", "blender-report.json"), "name": aid, "size_m": size_m,
+               "size_axis": settings.get("size_axis_3d"), "max_triangles": budget, "preview_px": 512, "samples": 24,
+               "drop_floaters": True, "device": "auto"}
+        rep, why = run_blender(exe, job, os.path.join(adir, "work", "blender.log"))
+        qa["blender"] = rep or {"errors": [why]}
+        if rep and os.path.isfile(job["output"]) and os.path.getsize(job["output"]) > 100:
+            os.replace(job["output"], export)
+            blend_ok = True
+            for w in rep.get("warnings") or []:
+                qa["warnings"].append("Blender: " + w)
+            if why:
+                qa["warnings"].append("Blender: " + why)
+        else:
+            qa["warnings"].append(f"Blender clean-up failed ({why or 'no output'}); the export is the raw model "
+                                  "(not scaled or checked). Details: " + rel_to_root(os.path.join(adir, "work", "blender.log")))
+        with contextlib.suppress(OSError):
+            os.remove(job["output"])
+    elif not exe:
+        qa["warnings"].append("no Blender: the export is the raw model, not scaled to size and without previews")
+    if not blend_ok and qa["raw"]["ok"]:
+        shutil.copy2(raw, export)
+    qa["export"] = glb_info(export) if os.path.isfile(export) else {"ok": False, "problems": ["no export"]}
+    ex = qa["export"]
+    if os.path.isfile(export) and not ex["ok"]:
+        qa["fails"].append("the exported GLB is broken: " + "; ".join(ex["problems"]))
+    if ex.get("triangles") and budget and ex["triangles"] > budget * 1.10:
+        qa["warnings"].append(f"{ex['triangles']:,} triangles, more than the budget of {budget:,}")
+    tex_max = max([max(i.get("size") or [0]) for i in ex.get("images") or []] or [0])
+    want_tex = int(spec.get("generate", {}).get("texture_size") or 0)
+    if want_tex and tex_max > want_tex:
+        qa["warnings"].append(f"textures are {tex_max} px, larger than the {want_tex} px asked for")
+    if blend_ok and ex.get("size_m"):
+        got = ex["size_m"][1] if settings.get("size_axis_3d") == "height" else max(ex["size_m"])
+        if size_m and abs(got - size_m) > size_m * 0.02:
+            qa["warnings"].append(f"size {got:.3f} m instead of {size_m:g} m")
+        if abs(ex.get("min_y", 0)) > 0.005:
+            qa["warnings"].append("the base of the model is not at height 0")
+    if spec.get("generate", {}).get("texture_size") and not ex.get("textured"):
+        qa["warnings"].append("the model has no texture although one was asked for")
+    gexe = ensure_tool(settings, "godot", "to check that the model imports into a Godot game")
+    if gexe and os.path.isfile(export):
+        info("Godot: import check ...")
+        g = godot_check(gexe, export)
+        qa["godot"] = g
+        if not g.get("ok"):
+            qa["fails"].append("Godot could not import the model: " + "; ".join(g.get("errors") or ["no result"]))
+    else:
+        qa["warnings"].append("not checked in Godot (no Godot program)")
+    qa["previews"] = [rel_to_root(p) for p in sorted(glob.glob(os.path.join(adir, "previews", "*.png")))]
+    qa["verdict"] = "fail" if qa["fails"] else ("pass" if not qa["warnings"] else "pass with notes")
+    save_json(os.path.join(adir, "qa.json"), qa)
+    if not quiet:
+        print_asset_summary(aid, qa)
+    return qa
+
+
+def print_asset_summary(aid, qa):
+    ex = qa.get("export") or {}
+    adir = os.path.join(PATHS.assets, aid)
+    print()
+    line = (f"{aid}: {ex.get('triangles', 0):,} triangles, {ex.get('materials', 0)} material(s)"
+            + (f", textures {', '.join(str(max(i['size'])) for i in ex.get('images', []) if i.get('size'))} px" if ex.get("images") else "")
+            + (f", {' x '.join(f'{v:.2f}' for v in ex['size_m'])} m (W x H x D)" if ex.get("size_m") else ""))
+    (ok if qa["verdict"] != "fail" else err)(f"QA {qa['verdict'].upper()} - {line}")
+    for f in qa["fails"]:
+        err(f)
+    for w in qa["warnings"]:
+        warn(w)
+    g = qa.get("godot")
+    if g and g.get("ok"):
+        ok(f"Godot {g.get('godot', '')} imports it: {g.get('meshes')} mesh, {g.get('triangles'):,} triangles"
+           + (f", maps: {', '.join(g.get('textures') or [])}" if g.get("textures") else ""))
+    print(f"    Game file:  {rel_to_root(os.path.join(adir, 'exports', aid + '.glb'))}")
+    if os.path.isfile(os.path.join(adir, "work", aid + ".blend")):
+        print(f"    Blender:    {rel_to_root(os.path.join(adir, 'work', aid + '.blend'))}")
+    if qa.get("previews"):
+        print(f"    Previews:   {rel_to_root(os.path.join(adir, 'previews'))}/")
+    print(f"    Report:     {rel_to_root(os.path.join(adir, 'qa.json'))}")
+
+
+def godot_project_problem(path):
+    if not path:
+        return "no Godot project folder is set"
+    p = os.path.expanduser(path)
+    if not os.path.isfile(os.path.join(p, "project.godot")):
+        return f"{p} has no project.godot (choose the folder that contains it)"
+    return None
+
+
+def send_to_godot(settings, aid, quiet=False):
+    """Copy an asset's game GLB into the Godot project (settings: godot_project / godot_folder). Never overwrites a
+    different file without asking. Returns the destination path or None."""
+    why = godot_project_problem(settings.get("godot_project"))
+    if why:
+        err(f"Cannot send to Godot: {why}. Menu 6 -> Choose the Godot project folder (or --godot-project PATH).")
+        return None
+    src = os.path.join(PATHS.assets, aid, "exports", f"{aid}.glb")
+    if not os.path.isfile(src):
+        err(f"{aid} has no game file yet (assets/{aid}/exports/{aid}.glb).")
+        return None
+    qa = load_json(os.path.join(PATHS.assets, aid, "qa.json"), {})
+    if isinstance(qa, dict) and qa.get("verdict") == "fail" and not yes(f"{aid} failed QA. Send it anyway?", False):
+        return None
+    proj = os.path.abspath(os.path.expanduser(settings.get("godot_project")))
+    sub = (settings.get("godot_folder") or "assets/misa").strip("/\\")
+    dest_dir = os.path.abspath(os.path.join(proj, sub))
+    if os.path.commonpath([dest_dir, proj]) != proj:
+        err("The Godot folder must be inside the project.")
+        return None
+    os.makedirs(dest_dir, exist_ok=True)
+    dest = os.path.join(dest_dir, f"{aid}.glb")
+    if os.path.isfile(dest):
+        if filecmp.cmp(src, dest, shallow=False):
+            ok(f"Already in the project: res://{sub}/{aid}.glb")
+            return dest
+        if not yes(f"res://{sub}/{aid}.glb exists and is different. Replace it?", False):
+            i = 2
+            while os.path.exists(os.path.join(dest_dir, f"{aid}_v{i}.glb")):
+                i += 1
+            dest = os.path.join(dest_dir, f"{aid}_v{i}.glb")
+    shutil.copy2(src, dest + ".tmp")
+    os.replace(dest + ".tmp", dest)
+    rel = os.path.relpath(dest, proj).replace(os.sep, "/")
+    ok(f"Sent to Godot: res://{rel} (Godot imports it when the editor next has focus).")
+    return dest
+
+
+def ask_picture(prompt="Picture (drag it into this window, or type its path)"):
+    """A picture path from the person: quotes and file:// from drag-and-drop are removed."""
+    v = ask(prompt, "").strip()
+    if v.startswith("file://"):
+        v = urllib.parse.unquote(v[7:])
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+        v = v[1:-1]
+    return os.path.expanduser(v.replace("\\ ", " ")) if v else ""
+
+
+def act_make3d(settings, hw):
+    """Menu 1: picture -> game-ready 3D model."""
+    print(c("  Picture to 3D", "b") + c("  (one object on a plain background works best: whole object, no cut-off parts)", "dim"))
+    if not ensure_engine(settings, hw):
+        return pause()
+    _, miss = models_3d(settings)
+    if miss and not RT.noninteractive:
+        info("The 3D models are not all here yet (" + ", ".join(ROLE_LABEL_3D[r] for r in miss) + ").")
+        if yes("Download the TRELLIS.2 3D set now (8.7 GB once, from Hugging Face, checked with SHA256)?", True):
+            download_starter(next(x for x in STARTER if x["id"] == "trellis2"))
+    if not ready_3d(settings):
+        return pause()
+    pic = ask_picture()
+    if not pic:
+        return
+    if not os.path.isfile(pic):
+        err(f"Not found: {pic}")
+        return pause()
+    name = ask("Name for the asset (letters, numbers, _)", asset_slug(os.path.splitext(os.path.basename(pic))[0]))
+    aid = make_3d(settings, hw, pic, name=name)
+    if aid:
+        qa = load_json(os.path.join(PATHS.assets, aid, "qa.json"), {})
+        if isinstance(qa, dict) and qa.get("previews") and settings.get("open_images"):
+            open_file(os.path.join(PATHS.root, qa["previews"][-1]))
+        if not godot_project_problem(settings.get("godot_project")) and yes("Send it to your Godot project now?", True):
+            send_to_godot(settings, aid)
+    return pause() if aid else (pause() or False)
+
+
+PROMPT3D_STYLE = ("{p}, single object, centered, whole object fully visible, plain light grey background, soft even studio "
+                  "lighting, no cast shadow, three-quarter view, game asset")
+PROMPT3D_NEG = "multiple objects, cropped, cut off, text, watermark, busy background, cast shadow, blurry"
+
+
+def prompt_to_3d(settings, hw, prompt, count=4, seed=None, name=None):
+    """Make reference pictures with the picture model, let the person pick one (the first when nobody is asked),
+    then make the 3D asset from it."""
+    mi, comps = prepare_model(settings, hw)
+    if not mi:
+        print("    Prompt to 3D needs a picture model as well (menu 5 -> Download a starter model).")
+        return None
+    info(f"Making {count} reference picture(s) with {mi['name']} ...")
+    files = generate_once(settings, hw, PROMPT3D_STYLE.format(p=prompt), PROMPT3D_NEG, seed=seed, count=count, mi=mi, comps=comps)
+    if not files:
+        return None
+    pick = 0
+    if len(files) > 1 and not RT.noninteractive:
+        for i, f in enumerate(files, 1):
+            print(f"   {c(str(i).rjust(2) + '.-', 'cyn')} {rel_to_root(f)}")
+        if settings.get("open_images"):
+            for f in files:
+                open_file(f)
+        v = ask("Which picture becomes the 3D model (0 = none)", "1")
+        if not is_uint(v) or int(v) == 0 or int(v) > len(files):
+            return None
+        pick = int(v) - 1
+    return make_3d(settings, hw, files[pick], name=name or prompt, seed=seed,
+                   source={"prompt": prompt, "picture_model": mi["name"], "picture": rel_to_root(files[pick])})
+
+
+def act_pictures(settings, hw):
+    """Menu 4: pictures (the reference pictures for 3D, or pictures on their own) and saved workflows."""
+    while True:
+        print(c("  Pictures", "b"))
+        i = choose("What", ["Prompt to 3D (make reference pictures, pick one, make the 3D model)", "Make pictures",
+                            "Run a saved workflow"])
+        if i is None:
+            return
+        if i == 0:
+            p = ask("Describe the object (for example: a wooden treasure chest with iron bands)", "")
+            if p:
+                prompt_to_3d(settings, hw, p)
+            pause()
+        elif i == 1:
+            act_generate(settings, hw)
+        else:
+            act_workflows(settings, hw)
+        if RT.noninteractive:
+            return
+
+
+def pick_asset(label="Which asset"):
+    items = list_assets()
+    if not items:
+        info("No assets yet: menu 1 makes the first one.")
+        return None
+    rows = [f"{a}  ({(q.get('verdict') or 'not checked')})" for a, q in items[:30]]
+    i = choose(label, rows)
+    return items[i][0] if i is not None else None
+
+
+def act_godot(settings, hw):
+    """Menu 6: Godot and Blender."""
+    while True:
+        print(c("  Godot and Blender", "b"))
+        print(f"    Godot project: {settings.get('godot_project') or '(not set)'}   folder: res://{settings.get('godot_folder')}")
+        print(f"    Blender: {tool_version(settings, 'blender') or 'not installed'}   Godot: {tool_version(settings, 'godot') or 'not installed'}")
+        i = choose("What", ["Send an asset to the Godot project", "Choose the Godot project folder",
+                            "Open the Godot project in Godot", "Check an asset again (Blender + Godot + QA)",
+                            "Install or update Blender and Godot", "Go back to the previous Blender or Godot"])
+        if i is None:
+            return
+        if i == 0:
+            aid = pick_asset()
+            if aid:
+                send_to_godot(settings, aid)
+        elif i == 1:
+            v = ask_picture("Godot project folder (the one with project.godot)")
+            if v:
+                why = godot_project_problem(v)
+                if why:
+                    err(why)
+                else:
+                    settings["godot_project"] = os.path.abspath(v)
+                    save_settings(settings)
+                    ok(f"Godot project: {settings['godot_project']}")
+        elif i == 2:
+            why = godot_project_problem(settings.get("godot_project"))
+            exe = None if why else ensure_tool(settings, "godot", "to open the project")
+            if why:
+                err(why)
+            elif exe:
+                subprocess.Popen([exe, "--editor", "--path", os.path.expanduser(settings.get("godot_project"))],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env=tool_env())
+                ok("Godot is opening.")
+        elif i == 3:
+            aid = pick_asset()
+            if aid and os.path.isfile(os.path.join(PATHS.assets, aid, "raw", f"{aid}_raw.glb")):
+                finish_asset(settings, hw, aid)
+            elif aid:
+                err(f"{aid} has no raw model to work from.")
+        elif i == 4:
+            install_tool(settings, "blender")
+            install_tool(settings, "godot")
+        else:
+            rollback_tool(settings, "blender")
+            rollback_tool(settings, "godot")
+        pause()
+        if RT.noninteractive:
+            return
 
 
 # --------------------------------------------------------------------------
@@ -3808,6 +5426,14 @@ def act_workflows(settings, hw):
 # --------------------------------------------------------------------------
 # Well-known files (Hugging Face, ungated). The SHA256 comes from Hugging Face's own file list at download time.
 STARTER = [
+    {"id": "trellis2", "label": "TRELLIS.2 3D set: picture to textured 3D model (8.7 GB, 12 GB+ card)", "min_vram": 0,
+     "files": [("Comfy-Org/TRELLIS.2", "diffusion_models/trellis_2_int8_convrot.safetensors", "diffusion_models"),
+               ("Comfy-Org/Pixal3D", "vae/trellis_2_shape_vae_bf16.safetensors", "vae"),
+               ("Comfy-Org/Pixal3D", "vae/trellis_2_texture_vae_bf16.safetensors", "vae"),
+               ("Comfy-Org/Pixal3D", "clip_vision/dino_v3_L_naf_fp32.safetensors", "clip_vision"),
+               ("Comfy-Org/BiRefNet", "background_removal/birefnet.safetensors", "background_removal")]},
+    {"id": "trellis2_bf16", "label": "TRELLIS.2 full-precision weights (10.3 GB; for cards where the INT8 file fails)",
+     "min_vram": 0, "files": [("Comfy-Org/TRELLIS.2", "diffusion_models/trellis_2_bf16.safetensors", "diffusion_models")]},
     {"id": "sd15", "label": "Stable Diffusion 1.5 (2 GB, any card with 4 GB+)", "min_vram": 3000,
      "files": [("Comfy-Org/stable-diffusion-v1-5-archive", "v1-5-pruned-emaonly-fp16.safetensors", "checkpoints")]},
     {"id": "sdxl", "label": "Stable Diffusion XL base (7 GB, 8 GB+ card)", "min_vram": 7000,
@@ -3847,7 +5473,8 @@ STARTER = [
 ]
 
 
-STARTER_NOT_A_MODEL = ("flux_te", "upscaler", "qwen_edit_lightning", "qwen_edit_angles", "birefnet_v2")   # helpers, not picture models
+STARTER_NOT_A_MODEL = ("flux_te", "upscaler", "qwen_edit_lightning", "qwen_edit_angles", "birefnet_v2", "trellis2",
+                       "trellis2_bf16")   # helpers, not picture models
 
 
 def hf_file_info(repo, path):
@@ -3977,11 +5604,30 @@ class BackgroundDownload:
         return self.files if not self.error else None
 
 
+def download_starter(pick):
+    """Download a starter's files into models/ (each checked with SHA256). Returns the paths, or None after a
+    failure (said plainly; a second try continues where it stopped)."""
+    got = []
+    for repo, path, folder in pick["files"]:
+        try:
+            got.append(download_model_file(repo, path, folder))
+        except (RuntimeError,) + NET_ERRORS as e:
+            err(f"{os.path.basename(path)}: {e}")
+            if getattr(e, "code", None) in (401, 403):
+                info("This file needs a Hugging Face account: accept the model's licence on its page, make a "
+                     "read token (huggingface.co -> Settings -> Access Tokens) and start Misa with HF_TOKEN=<token>.")
+            return None
+    return got
+
+
 def act_models(settings, hw):
     gpu = pick_gpu(hw) or {}
     while True:
         print(c("  Models", "b") + c(f"  (folder: {rel_to_root(PATHS.models)}/)", "dim"))
-        print(f"   current: {model_display(settings)}")
+        m3, miss3 = models_3d(settings)
+        print("   3D:      " + (f"TRELLIS.2 ready ({m3['trellis2']['name']})" if not miss3 else
+                                 "missing " + ", ".join(ROLE_LABEL_3D[r] for r in miss3) + " -> Download a starter model"))
+        print(f"   picture: {model_display(settings)}")
         i = choose("Choose", ["Pick the model to use", "Check every model file (damaged, incomplete, what is missing)",
                               "Download a starter model", "Open the models folder"])
         if i is None:
@@ -4002,17 +5648,8 @@ def act_models(settings, hw):
             pick = opts[j]
             if not yes(f"Download {pick['label'].split(' (')[0]} from Hugging Face into models/?", True):
                 continue
-            got = []
-            for repo, path, folder in pick["files"]:
-                try:
-                    got.append(download_model_file(repo, path, folder))
-                except (RuntimeError,) + NET_ERRORS as e:
-                    err(f"{os.path.basename(path)}: {e}")
-                    if getattr(e, "code", None) in (401, 403):
-                        info("This file needs a Hugging Face account: accept the model's licence on its page, make a "
-                             "read token (huggingface.co -> Settings -> Access Tokens) and start Misa with HF_TOKEN=<token>.")
-                    break
-            else:
+            got = download_starter(pick)
+            if got:
                 main = got[0]
                 if pick["id"] == "birefnet_v2" and background_removal_problem():
                     warn("Downloaded, but " + background_removal_problem())
@@ -4068,6 +5705,12 @@ def check_models(settings, hw):
     for p in files:
         mi = model_info(p)
         label = f"{comfy_folder(p)}/{comfy_name(p)}"
+        i3 = info_3d(p) if p.lower().endswith(".safetensors") and not mi.get("error") and not mi.get("family") else {}
+        if i3.get("role"):
+            extra = (", INT8" if i3.get("int8") else "") + (" - Pixal3D (works in the ComfyUI GUI; Misa uses TRELLIS.2)" if i3.get("pixal3d")
+                                                            else " - shape-only file, Misa needs the full model" if i3["role"] == "trellis2" and not i3.get("texture") else "")
+            ok(f"{label}: 3D - {ROLE_LABEL_3D[i3['role']]}, {human_mb(i3['mb'])}{extra}")
+            continue
         if mi.get("error"):
             err(f"{label}: {mi['error']}")
             bad.append(p)
@@ -4084,6 +5727,11 @@ def check_models(settings, hw):
             ok(f"{label}: {mi['role']}")
         else:
             warn(f"{label}: unknown file")
+    _, missing3 = models_3d(settings)
+    if missing3:
+        warn("3D: missing " + ", ".join(ROLE_LABEL_3D[r] for r in missing3) + " (Download a starter model -> TRELLIS.2 3D set)")
+    else:
+        ok("3D: every TRELLIS.2 file is there.")
     return bad
 
 
@@ -5281,8 +6929,105 @@ def act_gpu_check(settings, hw, confirmed=False, wait=True):
             lines.append("render (your model): " + json.dumps(r))
             _report_render(r, row, backend)
         else:
-            row("info", "No usable model chosen, so only the built-in test model was timed (menu 5 adds one).")
+            row("info", "No picture model chosen, so only the built-in test model was timed (menu 5 adds one).")
+    if not any(lv == "bad" for lv, _ in rows):
+        lines += gpu_check_3d(settings, hw, row, cpu)
     return _gpu_check_finish(logf, stamp, rows, lines, settings, hw, wait)
+
+
+def gpu_test_picture(path, size=512):
+    """A plain test object for the 3D check: an orange ball with a darker band, on white."""
+    px = bytearray()
+    r0 = size * 0.36
+    for y in range(size):
+        for x in range(size):
+            dx, dy = x - size / 2, y - size / 2
+            d = math.hypot(dx, dy)
+            if d <= r0:
+                shade = 0.55 + 0.45 * max(0.0, 1 - math.hypot(dx + r0 * 0.35, dy + r0 * 0.35) / (r0 * 1.6))
+                band = abs(dy) < r0 * 0.12
+                col = (90, 50, 30) if band else (235, 120, 40)
+                px += bytes(int(cv * shade) for cv in col)
+            else:
+                px += b"\xff\xff\xff"
+    png_write(path, size, size, px)
+
+
+def gpu_check_3d(settings, hw, row, cpu):
+    """The 3D part of the GPU check: a timed TRELLIS.2 run (512, textured) and Blender's render device. Returns
+    detail lines for the log. Never changes the user's settings."""
+    lines = []
+    v = comfy_version_tuple()
+    models, missing = models_3d(settings)
+    if v and v < MIN_COMFY_3D:
+        row("bad", f"ComfyUI {comfy_version()} has no TRELLIS.2 nodes: menu 7 (Update).")
+        return lines
+    if missing:
+        row("info", "3D test skipped: the TRELLIS.2 files are not all there (menu 5 -> TRELLIS.2 3D set).")
+        return lines
+    if cpu:
+        row("info", "3D test skipped on the CPU (TRELLIS.2 needs a graphics card to finish in reasonable time).")
+        return lines
+    s = Settings(dict(settings))
+    plan = compute_plan(s, hw, None)
+    p3 = dict(compute_plan3d(s, hw, plan), res=512, texture=True, texture_size=1024, bake=False, faces=20000, remesh=512)
+    name = "misa-check-3d.png"
+    os.makedirs(PATHS.inputs, exist_ok=True)
+    gpu_test_picture(os.path.join(PATHS.inputs, name))
+    info("Timed 3D test (TRELLIS.2 at 512, textured; the first run also loads about 8 GB of models) ...")
+    port = ensure_server(s, hw, plan, quiet=True)
+    if not port:
+        row("bad", "3D test: ComfyUI did not start: " + classify_failure(log_since_start())[1])
+        return lines
+    glb = None
+    try:
+        with MemSampler(s, port) as ms:
+            t0 = time.time()
+            entry = wait_result(s, queue_prompt(s, build_graph3d(models, p3, name, 7, "misa-check/3d"), port), port,
+                                show=sys.stdout.isatty(), timeout=3600)
+            dt = time.time() - t0
+        files = saved_files(entry, "3d")
+        glb = files[0] if files else None
+        gi = glb_info(glb) if glb else {"ok": False, "problems": ["no GLB saved"]}
+        lines.append("3d: " + json.dumps({"seconds": round(dt, 1), "peak_mb": ms.peak_used, "glb": gi}, default=str))
+        if gi["ok"]:
+            row("good", f"3D test: TRELLIS.2 at 512 with textures in {dt:.0f} s (including model loading), "
+                f"{gi['triangles']:,} triangles" + (f", peak {human_mb(ms.peak_used)}" if ms.peak_used else "")
+                + f", model {models['trellis2']['name']}")
+        else:
+            row("bad", "3D test: the GLB is broken: " + "; ".join(gi["problems"]))
+    except (RuntimeError, ComfyError) as e:
+        kind, msg, detail = classify_failure(str(e) + "\n" + log_since_start()[-3000:])
+        row("bad", f"3D test failed: {e}" + (f" ({msg})" if kind != "unknown" else ""))
+        lines.append("3d error: " + clean_text(detail))
+    bexe = tool_exe(settings, "blender")
+    if bexe and glb:
+        tmp = os.path.join(PATHS.data, "blender-check")
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp, exist_ok=True)
+        t0 = time.time()
+        rep, why = run_blender(bexe, {"input": glb, "output": os.path.join(tmp, "check.glb"), "blend": "",
+                                      "previews_dir": tmp, "report": os.path.join(tmp, "report.json"), "name": "check",
+                                      "size_m": 1.0, "max_triangles": 20000, "preview_px": 256, "samples": 16,
+                                      "views": ["three_quarter"]}, os.path.join(tmp, "blender.log"))
+        lines.append("blender: " + json.dumps(rep or {"error": why}, default=str))
+        if rep and rep.get("ok"):
+            row("good", f"Blender {rep.get('blender')}: clean-up and a preview render in {time.time() - t0:.0f} s on "
+                f"{rep.get('render_device', '?')}")
+            if str(rep.get("render_device", "")).startswith("CPU") and (pick_gpu(hw) or {}).get("vendor") == "amd":
+                row("info", "Blender renders previews on the CPU: its HIP support needs AMD's HIP runtime installed on the "
+                            "system (optional; previews are small and fast on the CPU).")
+        else:
+            row("warn", f"Blender: {why or 'failed'}")
+        shutil.rmtree(tmp, ignore_errors=True)
+    elif not bexe:
+        row("info", "No Blender yet (menu 6 installs Misa's own copy).")
+    gexe = tool_exe(settings, "godot")
+    row("info", f"Godot: {tool_version(settings, 'godot')}" if gexe else "No Godot yet (menu 6 installs Misa's own copy).")
+    if glb:
+        with contextlib.suppress(OSError):
+            os.remove(glb)
+    return lines
 
 
 def _report_render(r, row, backend):
@@ -5336,7 +7081,7 @@ def health_findings(settings, hw):
     g = pick_gpu(hw)
     backend = effective_backend(settings, hw)
     if not engine_installed():
-        out.append(("bad", "ComfyUI is not installed: menu 7 (Update) or menu 1 installs it."))
+        out.append(("bad", "ComfyUI is not installed: menu 1 or menu 7 (Update) installs it."))
     else:
         tst = load_state().get("torch") or {}
         if tst.get("backend") and tst.get("backend") != backend:
@@ -5346,9 +7091,27 @@ def health_findings(settings, hw):
         if backend != "cpu" and devs == []:
             out.append(("warn", "PyTorch did not see the graphics card last time (CPU only, slow): check the driver, "
                                 "then Manual Settings -> Repair engine."))
+    v3 = comfy_version_tuple() if engine_installed() else None
+    if v3 and v3 < MIN_COMFY_3D:
+        out.append(("bad", f"ComfyUI {comfy_version()} has no TRELLIS.2 nodes (needs {'.'.join(map(str, MIN_COMFY_3D))}+): menu 7 (Update)."))
+    _, miss3 = models_3d(settings)
+    if miss3:
+        out.append(("bad", "3D models missing: " + ", ".join(ROLE_LABEL_3D[r] for r in miss3)
+                    + ". Menu 5 -> Download a starter model -> TRELLIS.2 3D set."))
+    for tool, why in (("blender", "clean-up, size and previews"), ("godot", "the Godot import check")):
+        if not tool_exe(settings, tool):
+            out.append(("warn" if settings.get(tool) not in ("", "auto") else "info",
+                        f"No {TOOL_LABEL[tool]} yet ({why}): menu 6 -> Install, or it is offered with the first 3D model."
+                        if settings.get(tool) in ("", "auto") else
+                        f"Manual Settings -> {TOOL_LABEL[tool]} points to {settings.get(tool)}, which is not a program."))
+    gp = settings.get("godot_project")
+    if gp and godot_project_problem(gp):
+        out.append(("warn", f"The Godot project folder is gone or wrong: {godot_project_problem(gp)} (menu 6)."))
+    if settings.get("hipblaslt") == "off":
+        out.append(("info", "AMD hipBLASLt is switched off (TORCH_BLAS_PREFER_HIPBLASLT=0) after an error; Manual Settings changes it."))
     mi = current_model_info(settings)
     if not settings.get("model"):
-        out.append(("warn", "No model chosen: put one in models/ and pick it (menu 5)."))
+        out.append(("info", "No picture model chosen (only needed for prompt to 3D and making pictures; menu 5)."))
     elif not mi:
         out.append(("bad", f"The chosen model is missing: {settings.get('model')} (menu 5)."))
     else:
@@ -5400,7 +7163,25 @@ def act_status(settings, hw):
     print(f"   ComfyUI    {comfy_version() or 'not installed'}" + (f"  (Python {tor.get('python')}, PyTorch {tor.get('torch')})" if tor else ""))
     print("   Card       " + (f"{g['name']}, {human_mb(g.get('vram_mb'))}" if g else "none (CPU)") + f", backend {effective_backend(settings, hw)}")
     print(f"   Server     {srv}" + (f" at {server_url(settings)}" if srv in ('ours', 'starting') else ""))
-    print(f"   Model      {model_display(settings)}")
+    m3, miss3 = models_3d(settings)
+    print("   3D models  " + (f"ready ({', '.join(m['name'] for m in m3.values())})" if not miss3 else
+                            f"missing: {', '.join(ROLE_LABEL_3D[r] for r in miss3)}"))
+    for t in ("blender", "godot"):
+        print(f"   {TOOL_LABEL[t]:<10} {tool_version(settings, t) or 'not installed'}" + (f"  ({tool_exe(settings, t)})" if settings.get(t) not in ("", "auto") else ""))
+    print(f"   Godot proj {settings.get('godot_project') or '(not set)'}" + (f"  -> res://{settings.get('godot_folder')}" if settings.get("godot_project") else ""))
+    assets = list_assets()
+    if assets:
+        verdicts = {}
+        for _, q in assets:
+            verdicts[q.get("verdict") or "not checked"] = verdicts.get(q.get("verdict") or "not checked", 0) + 1
+        print(f"   Assets     {len(assets)} ({', '.join(f'{n} {v}' for v, n in sorted(verdicts.items(), key=lambda x: -x[1]))}); newest {assets[0][0]}")
+    last3 = perf_last(kind="3d")
+    if last3:
+        print(f"   Last 3D    {last3.get('seconds')} s at resolution {last3.get('res')} ({last3.get('time')})")
+    for k, f in (st.get("fixes_3d") or {}).items():
+        if settings.get(k) == f.get("value"):
+            print(c(f"   3D fix     {k} = {_fmt(f.get('value'))}: {f.get('why')} ({f.get('time')})", "dim"))
+    print(f"   Pic model  {model_display(settings)}")
     last = perf_last(model_key(settings.get("model")))
     if last:
         print(f"   Last run   {last.get('seconds')} s for {last.get('size', '')} {last.get('steps', '')} steps ({last.get('time')})")
@@ -5444,6 +7225,14 @@ def build_report(settings, hw):
         lines.append("Model: " + json.dumps({k: mi.get(k) for k in ("name", "family", "dtype", "weights_mb", "all_in_one", "error")}))
         plan = compute_plan(settings, hw, mi)
         lines += ["Plan:"] + ["  " + ln for ln in plan_summary(plan, mi)] + ["  note: " + n for n in plan["notes"]]
+    m3, miss3 = models_3d(settings)
+    lines.append("3D models: " + json.dumps({r: {"name": m["name"], "mb": round(m["mb"]), "int8": m.get("int8")}
+                                             for r, m in m3.items()}) + (f" missing={miss3}" if miss3 else ""))
+    lines.append(f"Blender: {tool_version(settings, 'blender')}; Godot: {tool_version(settings, 'godot')}; "
+                 f"3D fixes: {json.dumps(st.get('fixes_3d') or {})}")
+    for aid, q in list_assets()[:3]:
+        lines.append(f"Asset {aid}: {q.get('verdict')} fails={q.get('fails')} warnings={q.get('warnings')} "
+                     f"generate={json.dumps(load_json(os.path.join(PATHS.assets, aid, 'spec.json'), {}).get('generate'))}")
     lines += ["", "Findings:"] + [f"  [{lv}] {tx}" for lv, tx in health_findings(settings, hw)]
     lines += ["", "Updates: " + json.dumps((st.get("updates") or {}).get("log", [])[-5:])]
     lines += ["", "Last 60 lines of the ComfyUI log:", tail(PATHS.server_log, 60)]
@@ -5464,37 +7253,41 @@ def act_report(settings, hw):
     pause()
 
 
-HELP = """Misa {ver} - local AI pictures with ComfyUI, offline and self-adjusting
+HELP = """Misa {ver} - local AI 3D game assets (TRELLIS.2 in ComfyUI, Blender, Godot), offline and self-adjusting
 
 Menu
-  1  Generate      type a prompt, get a picture in outputs/ (options: --seed N --count N --neg "...")
-  2  ComfyUI GUI   ComfyUI's own node editor in your browser (Enter in this window closes it)
-  3  Server        ComfyUI in the background for other programs (API at http://127.0.0.1:8188)
-  4  Workflows     run your own workflow (exported with "Export (API)") from workflows/ with a new prompt
-  5  Models        pick, check or download models (models/checkpoints, models/diffusion_models, ...)
-  6  Custom nodes  switch node packs on/off, install, update
-  7  Update        ComfyUI (tested, rolled back if it fails), PyTorch, custom nodes, Misa itself
-  8  Settings      every option, repair engine, rollback, reset
-  9  Help          this text
-  10 Status        what runs, what is wrong and what to do
-  11 Test          GPU check (send its log), quick/full self-test, Tune (the fastest layout for your card)
+  1  Picture to 3D  a picture of one object -> textured game model (GLB) with previews, a .blend and a QA report
+  2  ComfyUI GUI    ComfyUI's own node editor in your browser (Enter in this window closes it)
+  3  Server         ComfyUI in the background for other programs (API at http://127.0.0.1:8188)
+  4  Pictures       prompt to 3D (reference pictures first, you pick one), make pictures, run saved workflows
+  5  Models         the TRELLIS.2 3D set and picture models: pick, check, download (SHA256-checked)
+  6  Godot/Blender  send an asset to your Godot project, open it in Godot, check an asset again, install/update
+  7  Update         ComfyUI (tested, rolled back if it fails), PyTorch, custom nodes, Misa itself
+  8  Settings       every option (3D resolution, triangle budget, texture size, size in metres ...), custom nodes
+  9  Help           this text
+  10 Status         what runs, what is wrong and what to do
+  11 Test           GPU check (send its log), quick/full self-test, Tune
 
 Command line
   ./misa.sh <number>                 open that menu item
+  ./misa.sh --make3d PICTURE [--name NAME] [--seed N] [--res 512|1024|1536] [--faces N] [--texture-size N]
+                     [--no-texture] [--size-m METRES] [--send]      picture -> assets/<name>_001/exports/<name>_001.glb
+  ./misa.sh --prompt3d "a wooden treasure chest" [--count N] [--seed N] [...]   prompt -> pictures -> 3D (needs a picture model)
+  ./misa.sh --send ASSET [--godot-project PATH]   copy an asset's GLB into your Godot project (res://assets/misa/)
+  ./misa.sh --recheck ASSET          run Blender, the Godot import check and QA again on an asset
+  ./misa.sh --install-tools          download (or update) Misa's own Blender and Godot
   ./misa.sh --generate "prompt" [--seed N] [--count N] [--steps N] [--size WxH] [--neg "..."] [--model FILE]
   ./misa.sh --generate "prompt" --init picture.png [--denoise 0.6]   change a picture (0.1 = a little, 1 = all)
-  ./misa.sh --generate "prompt" --upscale      2x larger picture (sharper with the upscaler from menu 5)
-  ./misa.sh --generate @prompts.txt  one prompt per line (# comments; each line may end with --seed/--count/--neg)
   ./misa.sh --workflow FILE.json ["prompt"]
-  ./misa.sh --gpu-check              the first thing on a new PC: card, driver, PyTorch, a timed render, one log file
-  ./misa.sh --uninstall              remove ComfyUI, its Python and caches (models, pictures, settings stay)
+  ./misa.sh --gpu-check              the first thing on a new PC: card, driver, PyTorch, timed renders, one log file
+  ./misa.sh --uninstall              remove ComfyUI, Blender, Godot and caches (models, assets, settings stay)
   ./misa.sh --status [--json] | --report | --scan | --update | --selftest gpu|quick|full|tune
   ./misa.sh --yes <number>           answer every question with its default
   ./misa.sh --rollback [N]           restore an earlier Misa (works even if misa.py is broken)
   ./misa.sh --version | --help
 
-Folders: models/ (ComfyUI layout), outputs/, inputs/, workflows/, config/, logs/, bin/ (ComfyUI + Python), versions/.
-More: README.md and docs/ (first-run guide, troubleshooting, developer notes)."""
+Folders: assets/ (one folder per 3D model), models/ (ComfyUI layout), outputs/, inputs/, workflows/, config/, logs/,
+bin/ (ComfyUI + Python, Blender, Godot), versions/. More: README.md and docs/."""
 
 
 def act_help(settings, hw):
@@ -5506,7 +7299,13 @@ def act_help(settings, hw):
 # Manual settings
 # --------------------------------------------------------------------------
 SETTING_ROWS = [  # (label, key, advanced)
-    ("Model", "model", False), ("PyTorch backend", "backend", False), ("Memory mode", "vram_mode", False),
+    ("3D: resolution (detail vs memory)", "res3d", False), ("3D: triangle budget", "faces_3d", False),
+    ("3D: textures", "texture_3d", False), ("3D: texture size", "texture_size_3d", False),
+    ("3D: normal + AO maps", "bake_3d", False), ("3D: size in metres", "size_m", False),
+    ("3D: size means", "size_axis_3d", False), ("3D: remove the background", "remove_bg_3d", False),
+    ("3D: preview pictures", "previews_3d", False), ("Godot project folder", "godot_project", False),
+    ("Folder inside the Godot project", "godot_folder", False),
+    ("Picture model", "model", False), ("PyTorch backend", "backend", False), ("Memory mode", "vram_mode", False),
     ("Weight precision", "weights", False), ("Picture width", "width", False), ("Picture height", "height", False),
     ("Steps", "steps", False), ("CFG (guidance)", "cfg", False), ("Sampler", "sampler", False),
     ("Scheduler", "scheduler", False), ("Pictures per job (batch)", "batch", False),
@@ -5514,6 +7313,8 @@ SETTING_ROWS = [  # (label, key, advanced)
     ("Tiled decode", "vae_tiled", False), ("Open finished pictures", "open_images", False),
     ("Automatic ComfyUI updates", "auto_update", False), ("Misa self-update check", "misa_update", False),
     ("Offline mode", "offline", False), ("Load custom nodes", "custom_nodes", False),
+    ("3D: TRELLIS.2 file", "model_3d", True), ("Blender program", "blender", True), ("Godot program", "godot", True),
+    ("AMD hipBLASLt", "hipblaslt", True),
     ("Attention", "attention", True), ("VAE precision", "vae_precision", True), ("Reserve graphics memory (GB)", "reserve_vram_gb", True),
     ("Text encoders (override)", "text_encoders", True), ("VAE file (override)", "vae_file", True),
     ("Live preview", "preview", True), ("ComfyUI-Manager", "manager", True), ("Python for ComfyUI", "python", True),
@@ -5531,6 +7332,24 @@ def edit_setting(settings, hw, key):
     cur = settings.get(key)
     if key == "model":
         return select_model(settings, hw)
+    if key == "model_3d":
+        items = sorted(scan_3d().get("trellis2", []), key=lambda m: m["name"])
+        if not items:
+            info("No TRELLIS.2 model in models/diffusion_models/ (menu 5 downloads it).")
+            return
+        i = choose("TRELLIS.2 file", ["(automatic: the INT8 file)"] + [f"{m['name']}  ({human_mb(m['mb'])}"
+                                                                         f"{', INT8' if m.get('int8') else ''})" for m in items])
+        if i is not None:
+            settings["model_3d"] = "" if i == 0 else rel_to_root(items[i - 1]["path"])
+        return
+    if key == "godot_project":
+        v = ask_picture("Godot project folder (the one with project.godot; empty = none)")
+        why = godot_project_problem(v) if v else None
+        if why:
+            err(why)
+            return
+        settings["godot_project"] = os.path.abspath(v) if v else ""
+        return
     if key == "lora":
         loras = [comfy_name(p) for p in _walk_models("loras")]
         if not loras:
@@ -5587,7 +7406,8 @@ def act_settings(settings, hw):
                    ("Reset all settings", lambda: reset_settings(settings)),
                    ("Hide advanced" if settings.get("show_advanced") else "Show advanced",
                     lambda: settings.__setitem__("show_advanced", not settings.get("show_advanced"))),
-                   ("Free disk space (caches, leftovers)", lambda: act_free_space(settings))]
+                   ("Free disk space (caches, leftovers)", lambda: act_free_space(settings)),
+                   ("Custom nodes (ComfyUI node packs)", lambda: act_nodes(settings, hw))]
         for j, (label, _) in enumerate(actions, n + 1):
             print(f"   {c(str(j).rjust(2) + '.-', 'cyn')} {label}")
         print(f"   {c(' 0.-', 'cyn')} Back")
@@ -5641,9 +7461,11 @@ def act_uninstall(settings, confirmed=False):
     settings and custom nodes stay; after this the folder can simply be deleted, or Misa re-installs on next start."""
     apps = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "applications", "misa.desktop")
     desk = os.path.join(os.path.expanduser("~/Desktop"), "Misa.desktop")
-    targets = [(p, label) for p, label in ((PATHS.bin, "ComfyUI, its Python, PyTorch and the download cache (bin/)"),
+    targets = [(p, label) for p, label in ((PATHS.bin, "ComfyUI, its Python, PyTorch, Blender, Godot and the download cache (bin/)"),
                                            (PATHS.runtime, "Misa's portable Python (runtime/)"),
-                                           (PATHS.temp_dir, "ComfyUI's temporary files"))
+                                           (PATHS.temp_dir, "ComfyUI's temporary files"),
+                                           (PATHS.tool_home, "Blender's and Godot's settings and caches (data/tool-home/)"),
+                                           (PATHS.godot_check, "the scratch Godot project of the import check"))
                if os.path.exists(p) and (os.path.islink(p) or os.listdir(p))]   # empty folders Misa re-creates do not count
     entries = [f for f in (apps, desk) if os.path.isfile(f) and PATHS.root in read_small(f)]
     if not targets and not entries:
@@ -5654,7 +7476,7 @@ def act_uninstall(settings, confirmed=False):
         print(f"   - {label}: {human_mb(dir_size(p) / 2**20)}")
     for f in entries:
         print(f"   - menu/desktop entry {f}")
-    print("  Kept: models/, outputs/, inputs/, workflows/, config/, logs/, custom nodes (moved to custom_nodes-kept/;\n"
+    print("  Kept: assets/ (your 3D models), models/, outputs/, inputs/, workflows/, config/, logs/, custom nodes (moved to custom_nodes-kept/;\n"
           "  a later install puts them back).")
     if not confirmed and not yes("Remove these now?", False):
         info("Nothing was removed.")
@@ -5715,6 +7537,17 @@ def space_items():
     add("broken Python copies set aside", glob.glob(os.path.join(PATHS.runtime, "python.broken-*")))
     add("Misa versions that failed (versions/failed-*)", glob.glob(os.path.join(PATHS.versions, "failed-*.py")))
     add("the GPU check's test model (rebuilt when needed)", [os.path.join(PATHS.models, TINY_CKPT_REL)])
+    st = load_state()
+    for tool in ("blender", "godot"):
+        prev = (st.get(tool + "_prev") or {}).get("version")
+        cur = (st.get(tool) or {}).get("version")
+        if prev and prev != cur:
+            add(f"the previous {TOOL_LABEL[tool]} {prev} (kept to go back to)", [os.path.join(PATHS.bin, tool, prev)])
+        add(f"unfinished {TOOL_LABEL[tool]} downloads and unpacking leftovers",
+            glob.glob(os.path.join(PATHS.bin, tool, "*.part")) + glob.glob(os.path.join(PATHS.bin, tool, ".extract-*")))
+    add("Blender's and Godot's caches and the scratch import-check folders",
+        [os.path.join(PATHS.tool_home, "cache"), PATHS.godot_check, os.path.join(PATHS.data, "blender-check")])
+    add("3D models ComfyUI saved that never became an asset (outputs/misa-3d)", [os.path.join(PATHS.outputs, "misa-3d")])
     add("old logs (misa-selftest-*, misa-gpu-check-* except the newest)",
         sorted(glob.glob(os.path.join(PATHS.logs, "misa-selftest-*.txt")))[:-1]
         + sorted(glob.glob(os.path.join(PATHS.logs, "misa-gpu-check-*.txt")))[:-1])
@@ -5726,7 +7559,7 @@ def act_free_space(settings):
     if not items:
         ok("Nothing to clean up.")
         return pause()
-    print(c("  Free disk space", "b") + "  (models, pictures, workflows and settings are never touched)")
+    print(c("  Free disk space", "b") + "  (3D assets, models, pictures, workflows and settings are never touched)")
     labels = [f"{label}: {human_mb(size / 2**20)}" for label, _, size in items]
     labels.append(f"All of the above: {human_mb(sum(x[2] for x in items) / 2**20)}")
     i = choose("Remove which", labels)
@@ -5762,12 +7595,12 @@ def reset_settings(settings):
 # Main menu
 # --------------------------------------------------------------------------
 MENU = [
-    ("Generate a picture", act_generate),
+    ("Picture to 3D (game-ready model for Godot)", act_make3d),
     ("ComfyUI GUI (node editor in the browser)", act_gui),
     ("ComfyUI server in the background (API)", act_server),
-    ("Run a saved workflow", act_workflows),
+    ("Pictures: prompt to 3D, make pictures, saved workflows", act_pictures),
     ("Models", act_models),
-    ("Custom nodes", act_nodes),
+    ("Godot and Blender", act_godot),
     ("Update", act_update),
     ("Manual Settings", act_settings),
     ("Help", act_help),
@@ -5778,12 +7611,16 @@ MENU = [
 
 def header(settings, hw):
     g = pick_gpu(hw)
-    print(c(f"  Misa {MISA_VERSION}", "b", "mag") + c("  local AI pictures with ComfyUI", "dim"))
+    print(c(f"  Misa {MISA_VERSION}", "b", "mag") + c("  pictures to game-ready 3D for Godot, on this PC", "dim"))
     print(c(f"  {hw['cpu']['name']}, {human_mb(hw['ram']['total_mb'])} RAM, "
             + (f"{g['name']} {human_mb(g.get('vram_mb'))}" if g else "no graphics card") + " | engine: "
             + (f"ComfyUI {comfy_version()}" if engine_installed() else "not installed"), "dim"))
     srv = server_status(settings)
-    print("  Model: " + c(model_display(settings), "cyn") + "   Server: " +
+    m3, miss3 = models_3d(settings)
+    print("  3D: " + (c("ready", "grn") + f" ({m3['trellis2']['name']})" if not miss3 else c(f"{len(miss3)} model file(s) missing (menu 5)", "yel"))
+          + f"   Blender: {tool_version(settings, 'blender') or c('none', 'dim')}   Godot: {tool_version(settings, 'godot') or c('none', 'dim')}"
+          + (f"   project: {os.path.basename(settings['godot_project'].rstrip(os.sep))}" if settings.get("godot_project") else ""))
+    print("  Picture model: " + c(model_display(settings), "cyn") + "   Server: " +
           {"ours": c("running", "grn"), "starting": c("starting", "yel"), "foreign": c("port used by another program", "yel"),
            "stopped": c("stopped", "dim")}[srv])
     ts = tune_status(settings, g)
@@ -5802,7 +7639,8 @@ def first_run(settings, hw):
     if settings.get("wizard_fp"):
         warn("This looks like a different PC than last time; Misa re-plans for it.")
     else:
-        print(c("  Welcome to Misa.", "b") + " It runs ComfyUI for you, tuned to this PC, and works offline after setup.\n")
+        print(c("  Welcome to Misa.", "b") + " It turns a picture into a game-ready 3D model for Godot, on this PC, "
+              "offline after setup.\n")
     g = pick_gpu(hw)
     backend = effective_backend(settings, hw)
     print(f"  This PC: {hw['cpu']['name']}, {human_mb(hw['ram']['total_mb'])} RAM, "
@@ -5816,13 +7654,19 @@ def first_run(settings, hw):
             warn("The engine was installed for another PC/card.")
             want_repair = yes("Repair it for this PC now?", True)
     pick = None
-    if not list_models():
-        rec = recommended_starter(hw)
-        info("No model yet. A good first model for this PC: " + rec["label"] + ".")
-        if yes("Download it now (from Hugging Face, checked with SHA256)?", True):
-            pick = rec
+    _, miss3 = models_3d(settings)
+    if miss3:
+        info("The 3D models are not here yet: the TRELLIS.2 3D set (8.7 GB: TRELLIS.2, its shape and texture VAEs, "
+             "DINOv3, BiRefNet).")
+        if yes("Download them now (from Hugging Face, checked with SHA256)?", True):
+            pick = next(s for s in STARTER if s["id"] == "trellis2")
         else:
-            info("Later: menu 5 -> Download a starter model, or copy your own .safetensors into models/checkpoints/.")
+            info("Later: menu 5 -> Download a starter model -> TRELLIS.2 3D set.")
+    tools = [t for t in ("blender", "godot") if not tool_exe(settings, t) and settings.get(t) in ("", "auto")]
+    if tools and not yes(f"Also download Misa's own {' and '.join(TOOL_LABEL[t] for t in tools)} (about "
+                         f"{470 if len(tools) == 2 else 400 if tools == ['blender'] else 70} MB; clean-up, previews and the "
+                         "Godot import check; nothing is installed on the system)?", True):
+        tools = []
     want_check = (want_install or want_repair or engine_installed()) and \
         (load_state().get("gpu_check") or {}).get("fingerprint") != hw.get("fingerprint")
     if want_check:
@@ -5836,21 +7680,21 @@ def first_run(settings, hw):
         install_engine(settings, hw)
     elif want_repair:
         repair_engine(settings, hw)
+    for t in tools:
+        install_tool(settings, t)
     if bg:
         got = bg.wait()
         if got:
             ok(f"Downloaded {', '.join(os.path.basename(f) for f in got)}.")
-            switch_model(settings, rel_to_root(got[0]))
-            save_settings(settings)
+            if pick["id"] not in STARTER_NOT_A_MODEL:
+                switch_model(settings, rel_to_root(got[0]))
+                save_settings(settings)
         else:
             err(f"The model download failed: {bg.error}. Menu 5 tries again (it continues where it stopped).")
-    if not settings.get("model") and list_models():
+    if not settings.get("model") and len(list_models()) == 1:
         ms = list_models()
-        if len(ms) == 1:
-            switch_model(settings, rel_to_root(ms[0]))
-            ok(f"Using the only model found: {os.path.basename(ms[0])}")
-        else:
-            select_model(settings, hw)
+        switch_model(settings, rel_to_root(ms[0]))
+        ok(f"Picture model (for prompt to 3D): {os.path.basename(ms[0])}")
     if want_check and engine_installed():
         act_gpu_check(settings, hw, confirmed=True, wait=False)
     if want_install or pick:
@@ -5858,8 +7702,8 @@ def first_run(settings, hw):
     if not ((want_install or want_repair) and not engine_installed()):
         settings["wizard_fp"] = hw["fingerprint"]   # a failed install asks again on the next start (it continues there)
         save_settings(settings)
-    if engine_installed() and current_model_info(settings) and (want_install or pick):
-        ok("Ready. Type your first prompt below.")
+    if engine_installed() and not models_3d(settings)[1] and (want_install or pick):
+        ok("Ready. Give Misa a picture of one object (menu 1).")
         return "1"
     pause()
     return None
@@ -5884,9 +7728,10 @@ def acquire_instance_lock():
 
 
 FLAGS_WITH_VALUE = ("--generate", "--workflow", "--seed", "--count", "--steps", "--size", "--neg", "--model", "--out",
-                    "--selftest", "--rollback", "--init", "--denoise")
+                    "--selftest", "--rollback", "--init", "--denoise", "--make3d", "--prompt3d", "--name", "--res",
+                    "--faces", "--texture-size", "--size-m", "--send", "--godot-project", "--recheck")
 KNOWN_FLAGS = FLAGS_WITH_VALUE + ("--help", "-h", "--version", "--report", "--status", "--scan", "--yes", "-y", "--json", "--upscale",
-                                  "--update", "--gpu-check", "--uninstall")
+                                  "--update", "--gpu-check", "--uninstall", "--no-texture", "--install-tools")
 
 
 def parse_cli(args):
@@ -5900,10 +7745,10 @@ def parse_cli(args):
                 raise ValueError(f"Unknown option: {a}")
             flags.add(a)
             if a in FLAGS_WITH_VALUE:
-                if i + 1 < len(args) and not (args[i + 1].startswith("--") and args[i + 1] in KNOWN_FLAGS):
+                if i + 1 < len(args) and args[i + 1] not in KNOWN_FLAGS:
                     values[a] = args[i + 1]
                     i += 1
-                elif a not in ("--rollback", "--selftest", "--workflow"):
+                elif a not in ("--rollback", "--selftest", "--workflow", "--send"):
                     raise ValueError(f"{a} needs a value")
         else:
             pos.append(a)
@@ -6015,6 +7860,89 @@ def cli_generate(settings, hw, cli):
     return 0 if files and not failed else 1
 
 
+def cli_3d(settings, hw, cli):
+    """--make3d / --prompt3d / --send / --recheck / --install-tools / --godot-project from the command line."""
+    v, fl = cli["values"], cli["flags"]
+    if "--godot-project" in v:
+        why = godot_project_problem(v["--godot-project"])
+        if why:
+            err(why)
+            return 2
+        settings["godot_project"] = os.path.abspath(os.path.expanduser(v["--godot-project"]))
+        save_settings(settings)
+        ok(f"Godot project: {settings['godot_project']}")
+    if "--install-tools" in fl:
+        good = bool(install_tool(settings, "blender")) & bool(install_tool(settings, "godot"))
+        if not fl & {"--make3d", "--prompt3d", "--send", "--recheck"}:
+            return 0 if good else 1
+    ov = {}
+    try:
+        if "--res" in v:
+            if v["--res"] not in SETTING_CHOICES["res3d"][1:]:
+                raise ValueError("--res must be 512, 1024, 1536 or 2048")
+            ov["res3d"] = v["--res"]
+        if "--faces" in v:
+            if not is_uint(v["--faces"]) or setting_problem("faces_3d", int(v["--faces"])):
+                raise ValueError("--faces must be a whole number 500-2000000")
+            ov["faces_3d"] = int(v["--faces"])
+        if "--texture-size" in v:
+            if v["--texture-size"] not in SETTING_CHOICES["texture_size_3d"][1:]:
+                raise ValueError("--texture-size must be 512, 1024, 2048 or 4096")
+            ov["texture_size_3d"] = v["--texture-size"]
+        if "--size-m" in v:
+            if setting_problem("size_m", v["--size-m"]):
+                raise ValueError("--size-m must be a size in metres, 0.01-1000")
+            ov["size_m"] = v["--size-m"]
+        seed = int(v["--seed"]) if "--seed" in v else None
+        count = int(v.get("--count", "4"))
+        if not 1 <= count <= 16:
+            raise ValueError("--count must be 1-16")
+    except ValueError as e:
+        err(str(e).replace("invalid literal for int() with base 10", "not a whole number"))
+        return 2
+    if "--no-texture" in fl:
+        ov["texture_3d"] = False
+    RT.overrides = ov
+    aid = None
+    try:
+        if "--recheck" in v:
+            aid = asset_slug(v["--recheck"]) if not os.path.isdir(os.path.join(PATHS.assets, v["--recheck"])) else v["--recheck"]
+            if not os.path.isfile(os.path.join(PATHS.assets, aid, "raw", f"{aid}_raw.glb")):
+                err(f"No asset {v['--recheck']} with a raw model in assets/.")
+                return 1
+            qa = finish_asset(settings, hw, aid)
+            return 0 if qa.get("verdict") != "fail" else 1
+        if fl & {"--make3d", "--prompt3d"}:
+            if not engine_installed():
+                err("ComfyUI is not installed yet: start ./misa.sh once (or ./misa.sh --yes 7).")
+                return 1
+            if "--make3d" in v:
+                aid = make_3d(settings, hw, v["--make3d"], name=v.get("--name"), seed=seed)
+            elif "--prompt3d" in v:
+                aid = prompt_to_3d(settings, hw, v["--prompt3d"], count=count, seed=seed, name=v.get("--name"))
+            else:
+                err(("--make3d needs a picture" if "--make3d" in fl else "--prompt3d needs a description") + ".")
+                return 2
+            if not aid:
+                return 1
+            qa = load_json(os.path.join(PATHS.assets, aid, "qa.json"), {})
+            print(os.path.join(PATHS.assets, aid, "exports", f"{aid}.glb"))
+            if "--send" in fl and not send_to_godot(settings, aid):
+                return 1
+            return 0 if isinstance(qa, dict) and qa.get("verdict") != "fail" else 1
+        if "--send" in fl:
+            if not v.get("--send"):
+                items = list_assets()
+                if not items:
+                    err("No assets yet.")
+                    return 1
+                v["--send"] = items[0][0]
+            return 0 if send_to_godot(settings, v["--send"]) else 1
+        return 0
+    finally:
+        RT.overrides = {}
+
+
 def menu_loop(settings, hw, direct=None):
     while True:
         if direct:
@@ -6072,7 +8000,8 @@ def main():
     read_only = bool(fl & {"--status", "--report", "--scan"})
     RT.read_only = read_only
     RT.noninteractive = bool(fl & {"--yes", "-y", "--status", "--report", "--scan", "--json", "--generate", "--workflow",
-                                   "--update", "--selftest", "--gpu-check"})
+                                   "--update", "--selftest", "--gpu-check", "--make3d", "--prompt3d", "--send", "--recheck",
+                                   "--install-tools", "--godot-project"})
     if not read_only:
         ensure_dirs()
     settings = load_settings()
@@ -6124,6 +8053,8 @@ def main():
     if "--selftest" in fl:
         passed = act_selftest(settings, hw, vals.get("--selftest") or "quick", confirmed=True)
         sys.exit(0 if passed in (True, None) else 1)
+    if fl & {"--make3d", "--prompt3d", "--send", "--recheck", "--install-tools", "--godot-project"}:
+        sys.exit(cli_3d(settings, hw, cli))     # the exit hook stops Misa's ComfyUI unless it runs for others (menu 3)
     if fl & {"--generate", "--workflow"}:
         if not engine_installed():
             err("ComfyUI is not installed yet: start ./misa.sh once (or ./misa.sh --yes 7).")
