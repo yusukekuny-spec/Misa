@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.1.0"
+MISA_VERSION = "0.1.1"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -3902,10 +3902,12 @@ def compute_plan3d(settings, hw, plan):
         res = 512 if cpu or (free and free < 14000) else (1536 if free >= 20000 else 1024)
         if res == 512 and not cpu:
             notes.append(f"3D resolution 512 (the card has {human_mb(free)} free; 1024 wants about 14 GB)")
+        elif not free and not cpu:            # unknown free memory is not plenty: the middle, never 1536
+            notes.append("3D resolution 1024 (the card's free memory is unknown; running out steps down by itself)")
     res = int(res)
     tex = settings.get("texture_size_3d")
     if tex == "auto":
-        tex = 1024 if cpu or (free and free < 10000) else 2048
+        tex = 1024 if cpu or not free or free < 10000 else 2048
     tex = int(tex)
     texture = bool(settings.get("texture_3d"))
     faces = int(settings.get("faces_3d"))
@@ -4066,6 +4068,14 @@ def asset_slug(text):
     return s or "asset"
 
 
+ASSET_ID = re.compile(r"^[a-z0-9][a-z0-9_]{0,59}$")
+
+
+def valid_asset_id(aid):
+    """An asset id is a folder name Misa made (asset_slug + _NNN): no paths, no dots, nothing else."""
+    return isinstance(aid, str) and bool(ASSET_ID.match(aid))
+
+
 def new_asset_id(base):
     base = asset_slug(base)
     os.makedirs(PATHS.assets, exist_ok=True)
@@ -4206,19 +4216,11 @@ def view_set(path):
     else None. A zip is unpacked into inputs/ (pictures only, by base name; nothing outside that folder is written)."""
     path = os.path.expanduser(path)
     if os.path.isfile(path) and path.lower().endswith(".zip"):
-        with open(path, "rb") as f:
-            digest = hashlib.sha256(f.read()).hexdigest()[:8]
-        dest = os.path.join(PATHS.inputs, f"misa-views-{digest}")
-        os.makedirs(dest, exist_ok=True)
+        dest = os.path.join(PATHS.inputs, "misa-views-" + file_sha256(path)[:32])
         try:
-            with zipfile.ZipFile(path) as z:
-                for zi in z.infolist():
-                    base = os.path.basename(zi.filename.replace("\\", "/"))
-                    if zi.is_dir() or not VIEW_FILE.match(base) or base.startswith(".") or zi.file_size > 200 * 2**20:
-                        continue
-                    with z.open(zi) as src, open(os.path.join(dest, base), "wb") as out:
-                        shutil.copyfileobj(src, out)
-        except (zipfile.BadZipFile, OSError) as e:
+            unpack_views_zip(path, dest)
+        except (zipfile.BadZipFile, OSError, RuntimeError, EOFError) as e:
+            shutil.rmtree(dest, ignore_errors=True)
             raise ValueError(f"cannot read {os.path.basename(path)}: {e}")
         folder, want = dest, None
     elif os.path.isdir(path):
@@ -4235,11 +4237,61 @@ def view_set(path):
     sets = {k: v for k, v in sets.items() if "front" in v}
     if not sets:
         return None
-    if len(sets) > 1:
-        warn(f"{len(sets)} sets of views in {os.path.basename(path)}: using '{sorted(sets)[0]}' "
-             "(give one set per folder or zip).")
-    name = sorted(sets)[0]
+    if len(sets) > 1:                         # guessing could make the wrong object: say so and let the user choose
+        names = sorted(sets)
+        raise ValueError(f"{len(sets)} sets of views in {os.path.basename(path)} ({', '.join(names[:6])}"
+                         + (", ..." if len(names) > 6 else "") + "): give one set per folder or zip, or give the "
+                         f"<name>_front file of the one you want (e.g. {os.path.basename(sets[names[0]]['front'])}).")
+    name = next(iter(sets))
     return name, sets[name]
+
+
+VIEWS_ZIP_MAX_ENTRIES = 2000              # entries in the whole zip (anything more is not a delivery of 4 pictures)
+VIEWS_ZIP_MAX_PICTURES = 64
+VIEWS_ZIP_MAX_FILE = 200 * 2**20
+VIEWS_ZIP_MAX_TOTAL = 800 * 2**20
+
+
+def unpack_views_zip(path, dest):
+    """Unpack the view pictures of a zip into dest, by base name only (nothing outside dest is written). Refuses
+    zips that are too big or too many files, links, and two pictures with the same name; sizes are counted while
+    unpacking, not taken from the zip's own (forgeable) headers."""
+    import stat as _stat
+    with zipfile.ZipFile(path) as z:
+        infos = z.infolist()
+        if len(infos) > VIEWS_ZIP_MAX_ENTRIES:
+            raise RuntimeError(f"it has {len(infos)} entries; a set of views has 4 pictures")
+        picks, seen = [], {}
+        for zi in infos:
+            base = os.path.basename(zi.filename.replace("\\", "/"))
+            if zi.is_dir() or base.startswith(".") or not VIEW_FILE.match(base):
+                continue
+            if _stat.S_ISLNK(zi.external_attr >> 16):
+                raise RuntimeError(f"{zi.filename} is a link, not a picture")
+            if base.lower() in seen:
+                raise RuntimeError(f"two pictures are named {base} ({seen[base.lower()]} and {zi.filename})")
+            seen[base.lower()] = zi.filename
+            picks.append((zi, base))
+        if len(picks) > VIEWS_ZIP_MAX_PICTURES:
+            raise RuntimeError(f"it has {len(picks)} view pictures; give one set (4 pictures) per zip")
+        shutil.rmtree(dest, ignore_errors=True)       # a fresh folder: nothing left from an earlier or partial unpack
+        os.makedirs(dest)
+        total = 0
+        for zi, base in picks:
+            out_path = os.path.join(dest, base)
+            written = 0
+            with z.open(zi) as src, open(out_path, "xb") as out:
+                while True:
+                    block = src.read(1 << 20)
+                    if not block:
+                        break
+                    written += len(block)
+                    total += len(block)
+                    if written > VIEWS_ZIP_MAX_FILE:
+                        raise RuntimeError(f"{base} is larger than {VIEWS_ZIP_MAX_FILE >> 20} MB")
+                    if total > VIEWS_ZIP_MAX_TOTAL:
+                        raise RuntimeError(f"the pictures add up to more than {VIEWS_ZIP_MAX_TOTAL >> 20} MB")
+                    out.write(block)
 
 
 def sheet_views(r):
@@ -4322,6 +4374,7 @@ def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=Non
         err(str(e))
         return None
     unet_role = "pixal3d_mv" if views else ("pixal3d" if engine_3d(settings, models) == "pixal3d" else "trellis2")
+    forced_engine = RT.overrides.get("engine_3d") in ("pixal3d", "trellis2")
     aid = new_asset_id(name or os.path.splitext(os.path.basename(original))[0])
     adir = os.path.join(PATHS.assets, aid)
     for sub in ("reference", "raw", "work", "previews", "exports"):
@@ -4337,7 +4390,8 @@ def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=Non
             "source": source or dict({"picture": os.path.basename(original)},
                                      **({"used": "views " + ", ".join(views) if views else "first figure of several"}
                                         if cropped or views else {})),
-            "engine": unet_role,
+            "engine": unet_role, "engine_chosen_by": "command line" if forced_engine else
+            ("setting" if settings.get("engine_3d") in ("pixal3d", "trellis2") else "auto"),
             "size_m": to_num(RT.overrides.get("size_m", settings.get("size_m")), 1.0),
             "triangle_budget": int(RT.overrides.get("faces_3d", settings.get("faces_3d"))),
             "misa": MISA_VERSION, "comfyui": comfy_version(),
@@ -4383,7 +4437,10 @@ def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=Non
             elif kind == "int8" and ("model_3d", "bf16") not in tried:
                 tried.add(("model_3d", "bf16"))
                 bf = next((m for m in scan_3d().get("trellis2", []) if not m.get("int8")), None)
-                # (Pixal3D INT8 failing: TRELLIS.2 full precision is the way through, below)
+                # (Pixal3D INT8 failing: TRELLIS.2 full precision is the way through, below; not when the engine
+                # was chosen on the command line: then it is used or it fails, and no setting changes)
+                if forced_engine and unet_role != "trellis2":
+                    bf = None
                 if bf:
                     fix = ("model_3d", rel_to_root(bf["path"]), "the INT8 " + ROLE_LABEL_3D[unet_role].split(" diffusion")[0]
                            + " weights do not run on this card")
@@ -4402,12 +4459,16 @@ def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=Non
                 print(f"    ({msg})")
             if kind == "gpu_fault":
                 print(GPU_FAULT_HELP)
+            elif kind == "int8" and forced_engine and unet_role != "trellis2":
+                print(f"    You chose --engine3d {RT.overrides.get('engine_3d')}; its INT8 weights do not run on this card. "
+                      "Use --engine3d trellis2 (or leave --engine3d out and Misa picks one that works).")
             elif kind == "int8":
                 print("    Menu 5 -> Download a starter model -> 'TRELLIS.2 full-precision weights' (10 GB) works on every card.")
             elif kind == "memory":
                 print("    Misa already tried everything it can change" + (f" ({', '.join(sorted(k for k, _ in tried))})" if tried else "")
                       + ".\n    Next: close other programs that use the graphics card, or set a lower 3D resolution in Manual Settings.")
-            save_json(os.path.join(adir, "qa.json"), {"verdict": "failed", "stage": "generate", "error": clean_text(str(e))[:400]})
+            save_json(os.path.join(adir, "qa.json"), {"verdict": "fail", "stage": "generate", "fails": [clean_text(str(e))[:400]],
+                                                      "warnings": [], "error": clean_text(str(e))[:400]})
             return None
     dt = time.time() - t0
     raw = os.path.join(adir, "raw", f"{aid}_raw.glb")
@@ -4474,6 +4535,86 @@ def _image_size(b):
 
 
 def glb_info(path):
+    """Facts and problems of a GLB file (see _glb_info). Never raises: a file that breaks the reader is a problem."""
+    try:
+        return _glb_info(path)
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError, struct.error,
+            RecursionError, MemoryError) as e:
+        return {"ok": False, "file": os.path.basename(path),
+                "problems": [f"the file's structure is broken ({type(e).__name__}: {str(e)[:120]})"]}
+
+
+def _glb_refs(gl):
+    """Problems with references between the parts of a glTF (an index that points to nothing). Godot and other
+    readers fail or silently drop such parts; Misa's own checks would otherwise pass them."""
+    pr = []
+
+    def lst(key):
+        v = gl.get(key)
+        return v if isinstance(v, list) else []
+    n = {k: len(lst(k)) for k in ("nodes", "meshes", "materials", "textures", "images", "samplers", "accessors",
+                                  "bufferViews", "buffers", "scenes")}
+
+    def bad(i, key):
+        return not (isinstance(i, int) and not isinstance(i, bool) and 0 <= i < n[key])
+    for key in n:
+        if not all(isinstance(x, dict) for x in lst(key)):
+            pr.append(f"an entry of '{key}' is not an object")
+    seen = set()
+
+    def note(text):
+        if text not in seen:
+            seen.add(text)
+            pr.append(text)
+    if "scene" in gl and bad(gl["scene"], "scenes"):
+        note("the default scene does not exist")
+    for sc in lst("scenes"):
+        if isinstance(sc, dict) and any(bad(i, "nodes") for i in sc.get("nodes") or []):
+            note("a scene lists a node that does not exist")
+    for nd in lst("nodes"):
+        if not isinstance(nd, dict):
+            continue
+        if "mesh" in nd and bad(nd["mesh"], "meshes"):
+            note("a node points to a mesh that does not exist")
+        if any(bad(i, "nodes") for i in nd.get("children") or []):
+            note("a node has a child that does not exist")
+    for m in lst("meshes"):
+        for p in (m.get("primitives") or []) if isinstance(m, dict) else []:
+            if not isinstance(p, dict):
+                note("a mesh part is not an object")
+                continue
+            if "material" in p and bad(p["material"], "materials"):
+                note("a mesh part uses a material that does not exist")
+            if "indices" in p and bad(p["indices"], "accessors"):
+                note("a mesh part's triangle list does not exist")
+            if any(bad(i, "accessors") for i in (p.get("attributes") or {}).values()):
+                note("a mesh part's vertex data does not exist")
+    for mat in lst("materials"):
+        if not isinstance(mat, dict):
+            continue
+        pbr = mat.get("pbrMetallicRoughness") or {}
+        refs = [pbr.get("baseColorTexture"), pbr.get("metallicRoughnessTexture"), mat.get("normalTexture"),
+                mat.get("occlusionTexture"), mat.get("emissiveTexture")]
+        if any(isinstance(t, dict) and bad(t.get("index"), "textures") for t in refs):
+            note("a material uses a texture that does not exist")
+    for t in lst("textures"):
+        if isinstance(t, dict) and "source" in t and bad(t["source"], "images"):
+            note("a texture uses an image that does not exist")
+        if isinstance(t, dict) and "sampler" in t and bad(t["sampler"], "samplers"):
+            note("a texture uses a sampler that does not exist")
+    for im in lst("images"):
+        if isinstance(im, dict) and "bufferView" in im and bad(im["bufferView"], "bufferViews"):
+            note("an image's data does not exist")
+    for a in lst("accessors"):
+        if isinstance(a, dict) and "bufferView" in a and bad(a["bufferView"], "bufferViews"):
+            note("vertex or index data points to a block that does not exist")
+    for bv in lst("bufferViews"):
+        if isinstance(bv, dict) and bad(bv.get("buffer", 0), "buffers") and n["buffers"]:
+            note("a data block points to a buffer that does not exist")
+    return pr
+
+
+def _glb_info(path):
     """Facts and problems of a GLB file: triangles, vertices, materials, textures (with sizes), size in metres
     (Y up), UVs, normals, broken data (cut file, NaN positions, indices past the vertex list). Stdlib only."""
     out = {"ok": False, "problems": [], "file": os.path.basename(path)}
@@ -4513,6 +4654,7 @@ def glb_info(path):
         pr.append("no JSON part")
         return out
     out["generator"] = clean_text(str((gl.get("asset") or {}).get("generator", "")))[:80]
+    pr.extend(_glb_refs(gl))
     acc, views = gl.get("accessors") or [], gl.get("bufferViews") or []
 
     def read_acc(i, limit=50_000_000):
@@ -4594,7 +4736,7 @@ def glb_info(path):
     roots = (scenes[gl.get("scene", 0)].get("nodes") if scenes and isinstance(gl.get("scene", 0), int)
              and gl.get("scene", 0) < len(scenes) else None) or list(range(len(nodes)))
     lo, hi = [math.inf] * 3, [-math.inf] * 3
-    stack = [(r, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], 0) for r in roots if isinstance(r, int) and r < len(nodes)]
+    stack = [(r, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], 0) for r in roots if isinstance(r, int) and 0 <= r < len(nodes)]
     while stack:
         ni, parent, depth = stack.pop()
         if depth > 64:
@@ -4609,7 +4751,7 @@ def glb_info(path):
                         wpt = [mw[r] * cx + mw[4 + r] * cy + mw[8 + r] * cz + mw[12 + r] for r in range(3)]
                         for k in range(3):
                             lo[k], hi[k] = min(lo[k], wpt[k]), max(hi[k], wpt[k])
-        stack += [(ch, mw, depth + 1) for ch in nd.get("children") or [] if isinstance(ch, int) and ch < len(nodes)]
+        stack += [(ch, mw, depth + 1) for ch in nd.get("children") or [] if isinstance(ch, int) and 0 <= ch < len(nodes)]
     if lo[0] <= hi[0]:
         out["size_m"] = [round(hi[k] - lo[k], 4) for k in range(3)]
         out["min_y"] = round(lo[1], 4)
@@ -5300,8 +5442,9 @@ def godot_check(exe, glb, timeout=600):
         f.write(GODOT_CHECK_SCRIPT)
     shutil.copy2(glb, os.path.join(proj, "asset.glb"))
     out = {"ok": False, "errors": []}
-    logs = []
-    for args, t in ((["--headless", "--path", proj, "--import"], timeout), (["--headless", "--path", proj, "--script", "res://misa_check.gd"], 300)):
+    logs, codes = [], []
+    for step, args, t in (("import", ["--headless", "--path", proj, "--import"], timeout),
+                          ("check", ["--headless", "--path", proj, "--script", "res://misa_check.gd"], 300)):
         try:
             r = subprocess.run([exe] + args, capture_output=True, text=True, timeout=t, env=tool_env(), errors="replace")
         except subprocess.TimeoutExpired:
@@ -5311,15 +5454,28 @@ def godot_check(exe, glb, timeout=600):
             out["errors"].append(f"Godot could not start ({e.strerror or e})")
             return out
         logs.append(re.sub(r"\x1b\[[0-9;]*m", "", (r.stdout or "") + (r.stderr or "")))
+        codes.append((step, r.returncode))
     text = "\n".join(logs)
     out["errors"] = [ln.strip()[:240] for ln in text.splitlines() if re.match(r"\s*(ERROR|SCRIPT ERROR):", ln)][:20]
+    out["exit_codes"] = {step: rc for step, rc in codes}
+    for step, rc in codes:
+        if rc != 0:         # a crash or a failed import that printed no ERROR line still fails the check
+            out["errors"].append(f"Godot's {step} step ended with exit code {rc}")
     m = re.search(r"^MISA_CHECK (\{.*\})\s*$", text, re.M)
     if not m:
         out["errors"].append("Godot gave no result" + (f" (last line: {text.strip().splitlines()[-1][:160]})" if text.strip() else ""))
         return out
-    with contextlib.suppress(ValueError):
-        out.update(json.loads(m.group(1)))
-    out["ok"] = bool(out.get("ok")) and not out["errors"]
+    try:
+        res = json.loads(m.group(1))
+    except ValueError:
+        res = None
+    if not isinstance(res, dict):
+        out["errors"].append("Godot's result could not be read")
+        return out
+    out.update({k: v for k, v in res.items() if k not in ("errors", "exit_codes")})
+    if res.get("error"):
+        out["errors"].insert(0, str(res["error"])[:240])
+    out["ok"] = res.get("ok") is True and not out["errors"]
     return out
 
 
@@ -5395,10 +5551,47 @@ def finish_asset(settings, hw, aid, quiet=False):
         qa["warnings"].append("not checked in Godot (no Godot program)")
     qa["previews"] = [rel_to_root(p) for p in sorted(glob.glob(os.path.join(adir, "previews", "*.png")))]
     qa["verdict"] = "fail" if qa["fails"] else ("pass" if not qa["warnings"] else "pass with notes")
+    if os.path.isfile(export):
+        qa["export_sha256"] = file_sha256(export)      # the QA verdict holds for this exact file only
     save_json(os.path.join(adir, "qa.json"), qa)
     if not quiet:
         print_asset_summary(aid, qa)
     return qa
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+QA_PASSED = ("pass", "pass with notes")
+
+
+def qa_state(aid):
+    """Whether an asset's game file may go into a game: ('ok' | 'fail' | 'unchecked' | 'stale', qa dict, reason).
+    Fails closed: no qa.json, an unknown verdict, or a game file that changed after the check all count as not ok."""
+    if not valid_asset_id(aid):
+        return "unchecked", {}, "it is not an asset name"
+    adir = os.path.join(PATHS.assets, aid)
+    qa = load_json(os.path.join(adir, "qa.json"), None)
+    if not isinstance(qa, dict) or not qa.get("verdict"):
+        return "unchecked", {}, "it has no QA result"
+    verdict = str(qa.get("verdict")).lower()
+    if verdict in ("fail", "failed"):
+        return "fail", qa, "it failed QA" + (": " + str((qa.get("fails") or [qa.get("error") or ""])[0])[:160]
+                                             if (qa.get("fails") or qa.get("error")) else "")
+    if verdict not in QA_PASSED:
+        return "unchecked", qa, f"its QA result is unknown ({verdict[:40]})"
+    export = os.path.join(adir, "exports", f"{aid}.glb")
+    want = qa.get("export_sha256")
+    if not want:
+        return "stale", qa, "its QA result is from before Misa 0.1.1 (no checksum of the game file)"
+    if not os.path.isfile(export) or file_sha256(export) != want:
+        return "stale", qa, "the game file changed after its QA check"
+    return "ok", qa, ""
 
 
 def print_asset_summary(aid, qa):
@@ -5437,6 +5630,9 @@ def godot_project_problem(path):
 def send_to_godot(settings, aid, quiet=False):
     """Copy an asset's game GLB into the Godot project (settings: godot_project / godot_folder). Never overwrites a
     different file without asking. Returns the destination path or None."""
+    if not valid_asset_id(aid):
+        err(f"'{clean_text(str(aid))[:60]}' is not an asset name (see menu 6 or assets/).")
+        return None
     why = godot_project_problem(settings.get("godot_project"))
     if why:
         err(f"Cannot send to Godot: {why}. Menu 6 -> Choose the Godot project folder (or --godot-project PATH).")
@@ -5445,9 +5641,16 @@ def send_to_godot(settings, aid, quiet=False):
     if not os.path.isfile(src):
         err(f"{aid} has no game file yet (assets/{aid}/exports/{aid}.glb).")
         return None
-    qa = load_json(os.path.join(PATHS.assets, aid, "qa.json"), {})
-    if isinstance(qa, dict) and qa.get("verdict") == "fail" and not yes(f"{aid} failed QA. Send it anyway?", False):
-        return None
+    state, _qa, why = qa_state(aid)
+    if state != "ok":
+        fix = ("menu 6 -> Check an asset again (or --recheck " + aid + ")") if state != "fail" else \
+              "fix it (assets/" + aid + "/qa.json lists why) or make it again"
+        if RT.noninteractive:
+            err(f"Not sent: {aid} {why}. {fix[0].upper() + fix[1:]}.")
+            return None
+        warn(f"{aid}: {why}. Usually: {fix}.")
+        if not yes(f"Send {aid} to the Godot project anyway?", False):
+            return None
     proj = os.path.abspath(os.path.expanduser(settings.get("godot_project")))
     sub = (settings.get("godot_folder") or "assets/misa").strip("/\\")
     dest_dir = os.path.abspath(os.path.join(proj, sub))
@@ -5931,10 +6134,44 @@ STARTER_NOT_A_MODEL = ("flux_te", "upscaler", "qwen_edit_lightning", "qwen_edit_
                        "trellis2_bf16", "pixal3d", "pixal3d_mv")   # helpers, not picture models
 
 
-def hf_file_info(repo, path):
-    """(size, sha256) of a Hugging Face file from the repository's file list."""
+# The 3D files Misa's pipeline was verified with: (repo, path) -> (commit, sha256, bytes). Downloaded from that exact
+# commit and checked against that checksum, whatever the repository's newest state is (a changed file is refused, so a
+# new Misa version has to be tested with it first). Read from Hugging Face on 2026-12-19.
+HF_PINNED = {
+    ("Comfy-Org/TRELLIS.2", "diffusion_models/trellis_2_int8_convrot.safetensors"):
+        ("430a9d09b2416687018c8fe8edced2ad4858a439", "d01952ad137213f6a868f86b6b877026276f84af5eec23069217475a0bad3a31", 5253048192),
+    ("Comfy-Org/TRELLIS.2", "diffusion_models/trellis_2_bf16.safetensors"):
+        ("430a9d09b2416687018c8fe8edced2ad4858a439", "bf8ebe29f2d73722ca8a17b7aa65ef07650eb26d04799ae600482058f96921b5", 10338297616),
+    ("Comfy-Org/Pixal3D", "diffusion_models/pixal3d_int8_convrot.safetensors"):
+        ("18e1dedea2294d98e81a74897e6e760fb268ac07", "4621eac3b715484f79303c7152af641fe0b2b14f4d0e3d394fd6922d00f955ec", 5584555824),
+    ("Comfy-Org/Pixal3D", "diffusion_models/pixal3d_multiview_int8_convrot.safetensors"):
+        ("18e1dedea2294d98e81a74897e6e760fb268ac07", "6b1eb3328930d921d3b57508d9c46cceec1c174dcedeebc14f176ab67d49f477", 5584555824),
+    ("Comfy-Org/Pixal3D", "vae/trellis_2_shape_vae_bf16.safetensors"):
+        ("18e1dedea2294d98e81a74897e6e760fb268ac07", "de0cb4949a76c59ee5c091a995a69bcc8c51d5aeda939f0c641a50d2a72341f4", 1095844024),
+    ("Comfy-Org/Pixal3D", "vae/trellis_2_texture_vae_bf16.safetensors"):
+        ("18e1dedea2294d98e81a74897e6e760fb268ac07", "714e5ebf094a610e12a8e3b5175c18a62f37f6ea4218acb6073644456b73ab0e", 948461364),
+    ("Comfy-Org/Pixal3D", "clip_vision/dino_v3_L_naf_fp32.safetensors"):
+        ("18e1dedea2294d98e81a74897e6e760fb268ac07", "4ad2ec4e0879a5b5b04cd97325cc37da954a7b6edca5170b86510f17f2b2290f", 1215214176),
+    ("Comfy-Org/MoGe", "geometry_estimation/moge_2_vitl_normal_fp16.safetensors"):
+        ("1484985258ba7ef45c314144fcf0e90924ffbf44", "cb1a692d03235671e959e81360d7b4d9f44aefadb1f852d6ca6aa17799d5e31f", 661859924),
+    ("Comfy-Org/BiRefNet", "background_removal/birefnet.safetensors"):
+        ("884af709e9b795d89dafbf97f29c8d6a2386f5c6", "9ab37426bf4de0567af6b5d21b16151357149139362e6e8992021b8ce356a154", 444473596),
+}
+
+
+def hf_revision(repo):
+    """The commit a Hugging Face repository's main branch is at now, so its file list and download agree."""
+    with http_open(f"https://huggingface.co/api/models/{repo}/revision/main", 30) as r:
+        sha = (json.load(r) or {}).get("sha") or ""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise RuntimeError(f"Hugging Face gave no commit for {repo}")
+    return sha
+
+
+def hf_file_info(repo, path, rev="main"):
+    """(size, sha256) of a Hugging Face file from the repository's file list (at commit `rev`)."""
     folder = path.rsplit("/", 1)[0] if "/" in path else ""
-    url = f"https://huggingface.co/api/models/{repo}/tree/main" + (f"/{urllib.parse.quote(folder)}" if folder else "")
+    url = f"https://huggingface.co/api/models/{repo}/tree/{rev}" + (f"/{urllib.parse.quote(folder)}" if folder else "")
     with http_open(url, 30) as r:
         items = json.load(r)
     for it in items if isinstance(items, list) else []:
@@ -5951,12 +6188,17 @@ def download_model_file(repo, path, folder, quiet=False, progress=None):
         if not quiet:
             ok(f"{folder}/{name} is already there.")
         return dest
-    size, sha = hf_file_info(repo, path)
+    pinned = HF_PINNED.get((repo, path))
+    if pinned:
+        rev, sha, size = pinned
+    else:
+        rev = hf_revision(repo)
+        size, sha = hf_file_info(repo, path, rev)
     if not sha and quiet:
         raise RuntimeError(f"{name} has no published checksum; download it from menu 5 to decide")
     if not quiet:
         info(f"Downloading {name} ({human_mb(size / 2**20)}) from Hugging Face ({repo}) ...")
-    download(f"https://huggingface.co/{repo}/resolve/main/{urllib.parse.quote(path)}", dest,
+    download(f"https://huggingface.co/{repo}/resolve/{rev}/{urllib.parse.quote(path)}", dest,
              ("sha256:" + sha) if sha else None, limit=MAX_MODEL_DOWNLOAD, quiet=quiet, progress=progress)
     return dest
 
@@ -6570,11 +6812,12 @@ def gate_candidate(path, tests_dir=None):
     if not out.startswith("Misa "):
         return False, "does not start: " + out.strip()[-200:]
     runner = os.path.join(tests_dir or "", "run_tests.py")
-    if tests_dir and os.path.isfile(runner):
-        r = subprocess.run([sys.executable, "-I", runner, path], capture_output=True, text=True, timeout=1800,
-                           errors="replace", env=dict(os.environ, MISA_NO_DEBUG_LOG="1"))
-        if r.returncode != 0:
-            return False, "its tests fail:\n" + (r.stdout + r.stderr)[-800:]
+    if not tests_dir or not os.path.isfile(runner):     # no tests is not a pass: an update is only taken tested
+        return False, "it has no test suite (tests/run_tests.py), so it cannot be checked before it replaces this one"
+    r = subprocess.run([sys.executable, "-I", runner, path], capture_output=True, text=True, timeout=1800,
+                       errors="replace", env=dict(os.environ, MISA_NO_DEBUG_LOG="1"))
+    if r.returncode != 0:
+        return False, "its tests fail:\n" + (r.stdout + r.stderr)[-800:]
     return True, out.strip()
 
 
@@ -7481,7 +7724,7 @@ def gpu_test_picture(path, size=512):
 
 
 def gpu_check_3d(settings, hw, row, cpu):
-    """The 3D part of the GPU check: a timed TRELLIS.2 run (512, textured) and Blender's render device. Returns
+    """The 3D part of the GPU check: a timed run of the 3D engine in use (Pixal3D or TRELLIS.2; 512, textured) and Blender's render device. Returns
     detail lines for the log. Never changes the user's settings."""
     lines = []
     v = comfy_version_tuple()
@@ -7489,11 +7732,13 @@ def gpu_check_3d(settings, hw, row, cpu):
     if v and v < MIN_COMFY_3D:
         row("bad", f"ComfyUI {comfy_version()} has no TRELLIS.2 nodes: menu 7 (Update).")
         return lines
+    eng = engine_3d(settings, models)
+    label = "Pixal3D" if eng == "pixal3d" else "TRELLIS.2"
     if missing:
-        row("info", "3D test skipped: the TRELLIS.2 files are not all there (menu 5 -> TRELLIS.2 3D set).")
+        row("info", f"3D test skipped: the {label} files are not all there (menu 5 -> {label} 3D set).")
         return lines
     if cpu:
-        row("info", "3D test skipped on the CPU (TRELLIS.2 needs a graphics card to finish in reasonable time).")
+        row("info", f"3D test skipped on the CPU ({label} needs a graphics card to finish in reasonable time).")
         return lines
     s = Settings(dict(settings))
     plan = compute_plan(s, hw, None)
@@ -7501,7 +7746,7 @@ def gpu_check_3d(settings, hw, row, cpu):
     name = "misa-check-3d.png"
     os.makedirs(PATHS.inputs, exist_ok=True)
     gpu_test_picture(os.path.join(PATHS.inputs, name))
-    info("Timed 3D test (TRELLIS.2 at 512, textured; the first run also loads about 8 GB of models) ...")
+    info(f"Timed 3D test ({label} at 512, textured; the first run also loads about 8 GB of models) ...")
     port = ensure_server(s, hw, plan, quiet=True)
     if not port:
         row("bad", "3D test: ComfyUI did not start: " + classify_failure(log_since_start())[1])
@@ -7518,9 +7763,10 @@ def gpu_check_3d(settings, hw, row, cpu):
         gi = glb_info(glb) if glb else {"ok": False, "problems": ["no GLB saved"]}
         lines.append("3d: " + json.dumps({"seconds": round(dt, 1), "peak_mb": ms.peak_used, "glb": gi}, default=str))
         if gi["ok"]:
-            row("good", f"3D test: TRELLIS.2 at 512 with textures in {dt:.0f} s (including model loading), "
+            used = models.get(p3.get("engine")) or models.get("trellis2") or {}
+            row("good", f"3D test: {label} at 512 with textures in {dt:.0f} s (including model loading), "
                 f"{gi['triangles']:,} triangles" + (f", peak {human_mb(ms.peak_used)}" if ms.peak_used else "")
-                + f", model {models['trellis2']['name']}")
+                + f", model {used.get('name', '?')}")
         else:
             row("bad", "3D test: the GLB is broken: " + "; ".join(gi["problems"]))
     except (RuntimeError, ComfyError) as e:
@@ -8559,12 +8805,12 @@ def cli_3d(settings, hw, cli):
     aid = None
     try:
         if "--recheck" in v:
-            aid = asset_slug(v["--recheck"]) if not os.path.isdir(os.path.join(PATHS.assets, v["--recheck"])) else v["--recheck"]
+            aid = v["--recheck"] if valid_asset_id(v["--recheck"]) else asset_slug(v["--recheck"])
             if not os.path.isfile(os.path.join(PATHS.assets, aid, "raw", f"{aid}_raw.glb")):
                 err(f"No asset {v['--recheck']} with a raw model in assets/.")
                 return 1
-            qa = finish_asset(settings, hw, aid)
-            return 0 if qa.get("verdict") != "fail" else 1
+            finish_asset(settings, hw, aid)
+            return 0 if qa_state(aid)[0] == "ok" else 1
         if fl & {"--make3d", "--prompt3d"}:
             if not engine_installed():
                 err("ComfyUI is not installed yet: start ./misa.sh once (or ./misa.sh --yes 7).")
@@ -8578,11 +8824,10 @@ def cli_3d(settings, hw, cli):
                 return 2
             if not aid:
                 return 1
-            qa = load_json(os.path.join(PATHS.assets, aid, "qa.json"), {})
             print(os.path.join(PATHS.assets, aid, "exports", f"{aid}.glb"))
             if "--send" in fl and not send_to_godot(settings, aid):
                 return 1
-            return 0 if isinstance(qa, dict) and qa.get("verdict") != "fail" else 1
+            return 0 if qa_state(aid)[0] == "ok" else 1
         if "--send" in fl:
             if not v.get("--send"):
                 items = list_assets()

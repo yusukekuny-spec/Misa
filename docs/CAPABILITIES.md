@@ -1,6 +1,6 @@
 # Misa: capabilities and technical details
 
-Misa 0.1.0 as of 2026-12-19. Misa is a portable, offline-first local AI that turns pictures,
+Misa 0.1.1 as of 2026-12-19. Misa is a portable, offline-first local AI that turns pictures,
 view sets or prompts into game-ready 3D models (GLB) for Godot. It runs on your own graphics card.
 
 ## At a glance
@@ -148,7 +148,7 @@ Every automatic change is printed, saved, listed in Status (menu 10) and can be 
 
 ## Verification status
 - **Tested here** (CPU-only Linux):
-  - 242 automated tests pass, including real Misa processes against a fake ComfyUI, Blender and Godot.
+  - 266 automated tests pass, including real Misa processes against a fake ComfyUI, Blender and Godot.
   - The real ComfyUI 0.49.3 accepts all 22 3D graph variants (16 TRELLIS.2, 6 Pixal3D).
   - The real mesh chain, Blender 5.3.1 and Godot 4.8 gave a QA pass.
   - A real one-card ROCm install worked.

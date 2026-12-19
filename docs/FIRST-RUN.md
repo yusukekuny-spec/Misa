@@ -115,6 +115,21 @@ PC, Misa offers to tune again.
 
 # Changelog
 
+## New in 0.1.1 (stability fixes from an independent review)
+- A model goes into your Godot project only with a passing QA result for that exact file: no `qa.json`, an unknown
+  verdict, or a game file changed after its check is refused on the command line and asked about (default no) in the
+  menu. Older assets: menu 6 -> Check an asset again (or `--recheck <asset>`) once.
+- Godot's exit codes count: a Godot crash that printed no ERROR line now fails the import check.
+- The GLB check finds references to things that do not exist (textures, images, meshes, child nodes, materials) and
+  never crashes on an odd file.
+- `--engine3d pixal3d` (or trellis2) is used as chosen: no switch to the other engine and no settings changed behind it.
+- The GPU check tests the 3D engine you use (Pixal3D or TRELLIS.2); unknown free graphics memory is no longer read as plenty.
+- View zips: one set per zip (two sets are refused with their names instead of guessed), size and file-count limits,
+  no links, no two pictures with the same name.
+- Misa updates itself only to a version that brings and passes its tests; the 3D model files download from the exact
+  Hugging Face commit and checksum Misa was tested with.
+- Fixed: menu 7 -> Update ComfyUI failing with "ResolutionImpossible" on AMD after the one-card PyTorch install.
+
 ## New in 0.1.0
 - Picture to 3D (menu 1, `--make3d`): TRELLIS.2 in ComfyUI, then Misa's own Blender (clean-up, size in metres, origin
   at the base, triangle budget, previews, .blend), then Misa's own Godot checks the import; `qa.json` gives the

@@ -3,14 +3,14 @@
 Ordered by value. The top unblocked item is worked on next. 0.1 details: `DONE_CRITERIA.md`.
 
 ## Waiting on owner
-- `./misa.sh --gpu-check` on the RX 7900 XTX: the first real TRELLIS.2 run (speed, peak memory, INT8 on ROCm,
-  Blender's render device). Its log decides the items below.
+- Nothing. (GPU check passed 2026-12-18.)
 
 ## Now (faces and detail, from the research doc "Misa: better faces and detail")
 1. Face paint-back in Blender after Pixal3D: project the (upscaled) picture onto front-facing, unoccluded surface
    with Pixal3D's own camera (MoGe FOV, pad 1.1), keep the outline fit as a check, before/after face crop in QA.
    Prototype on TRELLIS.2 output worked where geometry lined up (eyes, mouth), ghosted where the head was 11 % off.
-2. Character preset (standing figure detected): 60,000 triangles, remesh 1024, size = height, upscale small
+2. Character preset (standing figure detected; = the review's MISA-007 cleanup profiles per asset type, with the
+   pivot per type and thin-part protection): 60,000 triangles, remesh 1024, size = height, upscale small
    pictures to 1024+ px (Real-ESRGAN starter) before 3D.
 3. UltraTex (native, FLUX.2 Klein 9B, 13 GB, FLUX non-commercial licence) as an optional "repaint texture" for a
    finished asset (menu 6).
@@ -25,4 +25,7 @@ Ordered by value. The top unblocked item is worked on next. 0.1 details: `DONE_C
   (sword, chest, crate, tree) with timings and VRAM.
 - 0.3: Claude/OpenAI tool loop or an MCP server over Misa's CLI (`make3d`, `status`, `preview`, `export`), previews
   sent for review, spend limits.
+- From the independent review (2026-12-19), later: immutable asset revisions (each re-check a new revision with its
+  inputs; MISA-005), the Khronos glTF validator as an optional QA step (a new download: ask the owner first), a views
+  manifest (views.json) next to view sets, a job state machine before any agent/MCP integration.
 - Later: collision shapes and LODs, rigging (UniRig or Blender Rigify), PBR texture sets, batch jobs.

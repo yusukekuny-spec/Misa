@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A fake Godot for Misa's tests: --version, --import (exit 0) and --script res://misa_check.gd (prints the
 MISA_CHECK line from the project's asset.glb, read with Misa's own GLB rules: a cut file fails like Godot does).
-FAKE_GODOT (JSON): {"error": "text"} prints an ERROR line, {"no_result": true} prints nothing, {"version": "4.8.stable"}."""
+FAKE_GODOT (JSON): {"error": "text"} prints an ERROR line, {"no_result": true} prints nothing, {"version": "4.8.stable"},
+{"import_exit": N} / {"check_exit": N} end that step with exit code N and no ERROR line (a crash)."""
 import json, os, struct, sys
 
 mode = json.loads(os.environ.get("FAKE_GODOT") or "{}")
@@ -12,7 +13,7 @@ if "--version" in argv:
 proj = argv[argv.index("--path") + 1] if "--path" in argv else "."
 if "--import" in argv:
     print("Godot Engine v4.8.stable.official - https://godotengine.org\nimport done")
-    sys.exit(0)
+    sys.exit(int(mode.get("import_exit", 0)))
 if "--script" in argv:
     if mode.get("no_result"):
         sys.exit(0)
@@ -31,4 +32,4 @@ if "--script" in argv:
     print("MISA_CHECK " + json.dumps({"ok": True, "godot": "4.8.stable", "meshes": 1, "surfaces": 1, "vertices": 24,
                                       "triangles": 12, "no_uv": 0, "no_material": 0, "textures": tex,
                                       "size_m": size, "min_y": round(acc["min"][1], 3)}))
-    sys.exit(0)
+    sys.exit(int(mode.get("check_exit", 0)))

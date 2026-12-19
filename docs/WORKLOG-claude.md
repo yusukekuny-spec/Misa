@@ -14,6 +14,12 @@
   exactly like the owner's (backtracking into pydantic) before and resolved after; new real-pip test
   RocmMetadataAfterOneCard; `python3 tests/run_tests.py misa.py` all pass.
 
+## 0.1.1
+- 2026-12-19: review round 8 (independent review): QA fails closed and is bound to the game file's SHA-256, Godot exit
+  codes, GLB reference checks, strict `--engine3d`, engine-aware GPU check, unknown free memory, bounded view zips
+  (one set), update needs tests, pinned 3D model commits. Checks: full suite 266 pass; real Blender + Godot QA PASS;
+  real ComfyUI graphs bad 0.
+
 ## 0.1.0
 - 2026-12-19: repository created. Imported Aria 1.1.0 (commit da0e77d) and renamed it to Misa (`misa.py`,
   `misa.sh`, `Misa.desktop`, all names and texts). Version set to 0.1.0. Aria's history files (REVIEW_LOG, WORKLOG,

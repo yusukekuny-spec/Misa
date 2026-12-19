@@ -47,6 +47,15 @@
   after the one-card install and before every constrained pip run, so old installs heal on the next update.
   Reproduced and verified with the real torch 2.15.0+rocm10.0 one-card venv here (dry-run: fail before, resolves after).
 
+- **0.1.1: fail closed (independent review, 2026-12-19).** A game file goes to Godot only when `qa_state` is ok:
+  verdict pass/pass with notes AND `export_sha256` equals the file now. Missing/unknown/old QA = refused on the CLI,
+  asked (default no) in the menu. Godot's exit codes are errors too (real Godot 4.8 exits 0 on both steps of a good
+  import, checked). `glb_info` never raises and reports dangling references. `--engine3d` is strict (no engine
+  switch, no remembered fix); the spec records `engine_chosen_by`. Unknown free VRAM plans 1024/1024, never 1536.
+  View zips: one set or refuse; limits counted while unpacking. `gate_candidate` needs a test suite. `HF_PINNED`:
+  the 3D files' commit + SHA256 (read 2026-12-19); other files are listed and downloaded at one resolved commit.
+  Not done (later, see BACKLOG): Khronos validator, immutable asset revisions, cleanup profiles per asset type.
+
 ## 3D: verified on the owner's PC (GPU check 2026-12-18, RESULT: PASS)
 - CachyOS, kernel 7.3.9, RX 7900 XTX (gfx1100), Python 3.14.10, PyTorch 2.15.0+rocm10.0 (HIP 7.15), ComfyUI 0.49.3.
   fp16 72.6 / bf16 76.7 TFLOPS, 17.5 GB allocation OK. comfy_kitchen's HIP backend runs the INT8 ConvRot weights natively.

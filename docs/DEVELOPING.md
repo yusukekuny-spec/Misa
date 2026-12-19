@@ -70,6 +70,11 @@ It is Airi's design with ComfyUI as the engine; where the two match, the same ru
   hipBLASLt off, INT8 -> bf16, broken GLB not sent, missing models, prompt to 3D, turnaround sheets (first figure,
   and Pixal3D multi-view), Pixal3D roles/graph/INT8 fallback. `Figures` runs FIGURES_SCRIPT with this Python's
   Pillow (skipped without it); flows that need it put a `.pth` to it into the fake venv.
+- `test_review011.py`: the 0.1.1 fixes: GLB references (dangling texture/image/mesh/child/material/scene, odd
+  structures never raise), Godot exit codes (fake Godot `import_exit`/`check_exit`), unknown free memory, the GPU
+  check naming Pixal3D, view zips (two sets refused, size/entry limits counted while unpacking, links, duplicate
+  names), an update without tests refused, pinned Hugging Face commits. QA fail-closed and the strict `--engine3d`
+  flow are in `test_3d.py`; the one-card ROCm metadata fix with real pip in `test_gpucheck.RocmMetadataAfterOneCard`.
 - `test_flow.py` also runs every flow again from a folder with spaces and non-English characters (`OddPathFlow`).
 - `tests/fake/fake_comfy.py`: the fake ComfyUI (same options, same HTTP API, real PNGs, and real GLBs from
   `glb_tools.py` for graphs with SaveGLB, answered under "3d" like ComfyUI's SaveGLB). `fake_blender.py` and

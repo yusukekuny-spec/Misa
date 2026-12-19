@@ -129,3 +129,25 @@ removed; unreachable origin leaves no `.git`; the safe.directory option; the sig
 asked without a person); real run here: GitHub's own ZIP of main (commit 862db30) adopted against the real
 repository: `(0, 'main')`, a checkout with no changed files. `python3 tests/run_tests.py misa.py` all pass (248).
 
+## Round 8 (2026-12-19, independent review "Misa Technical Review and Development Roadmap", owner chose the 0.1.1 batch)
+Review read against the code (it was based on 862db30). Right and fixed now:
+1. **MISA-001 QA fails closed** - `qa_state`: no qa.json, unknown verdict, the generate stage's old "failed" word,
+   or a game file whose SHA-256 differs from `qa.json`'s `export_sha256` -> not sent (CLI refuses, menu asks, default
+   no); CLI exit codes of `--make3d`/`--recheck` follow `qa_state`. Asset ids checked (`valid_asset_id`).
+2. **MISA-002 Godot exit codes** - non-zero import or check step = error; the script's own `error` is reported; an
+   unreadable result is an error.
+3. **MISA-003 GLB references** - `_glb_refs` (scene, nodes, children, meshes, materials, textures, images, samplers,
+   accessors, buffer views); `glb_info` wraps everything so a broken file is a problem, never a crash.
+4. **MISA-004 strict engine** - `--engine3d` no longer falls back to TRELLIS.2 nor changes settings; says what to use.
+5. **MISA-006** - GPU check names and tests the engine in use (no `models["trellis2"]` KeyError on a Pixal3D-only
+   install); unknown free memory -> 1024 resolution, 1024 textures, with a note.
+6. **MISA-008/009 view zips** - two or more sets refused with their names; entries/pictures/size limits counted while
+   unpacking (headers can lie), links and duplicate names refused, folder rebuilt fresh, full-hash folder name.
+7. **MISA-010** - an update without `tests/run_tests.py` is refused; 3D model files pinned to commit + SHA-256
+   (`HF_PINNED`), other files listed and downloaded at one resolved commit.
+Later (BACKLOG): immutable revisions (MISA-005, the spec now records the engine and who chose it), cleanup profiles
+(MISA-007, = character preset), Khronos validator (new download, ask first), job/state-machine architecture.
+Also this round: the owner's menu 7 -> 1 `ResolutionImpossible` (one-card ROCm metadata), fixed in 58e4bb2.
+Proof: `python3 tests/run_tests.py misa.py` all pass (266: test_review011.py 13, test_3d.py +3); real Blender 5.3.1 +
+Godot 4.8 `tests/real/run_postprocess.py` -> QA PASS, `exit_codes {import: 0, check: 0}`, `export_sha256` set,
+`qa_state` ok; `tests/real/validate_graphs.py` against the real ComfyUI 0.49.3 -> bad 0.

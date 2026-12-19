@@ -266,9 +266,13 @@ class Unit(unittest.TestCase):
         d = os.path.join(A.PATHS.assets, aid)
         os.makedirs(os.path.join(d, "exports"), exist_ok=True)
         A.save_json(os.path.join(d, "spec.json"), {"id": aid})
-        A.save_json(os.path.join(d, "qa.json"), {"verdict": verdict})
         G.make_glb(os.path.join(d, "exports", aid + ".glb"))
+        self.seal(aid, verdict)
         return aid
+
+    def seal(self, aid, verdict="pass"):
+        glb = os.path.join(A.PATHS.assets, aid, "exports", aid + ".glb")
+        A.save_json(os.path.join(A.PATHS.assets, aid, "qa.json"), {"verdict": verdict, "export_sha256": A.file_sha256(glb)})
 
     def test_asset_ids(self):
         self.assertEqual(A.asset_slug("Wooden Chest (v2)!"), "wooden_chest_v2")
@@ -289,11 +293,51 @@ class Unit(unittest.TestCase):
         self.assertEqual(d, os.path.join(proj, "assets", "misa", "crate_001.glb"))
         self.assertEqual(A.send_to_godot(self.s, aid), d)                 # same file: nothing new
         G.make_glb(os.path.join(A.PATHS.assets, aid, "exports", aid + ".glb"), size=(1, 1, 1))
+        self.assertIsNone(A.send_to_godot(self.s, aid))                   # changed after QA: not sent
+        self.seal(aid)
         d2 = A.send_to_godot(self.s, aid)                                 # different: never overwritten unasked
         self.assertEqual(os.path.basename(d2), "crate_001_v2.glb")
         self.assertIsNone(A.send_to_godot(self.s, self.asset("bad_001", "fail")))   # failed QA: not without a yes
         self.s["godot_folder"] = "../outside"
         self.assertIsNotNone(A.setting_problem("godot_folder", "../outside"))
+
+    def test_qa_fails_closed(self):
+        aid = self.asset("crate_001")
+        self.assertEqual(A.qa_state(aid)[0], "ok")
+        self.seal(aid, "pass with notes")
+        self.assertEqual(A.qa_state(aid)[0], "ok")
+        for verdict in ("fail", "failed"):                                # the generate stage used to write "failed"
+            self.seal(aid, verdict)
+            self.assertEqual(A.qa_state(aid)[0], "fail")
+        self.seal(aid, "maybe")
+        self.assertEqual(A.qa_state(aid)[0], "unchecked")
+        A.save_json(os.path.join(A.PATHS.assets, aid, "qa.json"), {"verdict": "pass"})        # before 0.1.1
+        self.assertEqual(A.qa_state(aid)[0], "stale")
+        os.remove(os.path.join(A.PATHS.assets, aid, "qa.json"))
+        self.assertEqual(A.qa_state(aid)[0], "unchecked")
+        with open(os.path.join(A.PATHS.assets, aid, "qa.json"), "w") as f:
+            f.write("{broken")
+        self.assertEqual(A.qa_state(aid)[0], "unchecked")
+        self.assertEqual(A.qa_state("../crate_001")[0], "unchecked")      # not an asset name
+        self.assertFalse(A.valid_asset_id("../x"))
+        self.assertFalse(A.valid_asset_id("a/b"))
+        self.assertTrue(A.valid_asset_id("cave_troll_001"))
+
+    def test_cli_exit_codes_follow_qa(self):
+        proj = os.path.join(self.tmp, "game")
+        os.makedirs(proj)
+        open(os.path.join(proj, "project.godot"), "w").close()
+        self.s["godot_project"] = proj
+        aid = self.asset("crate_001")
+        os.remove(os.path.join(A.PATHS.assets, aid, "qa.json"))
+        old = A.RT.noninteractive
+        A.RT.noninteractive = True
+        try:
+            self.assertIsNone(A.send_to_godot(self.s, aid))               # no QA: refused on the command line
+            self.assertIsNone(A.send_to_godot(self.s, "../../etc"))
+        finally:
+            A.RT.noninteractive = old
+        self.assertFalse(os.path.exists(os.path.join(proj, "assets", "misa", aid + ".glb")))
 
     def test_list_assets_newest_first(self):
         self.asset("a_001")
@@ -688,6 +732,23 @@ class Flow3D(unittest.TestCase):
         self.assertEqual(st["engine_3d"], "trellis2")
         self.assertTrue(st["model_3d"].endswith("trellis_2_bf16.safetensors"))
         self.assertIn("Trellis2Conditioning", [n["class_type"] for n in self.last_graph().values()])
+
+    def test_a_chosen_engine_is_strict(self):
+        # review MISA-004: --engine3d pixal3d with failing INT8 must not switch engines nor change settings
+        L.write_3d_set(os.path.join(self.root, "models"), pixal3d=True)
+        L.write_st(os.path.join(self.root, "models", "diffusion_models", "trellis_2_bf16.safetensors"), L.TRELLIS2)
+        L.set_mode(self.root, int8_fails=True)
+        before = self.read_settings()
+        rc, out = self.misa("--make3d", self.pic, "--engine3d", "pixal3d")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("--engine3d trellis2", out)
+        after = self.read_settings()
+        self.assertEqual((after.get("engine_3d"), after.get("model_3d")), (before.get("engine_3d"), before.get("model_3d")))
+        self.assertNotIn("Adjusted for 3D", out)
+        aid = sorted(os.listdir(os.path.join(self.root, "assets")))[-1]
+        with open(os.path.join(self.root, "assets", aid, "spec.json")) as f:
+            spec = json.load(f)
+        self.assertEqual((spec["engine_chosen_by"], spec["engine"]), ("command line", "pixal3d"))
 
     def test_broken_glb_fails_qa_and_is_not_sent(self):
         L.set_mode(self.root, glb_cut=True)
