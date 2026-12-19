@@ -32,6 +32,9 @@
   its transparency instead of BiRefNet). One figure only: a turnaround or reference sheet (front, side and back
   side by side) becomes one wide, flat model; Misa notices that and offers to use the first figure. Bigger is
   better: give the subject at least about 1000 px of height (faces and hands come from those pixels).
+- **Pictures from an image AI:** give it the prompt in `docs/PICTURE-PROMPT.md` (also `./misa.sh --picture-prompt`
+  or menu 9 -> P). It asks for `name_front.png`, `name_left.png`, `name_back.png`, `name_right.png` (or `name.zip`);
+  `./misa.sh --make3d name.zip` (or the folder, or `name_front.png`) uses them together with Pixal3D multi-view.
 - **Pixal3D (recommended for characters):** menu 5 -> Download a starter model -> *Pixal3D 3D set* (6.2 GB) and
   *Pixal3D multi-view* (5.6 GB, for turnaround sheets). With them installed Misa uses Pixal3D by itself
   (*3D: engine* = auto); `--engine3d trellis2` compares with TRELLIS.2.

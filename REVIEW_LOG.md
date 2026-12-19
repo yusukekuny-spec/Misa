@@ -96,5 +96,19 @@ branch of the template Misa already copies. It projects picture pixels into 3D, 
    `test_turnaround_sheet_with_pixal3d_multiview` (real Misa process: 3 views wired, spec engine, references kept).
 3. **Face paint-back prototype** (Blender, on the owner's sana_test_2): works where geometry lines up, ghosting where
    TRELLIS.2's head is 11 % off. Not shipped; planned for Pixal3D (exact camera). See BACKLOG.
-Proof of the round: `python3 tests/run_tests.py misa.py` all pass; `validate_graphs.py` bad 0 (22 3D graphs).
+Proof of the round: `python3 tests/run_tests.py misa.py` all pass (238); `validate_graphs.py` bad 0 (22 3D graphs).
+
+## Round 6 (2026-12-19, owner: a prompt for the image AI with a delivery convention, kept in Misa's help)
+1. **Views delivered as files**: `view_set` reads `<name>_front/_left/_back/_right.png|jpg|webp` from the `_front`
+   file's folder, a folder, or a `.zip` (unpacked into `inputs/misa-views-<sha8>/`, pictures only, by base name, at
+   most 200 MB each, so `../` names cannot write outside). The asset is named after the set; with Pixal3D
+   multi-view all views are used, otherwise the front with a note. Proof: `test_view_sets_from_names_folders_and_zips`
+   (siblings, folder, zip with a nested folder, a `../../` entry and junk, no front, a broken zip),
+   `test_views_delivered_as_a_zip` (real Misa process: TRELLIS.2 front only; Pixal3D 4 views wired; an empty folder
+   is refused with the naming rule).
+2. **The prompt lives in Misa**: `PICTURE_PROMPT` (characters, monsters, props, weapons, vehicles, buildings; the
+   naming and zip delivery), printed by `--picture-prompt` and menu 9 -> P, the same text in
+   `docs/PICTURE-PROMPT.md`. Proof: `test_picture_prompt_in_help` (also checks the doc holds the same text),
+   `test_help_menu_shows_the_picture_prompt_on_p`; menu 9's old input ("9, Enter, 0") still works (test_menus).
+Proof of the round: `python3 tests/run_tests.py misa.py` all pass (242).
 

@@ -4,6 +4,8 @@
   TROUBLESHOOTING picture advice (one figure, subject 1000 px or more, characters 40,000-60,000 triangles).
 - 2026-12-19: review round 5. Pixal3D engine (single picture + MoGe, multi-view), turnaround sheets as views,
   `--engine3d`, starter sets with Hugging Face checksums; research doc; face paint-back prototyped (backlog).
+- 2026-12-19: review round 6. Views as `name_front/_left/_back/_right` files, a folder or a zip; the image-AI prompt
+  in Misa (`--picture-prompt`, menu 9 -> P, docs/PICTURE-PROMPT.md).
 
 ## 0.1.0
 - 2026-12-19: repository created. Imported Aria 1.1.0 (commit da0e77d) and renamed it to Misa (`misa.py`,

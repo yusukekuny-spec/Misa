@@ -59,7 +59,7 @@ assets/wooden_chest_001/
 | 6 | **Godot and Blender**: send an asset to your Godot project, choose the project, open it in Godot, check an asset again, install/update or go back |
 | 7 | **Update**: ComfyUI (tested, rolled back if it fails), PyTorch, custom nodes, Misa itself |
 | 8 | **Manual Settings**: 3D resolution, triangle budget, textures, size in metres, Godot project ... and every engine option; custom nodes |
-| 9 | **Help** |
+| 9 | **Help**, and P = the prompt for image AIs (3D-ready pictures, also `--picture-prompt` and `docs/PICTURE-PROMPT.md`) |
 | 10 | **Status and health**: 3D models, Blender, Godot, assets and their verdicts, what is wrong and what to do |
 | 11 | **Test**: **GPU check** (now with a timed TRELLIS.2 run, Blender's render device and Godot's import of the result), self-tests, Tune |
 

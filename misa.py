@@ -4122,6 +4122,51 @@ def split_figures(settings, picture, crop_to=""):
     return None
 
 
+VIEW_FILE = re.compile(r"^(?P<name>.+?)[_ -](?P<view>front|left|back|right)\.(png|jpe?g|webp|bmp)$", re.I)
+
+
+def view_set(path):
+    """A set of views delivered as files named <name>_front/_left/_back/_right.png: the _front file (its siblings
+    are found next to it), a folder holding them, or a .zip of them. Returns (name, {view: path}) with a front view,
+    else None. A zip is unpacked into inputs/ (pictures only, by base name; nothing outside that folder is written)."""
+    path = os.path.expanduser(path)
+    if os.path.isfile(path) and path.lower().endswith(".zip"):
+        with open(path, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()[:8]
+        dest = os.path.join(PATHS.inputs, f"misa-views-{digest}")
+        os.makedirs(dest, exist_ok=True)
+        try:
+            with zipfile.ZipFile(path) as z:
+                for zi in z.infolist():
+                    base = os.path.basename(zi.filename.replace("\\", "/"))
+                    if zi.is_dir() or not VIEW_FILE.match(base) or base.startswith(".") or zi.file_size > 200 * 2**20:
+                        continue
+                    with z.open(zi) as src, open(os.path.join(dest, base), "wb") as out:
+                        shutil.copyfileobj(src, out)
+        except (zipfile.BadZipFile, OSError) as e:
+            raise ValueError(f"cannot read {os.path.basename(path)}: {e}")
+        folder, want = dest, None
+    elif os.path.isdir(path):
+        folder, want = path, None
+    elif os.path.isfile(path) and VIEW_FILE.match(os.path.basename(path)):
+        folder, want = os.path.dirname(os.path.abspath(path)), VIEW_FILE.match(os.path.basename(path)).group("name")
+    else:
+        return None
+    sets = {}
+    for f in sorted(os.listdir(folder)):
+        m = VIEW_FILE.match(f)
+        if m and os.path.isfile(os.path.join(folder, f)) and (want is None or m.group("name") == want):
+            sets.setdefault(m.group("name"), {}).setdefault(m.group("view").lower(), os.path.join(folder, f))
+    sets = {k: v for k, v in sets.items() if "front" in v}
+    if not sets:
+        return None
+    if len(sets) > 1:
+        warn(f"{len(sets)} sets of views in {os.path.basename(path)}: using '{sorted(sets)[0]}' "
+             "(give one set per folder or zip).")
+    name = sorted(sets)[0]
+    return name, sets[name]
+
+
 def sheet_views(r):
     """{view: crop path} for Pixal3D multi-view from a sheet's figures, read left to right: a figure whose feet point
     sideways is the left or right view (facing image-right = its right side), the others are the front, then the back.
@@ -4172,9 +4217,29 @@ def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=Non
     models, _ = models_3d(settings)
     original = os.path.expanduser(picture)
     views = None
-    if os.path.isfile(original):
-        picture, views = one_figure(settings, original, multiview=engine_3d(settings, models) == "pixal3d"
-                                    and "pixal3d_mv" in models)
+    multiview = engine_3d(settings, models) == "pixal3d" and "pixal3d_mv" in models
+    try:
+        vs = view_set(original)
+    except ValueError as e:
+        err(str(e))
+        return None
+    if vs:                                    # name_front.png (+ _left/_back/_right), a folder or a zip of them
+        base, found = vs
+        name = name or base
+        original = picture = found["front"]
+        info(f"Views of '{base}': " + ", ".join(v for v in MV_VIEWS if v in found) + ".")
+        if len(found) > 1 and multiview:
+            views = {v: found[v] for v in MV_VIEWS if v in found}
+            ok(f"Using {len(views)} views together (Pixal3D multi-view).")
+        elif len(found) > 1:
+            warn("Only the front view is used: the other views need Pixal3D multi-view (menu 5 -> Download a "
+                 "starter model -> Pixal3D 3D set and Pixal3D multi-view).")
+    elif os.path.isdir(original) or original.lower().endswith(".zip"):
+        err(f"No views found in {os.path.basename(original)}: name the pictures <name>_front.png, <name>_left.png, "
+            "<name>_back.png, <name>_right.png (the front is needed).")
+        return None
+    elif os.path.isfile(original):
+        picture, views = one_figure(settings, original, multiview=multiview)
     try:
         image = stage_init_image(picture)
         staged_views = {v: stage_init_image(p) for v, p in (views or {}).items()}
@@ -4189,14 +4254,14 @@ def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=Non
     ref = os.path.join(adir, "reference", os.path.basename(original))
     shutil.copy2(original, ref)
     cropped = os.path.abspath(os.path.expanduser(picture)) != os.path.abspath(original)
-    if cropped:
+    if cropped or views:
         for v, p in (views or {"front": picture}).items():
             shutil.copy2(p, os.path.join(adir, "reference", f"used-{v}-" + os.path.basename(p)))
     seed = random.randint(0, 2**31 - 1) if seed is None else int(seed)
     spec = {"id": aid, "created": time.strftime("%Y-%m-%d %H:%M:%S"), "reference": rel_to_root(ref), "seed": seed,
             "source": source or dict({"picture": os.path.basename(original)},
                                      **({"used": "views " + ", ".join(views) if views else "first figure of several"}
-                                        if cropped else {})),
+                                        if cropped or views else {})),
             "engine": unet_role,
             "size_m": to_num(RT.overrides.get("size_m", settings.get("size_m")), 1.0),
             "triangle_budget": int(RT.overrides.get("faces_3d", settings.get("faces_3d"))),
@@ -5372,7 +5437,7 @@ def act_make3d(settings, hw):
     if not ready_3d(settings):
         return pause()
     offer_pixal3d(settings)
-    pic = ask_picture()
+    pic = ask_picture("Picture, turnaround sheet, <name>_front.png, or a folder/.zip of views (drag it in, or type its path)")
     if not pic:
         return
     if not os.path.isfile(pic):
@@ -7599,6 +7664,8 @@ Command line
                      [--no-texture] [--size-m METRES] [--engine3d pixal3d|trellis2] [--send]
                                      picture (or a turnaround sheet) -> assets/<name>_001/exports/<name>_001.glb
   ./misa.sh --prompt3d "a wooden treasure chest" [--count N] [--seed N] [...]   prompt -> pictures -> 3D (needs a picture model)
+  ./misa.sh --make3d NAME.zip | FOLDER | NAME_front.png      views named NAME_front/_left/_back/_right.png together
+  ./misa.sh --picture-prompt         the prompt to give an image AI so its pictures suit Misa (also menu 9 -> P)
   ./misa.sh --send ASSET [--godot-project PATH]   copy an asset's GLB into your Godot project (res://assets/misa/)
   ./misa.sh --recheck ASSET          run Blender, the Godot import check and QA again on an asset
   ./misa.sh --install-tools          download (or update) Misa's own Blender and Godot
@@ -7616,9 +7683,71 @@ Folders: assets/ (one folder per 3D model), models/ (ComfyUI layout), outputs/, 
 bin/ (ComfyUI + Python, Blender, Godot), versions/. More: README.md and docs/."""
 
 
+PICTURE_PROMPT = """Create 3D-modeling reference images of: [ASSET NAME] - [DESCRIPTION]
+Asset type: [character | monster/creature | prop | weapon | vehicle | building/structure]
+
+DELIVERY
+- 4 separate PNG files, one view each (never several views in one image):
+    [asset-name]_front.png
+    [asset-name]_left.png
+    [asset-name]_back.png
+    [asset-name]_right.png
+  asset-name: lowercase letters, digits and underscores only (e.g. sana, cave_troll, oak_chest).
+- If you can send files as a bundle, put the 4 PNGs in [asset-name].zip with no folders inside.
+- If you can only make one image, make [asset-name]_front.png alone.
+
+THE FOUR VIEWS (all four show the same moment, same pose, same scale, same position)
+- front: the asset faces the camera.
+- left: the asset turned so its OWN LEFT side faces the camera (it looks toward the image's left edge).
+- back: the asset seen from directly behind.
+- right: its OWN RIGHT side faces the camera (it looks toward the image's right edge).
+- For an object with no clear front (a barrel, a rock), pick its most interesting side as the front
+  and turn it 90 degrees for each next view.
+
+EVERY IMAGE
+- Square, 2048 x 2048 px (at least 1024), PNG.
+- Exactly one asset, the whole of it in view, nothing cut off, centred, filling about 85-90% of the
+  image in its largest direction, at the same size in every view.
+- Camera at the asset's mid-height, perfectly level, straight on, long lens (no perspective distortion,
+  no tilt, no three-quarter angle, no close-ups).
+- Plain flat light-grey background (or fully transparent). No floor, ground, cast shadow, text,
+  labels, arrows, frame, watermark or second object.
+- Soft, even studio lighting from the front. No strong highlights, dark shadows, rim light, fog,
+  glow, motion blur, particles or depth-of-field blur.
+- Crisp detail in the face, eyes, hands, claws, edges, trims and small parts.
+- Identical design, colours, materials and proportions in all four views.
+
+BY ASSET TYPE
+- Character / humanoid: A-pose, arms 30-45 degrees from the body, hands open with fingers slightly
+  apart, legs slightly apart, feet flat and fully visible. Neutral face, mouth closed, eyes open,
+  looking straight ahead. Hair, capes and loose cloth close to the body.
+- Monster / creature: neutral standing pose on all its legs, limbs slightly apart so none overlap
+  in the front view, mouth closed, tail, wings and tentacles relaxed and visible (wings half-open),
+  feet or paws fully visible. For a four-legged creature the left and right views are the most important.
+- Prop / weapon / tool: the object alone, upright in its natural resting orientation (a sword
+  point-down or lying flat, a chest closed), no hands holding it, no stand.
+- Vehicle: wheels or legs on the same level, doors and hatches closed, nothing moving.
+- Building / structure: the whole thing in view, no terrain around it, no people.
+
+DO NOT
+- Do not put several views, a turnaround sheet, a colour palette or notes in one image.
+- Do not add a pedestal, a base, a ground plane or a scene."""
+PICTURE_PROMPT_USE = """Give Misa the result: ./misa.sh --make3d NAME.zip (or the folder, or NAME_front.png). The four views
+are used together with Pixal3D multi-view (menu 5 downloads it); with TRELLIS.2 only the front is used."""
+
+
 def act_help(settings, hw):
     print(HELP.format(ver=MISA_VERSION))
-    pause()
+    if ask("P + Enter = the prompt for image AIs (3D-ready pictures); Enter = back", "").strip().lower() == "p":
+        print_picture_prompt()
+        pause()
+
+
+def print_picture_prompt():
+    """The prompt to give an image AI so its pictures suit Misa (also in docs/PICTURE-PROMPT.md)."""
+    print(c("  Prompt for image AIs", "b") + c("  (copy everything between the lines; fill in the [ ] parts)", "dim"))
+    print("-" * 100 + "\n" + PICTURE_PROMPT + "\n" + "-" * 100)
+    print(PICTURE_PROMPT_USE)
 
 
 # --------------------------------------------------------------------------
@@ -8102,7 +8231,7 @@ def acquire_instance_lock():
 FLAGS_WITH_VALUE = ("--generate", "--workflow", "--seed", "--count", "--steps", "--size", "--neg", "--model", "--out",
                     "--selftest", "--rollback", "--init", "--denoise", "--make3d", "--prompt3d", "--name", "--res", "--engine3d",
                     "--faces", "--texture-size", "--size-m", "--send", "--godot-project", "--recheck")
-KNOWN_FLAGS = FLAGS_WITH_VALUE + ("--help", "-h", "--version", "--report", "--status", "--scan", "--yes", "-y", "--json", "--upscale",
+KNOWN_FLAGS = FLAGS_WITH_VALUE + ("--help", "-h", "--version", "--picture-prompt", "--report", "--status", "--scan", "--yes", "-y", "--json", "--upscale",
                                   "--update", "--gpu-check", "--uninstall", "--no-texture", "--install-tools")
 
 
@@ -8366,6 +8495,9 @@ def main():
         return
     if "--help" in fl or "-h" in fl:
         print(HELP.format(ver=MISA_VERSION))
+        return
+    if "--picture-prompt" in fl:
+        print_picture_prompt()
         return
     for stream in (sys.stdout, sys.stderr):
         with contextlib.suppress(AttributeError, ValueError, OSError):

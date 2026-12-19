@@ -89,6 +89,50 @@ class Unit(unittest.TestCase):
         self.s["remove_bg_3d"] = False
         self.assertEqual(A.models_3d(self.s)[1], [])
 
+    def test_view_sets_from_names_folders_and_zips(self):
+        import zipfile
+        d = os.path.join(self.tmp, "deliv")
+        os.makedirs(d)
+        for v in ("front", "left", "back"):
+            with open(os.path.join(d, f"cave_troll_{v}.png"), "wb") as f:
+                f.write(G.png_bytes(8, 8))
+        open(os.path.join(d, "notes.txt"), "w").close()
+        name, views = A.view_set(os.path.join(d, "cave_troll_front.png"))
+        self.assertEqual((name, sorted(views)), ("cave_troll", ["back", "front", "left"]))
+        self.assertEqual(A.view_set(d)[0], "cave_troll")
+        self.assertIsNone(A.view_set(os.path.join(d, "notes.txt")))
+        z = os.path.join(self.tmp, "Cave Troll.zip")
+        with zipfile.ZipFile(z, "w") as zf:
+            zf.write(os.path.join(d, "cave_troll_front.png"), "inner/cave_troll_front.png")     # folders inside: base name
+            zf.write(os.path.join(d, "cave_troll_back.png"), "../../evil_back.png")                 # never written outside
+            zf.writestr("readme.md", "x")
+        name, views = A.view_set(z)
+        self.assertEqual(name, "cave_troll")
+        self.assertEqual(sorted(views), ["front"])
+        self.assertTrue(all(p.startswith(A.PATHS.inputs) for p in views.values()))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "evil_back.png")))
+        empty = os.path.join(self.tmp, "empty")
+        os.makedirs(empty)
+        self.assertIsNone(A.view_set(empty))
+        bad = os.path.join(self.tmp, "bad.zip")
+        open(bad, "w").write("not a zip")
+        with self.assertRaises(ValueError):
+            A.view_set(bad)
+
+    def test_help_menu_shows_the_picture_prompt_on_p(self):
+        import io, contextlib as cl
+        old_ask, old_pause, old_ni = A.ask, A.pause, A.RT.noninteractive
+        try:
+            A.RT.noninteractive, A.pause = False, lambda *a, **k: None
+            for answer, shown in (("p", True), ("", False)):
+                A.ask = lambda *a, **k: answer
+                buf = io.StringIO()
+                with cl.redirect_stdout(buf):
+                    A.act_help(self.s, HW24)
+                self.assertEqual("[asset-name]_left.png" in buf.getvalue(), shown)
+        finally:
+            A.ask, A.pause, A.RT.noninteractive = old_ask, old_pause, old_ni
+
     # plan -----------------------------------------------------------------------------------------------
     def test_plan_follows_the_card_settings_and_overrides(self):
         p = A.compute_plan3d(self.s, HW24, {"free_mb": 23000, "vram_mode": "normal"})
@@ -589,6 +633,40 @@ class Flow3D(unittest.TestCase):
         rc, out = self.misa("--make3d", self.pic, "--engine3d", "trellis2")
         self.assertEqual(rc, 0, out)
         self.assertIn("Trellis2Conditioning", [n["class_type"] for n in self.last_graph().values()])
+
+    def test_views_delivered_as_a_zip(self):
+        import zipfile
+        z = os.path.join(self.tmp, "troll.zip")
+        with zipfile.ZipFile(z, "w") as zf:
+            for v in ("front", "left", "back", "right"):
+                zf.writestr(f"cave_troll_{v}.png", G.png_bytes(16, 16))
+        rc, out = self.misa("--make3d", z)                    # TRELLIS.2 only: the front, and says why
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Only the front view is used", out)
+        self.assertTrue(os.path.isdir(os.path.join(self.root, "assets", "cave_troll_001")))
+        L.write_3d_set(os.path.join(self.root, "models"), pixal3d=True, multiview=True)
+        rc, out = self.misa("--make3d", z, "--name", "troll")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Using 4 views together", out)
+        cond = next(n for n in self.last_graph().values() if n["class_type"] == "Pixal3DMultiViewConditioning")
+        self.assertEqual(sorted(k for k in cond["inputs"] if k in A.MV_VIEWS), ["back", "front", "left", "right"])
+        spec = json.load(open(os.path.join(self.root, "assets", "troll_001", "spec.json")))
+        self.assertEqual(spec["source"]["used"], "views front, left, back, right")
+        empty = os.path.join(self.tmp, "nothing")
+        os.makedirs(empty)
+        rc, out = self.misa("--make3d", empty)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("_front.png", out)
+
+    def test_picture_prompt_in_help(self):
+        rc, out = self.misa("--picture-prompt")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("[asset-name]_front.png", out)
+        self.assertIn("Monster / creature", out)
+        doc = open(os.path.join(L.HERE, "..", "docs", "PICTURE-PROMPT.md")).read()
+        self.assertIn(A.PICTURE_PROMPT, doc)                  # the doc and Misa say the same
+        rc, out = self.misa("--help")
+        self.assertIn("--picture-prompt", out)
 
     def test_int8_falls_back_to_bf16_when_present(self):
         L.set_mode(self.root, int8_fails=True)
