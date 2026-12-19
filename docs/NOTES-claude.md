@@ -39,6 +39,14 @@
   dependencies, then the same dependency list with `device-<gfx>` (217 MB for gfx1100). Verified for real here;
   falls back to the full install on any failure. The `rocm` packages are served by stable.repo.amd.com, not PyTorch.
 
+- **One-card ROCm keeps pip working (2026-12-19).** After the one-card install torch's METADATA still said
+  `rocm[device-all,libraries]`; every later pip run from PyPI (ComfyUI's requirements on update, node requirements)
+  re-checks installed torch, cannot find the other cards' `rocm-sdk-device-*` and backtracks into a misleading
+  ResolutionImpossible (the owner's menu 7 -> 1). `fix_rocm_metadata` rewrites that line to `device-<gfx>` when
+  exactly one device set is installed and device-all is incomplete (original kept as METADATA.misa-orig); it runs
+  after the one-card install and before every constrained pip run, so old installs heal on the next update.
+  Reproduced and verified with the real torch 2.15.0+rocm10.0 one-card venv here (dry-run: fail before, resolves after).
+
 ## 3D: verified on the owner's PC (GPU check 2026-12-18, RESULT: PASS)
 - CachyOS, kernel 7.3.9, RX 7900 XTX (gfx1100), Python 3.14.10, PyTorch 2.15.0+rocm10.0 (HIP 7.15), ComfyUI 0.49.3.
   fp16 72.6 / bf16 76.7 TFLOPS, 17.5 GB allocation OK. comfy_kitchen's HIP backend runs the INT8 ConvRot weights natively.

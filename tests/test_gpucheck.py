@@ -200,6 +200,94 @@ class AmdTest(unittest.TestCase):
         self.assertIsNone(A.hsa_override(self.RDNA2, ["gfx1031:xnack-"]))      # target names may carry features
 
 
+class RocmMetadataAfterOneCard(unittest.TestCase):
+    """The owner's menu 7 -> 1 failed with ResolutionImpossible: after a one-card install torch's metadata still asked
+    for rocm[device-all], which PyPI cannot give, so ComfyUI's requirements could not resolve. Real pip, fake wheels."""
+
+    @staticmethod
+    def wheel(out, name, ver, reqs=(), extras=None):
+        import os, zipfile
+        di = f"{name.replace('-', '_')}-{ver}.dist-info"
+        meta = f"Metadata-Version: 2.1\nName: {name}\nVersion: {ver}\n"
+        meta += "".join(f"Requires-Dist: {r}\n" for r in reqs)
+        for e, rs in (extras or {}).items():
+            meta += f"Provides-Extra: {e}\n" + "".join(f'Requires-Dist: {r}; extra == "{e}"\n' for r in rs)
+        with zipfile.ZipFile(os.path.join(out, f"{name.replace('-', '_')}-{ver}-py3-none-any.whl"), "w") as z:
+            z.writestr(f"{di}/METADATA", meta)
+            z.writestr(f"{di}/WHEEL", "Wheel-Version: 1.0\nGenerator: t\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+            z.writestr(f"{di}/RECORD", "")
+
+    def setUp(self):
+        import os, subprocess, sys, tempfile
+        self.tmp = tempfile.mkdtemp()
+        self.amd, self.pypi = os.path.join(self.tmp, "amd"), os.path.join(self.tmp, "pypi")
+        os.makedirs(self.amd)
+        os.makedirs(self.pypi)
+        self.wheel(self.amd, "torch", "2.15.0", ["rocm[device-all,libraries]==10.0.*"])
+        self.wheel(self.amd, "rocm", "10.0.0", ["rocm-sdk-core==10.0.0"],
+                   {"libraries": ["rocm-sdk-libraries==10.0.0"],
+                    "device-all": ["rocm-sdk-device-gfx1100==10.0.0", "rocm-sdk-device-gfx942==10.0.0"],
+                    "device-gfx1100": ["rocm-sdk-device-gfx1100==10.0.0"],
+                    "device-gfx942": ["rocm-sdk-device-gfx942==10.0.0"]})
+        for n in ("rocm-sdk-core", "rocm-sdk-libraries", "rocm-sdk-device-gfx1100", "rocm-sdk-device-gfx942"):
+            self.wheel(self.amd, n, "10.0.0")
+        self.wheel(self.pypi, "torchsde", "0.2.6", ["torch>=1.6"])
+        venv = os.path.join(self.tmp, "venv")
+        r = subprocess.run([sys.executable, "-m", "venv", venv], capture_output=True)    # ensurepip: offline
+        if r.returncode:
+            self.skipTest("no venv module")
+        self.py = os.path.join(venv, "bin", "python")
+        site = subprocess.run([self.py, "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+                              capture_output=True, text=True).stdout.strip()
+        self.pip = lambda *a: subprocess.run([self.py, "-m", "pip", "install", "-q", "--no-index",
+                                              "--disable-pip-version-check"] + list(a), capture_output=True,
+                                             text=True, env=dict(os.environ, PIP_NO_CACHE_DIR="1"))
+        self.site = site
+        self.saved = {k: getattr(A, k) for k in ("engine_env",)}
+        A.engine_env = lambda *a, **k: None
+
+    def tearDown(self):
+        import shutil
+        for k, v in self.saved.items():
+            setattr(A, k, v)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def meta(self):
+        import glob
+        with open(glob.glob(self.site + "/torch-*.dist-info/METADATA")[0], encoding="utf-8") as f:
+            return f.read()
+
+    def resolve(self):
+        import os
+        req = os.path.join(self.tmp, "req.txt")
+        with open(req, "w") as f:
+            f.write("torch\ntorchsde\n")
+        # the update's pip run: PyPI only, torch already installed
+        return self.pip("--dry-run", "-f", self.pypi, "-r", req)
+
+    def test_one_card_install_no_longer_breaks_later_pip_runs(self):
+        import glob
+        self.assertEqual(self.pip("-f", self.amd, "--no-deps", "torch").returncode, 0)
+        self.assertEqual(self.pip("-f", self.amd, "rocm[device-gfx1100,libraries]==10.0.*").returncode, 0)
+        before = self.resolve()
+        self.assertNotEqual(before.returncode, 0)                                   # the owner's failure
+        self.assertIn("rocm-sdk-device-gfx942", before.stdout + before.stderr)
+        res = A.fix_rocm_metadata(self.py, A.Settings())
+        self.assertEqual((res.get("fixed"), res.get("target")), (["torch"], "gfx1100"))
+        after = self.resolve()
+        self.assertEqual(after.returncode, 0, after.stdout + after.stderr)
+        meta = self.meta()
+        self.assertIn("Requires-Dist: rocm[device-gfx1100,libraries]==10.0.*", meta)
+        self.assertTrue(glob.glob(self.site + "/torch-*.dist-info/METADATA.misa-orig"))
+        self.assertEqual(A.fix_rocm_metadata(self.py, A.Settings()).get("fixed"), [])     # second run: nothing to do
+
+    def test_full_install_is_left_alone(self):
+        self.assertEqual(self.pip("-f", self.amd, "torch").returncode, 0)
+        res = A.fix_rocm_metadata(self.py, A.Settings())
+        self.assertEqual((res.get("fixed"), res.get("why")), ([], "device-all complete"))
+        self.assertIn("device-all", self.meta())
+
+
 class RocmOneCard(unittest.TestCase):
     """PyTorch's ROCm 10 torch requires rocm[device-all] (~6 GB of libraries for every AMD generation); Misa installs
     the libraries for the card's own gfx target only, and falls back to the full install when that does not work."""

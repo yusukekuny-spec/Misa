@@ -2169,6 +2169,73 @@ print("MISA_DEPS " + json.dumps(out))
 """
 
 
+ROCM_META_FIX = r"""
+import importlib.metadata as m, json, os, re
+out = {"fixed": [], "why": ""}
+def have(name):
+    try:
+        m.distribution(name)
+        return True
+    except m.PackageNotFoundError:
+        return False
+try:
+    rocm = m.distribution("rocm")
+except m.PackageNotFoundError:
+    rocm = None
+devs = sorted({(d.metadata["Name"] or "").lower().replace("_", "-") for d in m.distributions()
+               if (d.metadata["Name"] or "").lower().replace("_", "-").startswith("rocm-sdk-device-")})
+if rocm is None:
+    out["why"] = "no rocm package"
+else:
+    need = [r.split(";")[0].split("==")[0].strip() for r in (rocm.requires or [])
+            if re.search(r"extra\s*==\s*['\"]device-all['\"]", r)]
+    missing = [n for n in need if not have(n)]
+    if not missing:
+        out["why"] = "device-all complete"
+    elif len(devs) != 1:
+        out["why"] = "devices installed: %s" % devs
+    else:
+        target = devs[0][len("rocm-sdk-device-"):]
+        for name in ("torch", "torchvision", "torchaudio"):
+            try:
+                d = m.distribution(name)
+            except m.PackageNotFoundError:
+                continue
+            path = getattr(d, "_path", None)
+            meta = os.path.join(str(path), "METADATA") if path else ""
+            if not meta or not os.path.isfile(meta):
+                continue
+            with open(meta, encoding="utf-8") as f:
+                text = f.read()
+            new = re.sub(r"(?im)^(Requires-Dist:\s*rocm\[[^\]]*?)\bdevice-all\b", r"\g<1>device-" + target, text)
+            if new != text:
+                if not os.path.isfile(meta + ".misa-orig"):
+                    with open(meta + ".misa-orig", "w", encoding="utf-8") as f:
+                        f.write(text)
+                with open(meta, "w", encoding="utf-8") as f:
+                    f.write(new)
+                out["fixed"].append(name)
+        out["target"] = target
+print("MISA_ROCMMETA " + json.dumps(out))
+"""
+
+
+def fix_rocm_metadata(py, settings):
+    """After a one-card ROCm install, PyTorch's own metadata still asks for rocm[device-all] (every AMD card's
+    libraries, served only by AMD's index). Any later pip run from PyPI (ComfyUI's or a node's requirements) then
+    cannot satisfy it and fails with a misleading ResolutionImpossible. Point that line at the card's library set
+    that is installed (only when exactly one is installed and device-all is incomplete). Returns what was fixed."""
+    out = run_quiet([py, "-I", "-c", ROCM_META_FIX], timeout=120, env=engine_env(settings))
+    mm = re.search(r"^MISA_ROCMMETA (\{.*\})\s*$", out, re.M)
+    try:
+        res = json.loads(mm.group(1)) if mm else {}
+    except ValueError:
+        res = {}
+    if res.get("fixed"):
+        _log_line(f"ROCm metadata: {', '.join(res['fixed'])} now ask for rocm[device-{res.get('target')}]")
+    return res
+
+
 def install_torch_one_card(py, idx, target, settings):
     """ROCm 10 PyTorch with the GPU libraries of this card only. PyTorch's torch requires rocm[device-all], which
     downloads the libraries of every AMD generation (about 6 GB; this card needs about 0.2 GB). So: torch,
@@ -2191,6 +2258,7 @@ def install_torch_one_card(py, idx, target, settings):
     if rc != 0:
         warn(f"PyTorch's ROCm libraries for {target} alone did not install; installing the full set instead.")
         return False
+    fix_rocm_metadata(py, settings)
     return True
 
 
@@ -2256,7 +2324,10 @@ TORCH_PACKAGES = ("torch", "torchvision", "torchaudio")
 def torch_constraints(py, settings):
     """A pip constraints file that holds PyTorch at the build installed for this card, so a requirements.txt
     (ComfyUI's or a custom node's) can never swap it for a different build (e.g. a CUDA build on an AMD card)."""
-    pins = [ln.strip() for ln in pip_freeze(py, settings).splitlines()
+    freeze = pip_freeze(py, settings)
+    if re.search(r"(?im)^rocm-sdk-device-", freeze):
+        fix_rocm_metadata(py, settings)     # older one-card installs (before 0.1.1) still carry device-all
+    pins = [ln.strip() for ln in freeze.splitlines()
             if ln.split("==")[0].strip().lower() in TORCH_PACKAGES and "==" in ln]
     if not pins:
         return []

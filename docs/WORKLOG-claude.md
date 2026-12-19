@@ -8,6 +8,11 @@
   in Misa (`--picture-prompt`, menu 9 -> P, docs/PICTURE-PROMPT.md).
 - 2026-12-19: review round 7. ZIP copies update themselves (git adoption at the matching published commit),
   private-repo sign-in kept in config/, safe.directory for folders moved between PCs; docs/CAPABILITIES.md.
+- 2026-12-19: fix for the owner's menu 7 -> 1 ResolutionImpossible on AMD: `fix_rocm_metadata` points the
+  one-card PyTorch's `rocm[device-all]` requirement at the installed card set. Checks: the real torch
+  2.15.0+rocm10.0 one-card venv here, `pip install --dry-run -r ComfyUI/requirements.txt -c <torch pins>` failed
+  exactly like the owner's (backtracking into pydantic) before and resolved after; new real-pip test
+  RocmMetadataAfterOneCard; `python3 tests/run_tests.py misa.py` all pass.
 
 ## 0.1.0
 - 2026-12-19: repository created. Imported Aria 1.1.0 (commit da0e77d) and renamed it to Misa (`misa.py`,
