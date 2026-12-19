@@ -44,12 +44,36 @@ class Unit(unittest.TestCase):
         self.assertTrue(chosen["trellis2"]["int8"])
         self.assertEqual([os.path.basename(p) for p in A.list_models()], ["m.safetensors"])
 
-    def test_pixal3d_and_shape_only_files_are_not_used(self):
+    def test_pixal3d_files_are_not_trellis2_and_shape_only_files_are_not_used(self):
         d = os.path.join(A.PATHS.models, "diffusion_models")
         L.write_st(os.path.join(d, "pixal3d.safetensors"), L.PIXAL3D)
         L.write_st(os.path.join(d, "shape_only.safetensors"), {"img2shape.t_embedder.mlp.0.weight": ("BF16", [1, 1])})
         _, missing = A.models_3d(self.s)
-        self.assertIn("trellis2", missing)
+        self.assertIn("trellis2", missing)                    # no MoGe: auto stays on TRELLIS.2
+        self.assertEqual(A.info_3d(os.path.join(d, "pixal3d.safetensors"))["role"], "pixal3d")
+
+    def test_pixal3d_roles_and_auto_engine(self):
+        L.write_3d_set(A.PATHS.models)
+        self.assertEqual(A.engine_3d(self.s), "trellis2")
+        L.write_3d_set(A.PATHS.models, pixal3d=True, multiview=True)
+        chosen, missing = A.models_3d(self.s)
+        self.assertEqual(missing, [])
+        self.assertEqual(chosen["pixal3d"]["name"], "pixal3d_int8_convrot.safetensors")
+        self.assertEqual(chosen["pixal3d_mv"]["name"], "pixal3d_multiview_int8_convrot.safetensors")
+        self.assertEqual(chosen["moge"]["name"], "moge_2_vitl_normal_fp16.safetensors")
+        self.assertTrue(chosen["pixal3d"]["int8"])
+        self.assertEqual(A.engine_3d(self.s), "pixal3d")
+        self.assertEqual(A.compute_plan3d(self.s, HW24, {"free_mb": 23000})["engine"], "pixal3d")
+        self.s["engine_3d"] = "trellis2"
+        self.assertEqual(A.engine_3d(self.s), "trellis2")
+        A.RT.overrides = {"engine_3d": "pixal3d"}               # --engine3d wins
+        self.assertEqual(A.engine_3d(self.s), "pixal3d")
+
+    def test_pixal3d_set_by_hand_without_files_names_them(self):
+        L.write_3d_set(A.PATHS.models)
+        self.s["engine_3d"] = "pixal3d"
+        _, missing = A.models_3d(self.s)
+        self.assertEqual(sorted(missing), ["moge", "pixal3d"])
 
     def test_int8_preferred_then_the_chosen_file_wins(self):
         L.write_3d_set(A.PATHS.models)
@@ -110,6 +134,35 @@ class Unit(unittest.TestCase):
                 self.assertEqual(g["7"]["inputs"]["unet_name"], "trellis_2_int8_convrot.safetensors")
                 dec = [n for n in g.values() if n["class_type"] == "DecimateMesh"]
                 self.assertEqual(len(dec), 1)
+
+    def test_pixal3d_graph_follows_the_template(self):
+        L.write_3d_set(A.PATHS.models, pixal3d=True, multiview=True)
+        models, _ = A.models_3d(self.s)
+        base = {"res": 1536, "texture": True, "texture_size": 2048, "faces": 20000, "bake": True, "remove_bg": True,
+                "remesh": 768, "notes": [], "engine": "pixal3d"}
+        g = A.build_graph3d(models, base, "in.png", 7)
+        for nid, k, src in links(g):
+            self.assertIn(src, g, f"{nid}.{k} -> {src}")
+        self.assertEqual(g["7"]["inputs"]["unet_name"], "pixal3d_int8_convrot.safetensors")
+        self.assertEqual(g["6"]["class_type"], "Pixal3DConditioning")
+        self.assertEqual(g["6"]["inputs"]["camera_angle_x"], ["52", 0])
+        self.assertEqual(g["51"]["inputs"]["image"], ["4", 0])          # MoGe sees the same crop as Pixal3D
+        self.assertEqual(g["50"]["inputs"]["model_name"], "moge_2_vitl_normal_fp16.safetensors")
+        # multi-view: one cut-out per view, the multi-view model, no MoGe (the rig's fov)
+        g = A.build_graph3d(models, base, "in.png", 7, views={"front": "f.png", "right": "r.png", "back": "b.png"})
+        for nid, k, src in links(g):
+            self.assertIn(src, g, f"{nid}.{k} -> {src}")
+        self.assertEqual(g["6"]["class_type"], "Pixal3DMultiViewConditioning")
+        self.assertEqual(sorted(k for k in g["6"]["inputs"] if k in A.MV_VIEWS), ["back", "front", "right"])
+        self.assertEqual(g["7"]["inputs"]["unet_name"], "pixal3d_multiview_int8_convrot.safetensors")
+        loads = sorted(n["inputs"]["image"] for n in g.values() if n["class_type"] == "LoadImage")
+        self.assertEqual(loads, ["b.png", "f.png", "r.png"])
+        cls = [n["class_type"] for n in g.values()]
+        self.assertEqual(cls.count("RemoveBackground"), 3)
+        self.assertNotIn("MoGeInference", cls)
+        # TRELLIS.2 ignores views
+        g = A.build_graph3d(models, dict(base, engine="trellis2"), "in.png", 7, views={"front": "f.png", "back": "b.png"})
+        self.assertEqual(g["6"]["class_type"], "Trellis2Conditioning")
 
     def test_no_background_removal_uses_the_pictures_alpha(self):
         g = self.graph(remove_bg=False)
@@ -300,9 +353,18 @@ def sheet_png(path, figures, w=600, h=300, bg=(200, 200, 205, 255)):
     from PIL import Image, ImageDraw
     im = Image.new("RGBA", (w, h), bg)
     d = ImageDraw.Draw(im)
-    for x0, x1 in figures:
-        d.rectangle([x0, 30, x1, h - 30], fill=(40, 60, 90, 255))
+    for f in figures:
+        x0, x1 = f[:2]
+        face = f[2] if len(f) > 2 else None
+        d.rectangle([x0, 30, x1, h - 40], fill=(40, 60, 90, 255))
         d.ellipse([x0 + 5, 5, x1 - 5, 40], fill=(230, 190, 160, 255))
+        w2 = x1 - x0
+        if face == "right":                           # a side view: the feet point where it faces
+            d.rectangle([x0 + w2 // 4, h - 40, x1 + w2 // 3, h - 30], fill=(80, 50, 30, 255))
+        elif face == "left":
+            d.rectangle([x0 - w2 // 3, h - 40, x1 - w2 // 4, h - 30], fill=(80, 50, 30, 255))
+        else:
+            d.rectangle([x0, h - 40, x1, h - 30], fill=(80, 50, 30, 255))
     im.save(path)
 
 
@@ -351,6 +413,17 @@ class Figures(unittest.TestCase):
         self.assertNotIn("crop", r)
         self.assertFalse(os.path.exists(out))
 
+    def test_side_views_are_found_by_their_feet(self):
+        src, out = os.path.join(self.tmp, "sheet.png"), os.path.join(self.tmp, "c.png")
+        sheet_png(src, [(40, 120), (220, 280, "right"), (380, 460), (520, 580, "left")], w=640)
+        r = self.run_script(src, out)
+        self.assertEqual(r["facing"], [None, "right", None, "left"])
+        self.assertEqual(len(r["crops"]), 4)
+        self.assertTrue(all(os.path.isfile(c) for c in r["crops"]))
+        v = A.sheet_views(r)
+        self.assertEqual({k: r["crops"].index(p) for k, p in v.items()}, {"front": 0, "right": 1, "back": 2, "left": 3})
+        self.assertIsNone(A.sheet_views({"crops": ["a", "b"], "facing": ["right", "left"]}))   # no front
+
     def test_tiny_specks_are_not_figures(self):
         src = os.path.join(self.tmp, "speck.png")
         sheet_png(src, [(200, 320), (500, 510)])                      # a 10 px mark is not a figure
@@ -370,14 +443,17 @@ class Figures(unittest.TestCase):
             A.split_figures = fake_split
             A.RT.noninteractive = False
             A.yes = lambda *a, **k: False
-            self.assertEqual(A.one_figure(A.Settings(), src), src)
+            self.assertEqual(A.one_figure(A.Settings(), src), (src, None))
             A.yes = lambda *a, **k: True
-            got = A.one_figure(A.Settings(), src)
+            got, views = A.one_figure(A.Settings(), src)
+            self.assertIsNone(views)
             self.assertNotEqual(got, src)
             self.assertTrue(got.startswith(A.PATHS.inputs) and os.path.isfile(got))
+            got, views = A.one_figure(A.Settings(), src, multiview=True)  # front + back -> both views
+            self.assertEqual(sorted(views), ["back", "front"])
             A.RT.noninteractive = True
             A.split_figures = lambda *a, **k: None                        # cannot check -> the picture as given
-            self.assertEqual(A.one_figure(A.Settings(), src), src)
+            self.assertEqual(A.one_figure(A.Settings(), src), (src, None))
         finally:
             A.split_figures, A.yes, A.RT.noninteractive = old_split, old_yes, old_ni
 
@@ -481,6 +557,39 @@ class Flow3D(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.read_settings()["hipblaslt"], "off")
 
+    @unittest.skipUnless(HAVE_PIL, "needs Pillow in the test Python")
+    def test_turnaround_sheet_with_pixal3d_multiview(self):
+        import PIL
+        site = subprocess.run([os.path.join(self.root, "bin", "venv", "bin", "python3"), "-c",
+                               "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        with open(os.path.join(site, "pil.pth"), "w") as f:
+            f.write(os.path.dirname(os.path.dirname(PIL.__file__)) + "\n")
+        L.write_3d_set(os.path.join(self.root, "models"), pixal3d=True, multiview=True)
+        sheet = os.path.join(self.tmp, "Hero Sheet.png")
+        sheet_png(sheet, [(60, 160), (250, 320, "right"), (420, 520)])
+        rc, out = self.misa("--make3d", sheet)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Using 3 views together", out)
+        g = self.last_graph()
+        cond = next(n for n in g.values() if n["class_type"] == "Pixal3DMultiViewConditioning")
+        self.assertEqual(sorted(k for k in cond["inputs"] if k in ("front", "left", "back", "right")), ["back", "front", "right"])
+        adir = os.path.join(self.root, "assets", "hero_sheet_001")
+        spec = json.load(open(os.path.join(adir, "spec.json")))
+        self.assertEqual(spec["engine"], "pixal3d_mv")
+        refs = os.listdir(os.path.join(adir, "reference"))
+        for v in ("front", "right", "back"):
+            self.assertTrue(any(r.startswith(f"used-{v}-") for r in refs), refs)
+        # a single picture with Pixal3D: MoGe + Pixal3D conditioning
+        rc, out = self.misa("--make3d", self.pic)
+        self.assertEqual(rc, 0, out)
+        cls = [n["class_type"] for n in self.last_graph().values()]
+        self.assertIn("Pixal3DConditioning", cls)
+        self.assertIn("MoGeInference", cls)
+        rc, out = self.misa("--make3d", self.pic, "--engine3d", "trellis2")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Trellis2Conditioning", [n["class_type"] for n in self.last_graph().values()])
+
     def test_int8_falls_back_to_bf16_when_present(self):
         L.set_mode(self.root, int8_fails=True)
         rc, out = self.misa("--make3d", self.pic)
@@ -490,6 +599,17 @@ class Flow3D(unittest.TestCase):
         rc, out = self.misa("--make3d", self.pic)
         self.assertEqual(rc, 0, out)
         self.assertTrue(self.read_settings()["model_3d"].endswith("trellis_2_bf16.safetensors"))
+
+    def test_pixal3d_int8_failing_goes_to_trellis2_full_precision(self):
+        L.write_3d_set(os.path.join(self.root, "models"), pixal3d=True)
+        L.write_st(os.path.join(self.root, "models", "diffusion_models", "trellis_2_bf16.safetensors"), L.TRELLIS2)
+        L.set_mode(self.root, int8_fails=True)
+        rc, out = self.misa("--make3d", self.pic)
+        self.assertEqual(rc, 0, out)
+        st = self.read_settings()
+        self.assertEqual(st["engine_3d"], "trellis2")
+        self.assertTrue(st["model_3d"].endswith("trellis_2_bf16.safetensors"))
+        self.assertIn("Trellis2Conditioning", [n["class_type"] for n in self.last_graph().values()])
 
     def test_broken_glb_fails_qa_and_is_not_sent(self):
         L.set_mode(self.root, glb_cut=True)
@@ -555,7 +675,7 @@ class Flow3D(unittest.TestCase):
         adir = os.path.join(self.root, "assets", "hero_turnaround_001")
         refs = sorted(os.listdir(os.path.join(adir, "reference")))
         self.assertIn("Hero Turnaround.png", refs)
-        self.assertTrue(any(r.startswith("used-misa-first-figure-") for r in refs), refs)
+        self.assertTrue(any(r.startswith("used-front-misa-first-figure-") for r in refs), refs)
         spec = json.load(open(os.path.join(adir, "spec.json")))
         self.assertEqual(spec["source"], {"picture": "Hero Turnaround.png", "used": "first figure of several"})
         # a single figure is left alone

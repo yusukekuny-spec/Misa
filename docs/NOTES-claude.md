@@ -22,6 +22,12 @@
   Differences on purpose: the triangle budget (template 700,000, Misa 20,000 by default: game props), remesh 512 for
   the 512 resolution, the auto resolution per card (1536 = template's value on 24 GB cards, 1024 from 14 GB, else 512),
   and `InvertMask` when the picture's own transparency is used (the template feeds LoadImage's `1 - alpha` mask).
+- **Pixal3D is the default engine when installed (2026-12-19, round 5).** Same template, its other branch: Pixal3D
+  UNet (5.6 GB INT8) + MoGe v2 (662 MB) for the horizontal FOV, sharing TRELLIS.2's VAEs and the NAF DINOv3 file
+  (identical SHA256 on Hugging Face). Its front matches the picture (pixel-aligned back-projection); the owner's first
+  character showed TRELLIS.2's head 11 % off the picture. Multi-view file for turnaround sheets (views: front, left,
+  back, right at azimuth 0/90/180/270; "right" = the figure faces image-right). Not verified on a card yet: the
+  owner's GPU check runs whichever engine is active. Research and plan: owner's doc "Misa: better faces and detail".
 - **INT8 file first** (5.25 GB, the template's choice); bf16 (10.3 GB) is the fallback when INT8 fails. comfy_kitchen
   0.2.44 has a HIP backend and an eager fallback, so INT8 should run on ROCm; unverified until the GPU check.
 - **3D self-fixes are per PC**, not per picture model (state `fixes_3d`, shown in Status).

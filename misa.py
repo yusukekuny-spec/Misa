@@ -193,6 +193,7 @@ DEFAULT_SETTINGS = {
     "date_folders": True,         # pictures go into outputs/<yyyy-mm-dd>/ (off = straight into outputs/)
     # --- 3D (picture -> TRELLIS.2 -> Blender -> GLB for Godot)
     "model_3d": "",               # TRELLIS.2 diffusion model under models/ (blank = the INT8 file, else any)
+    "engine_3d": "auto",          # auto | pixal3d | trellis2   (auto = Pixal3D when its files are there)
     "res3d": "auto",              # auto | 512 | 1024 | 1536 | 2048   (TRELLIS.2 voxel resolution: detail vs memory)
     "faces_3d": 20000,            # triangle budget of the game model (ComfyUI decimates to it; Blender checks it)
     "texture_3d": True,           # PBR textures (off = shape only, much faster)
@@ -223,6 +224,7 @@ SETTING_CHOICES = {
     "torch_channel": ("stable", "nightly"),
     "keep_server": ("auto", "keep", "stop"),
     "res3d": ("auto", "512", "1024", "1536", "2048"),
+    "engine_3d": ("auto", "pixal3d", "trellis2"),
     "texture_size_3d": ("auto", "512", "1024", "2048", "4096"),
     "size_axis_3d": ("longest", "height"),
     "hipblaslt": ("auto", "off"),
@@ -3697,7 +3699,13 @@ ROLES_3D = (
     ("bg_removal", ("background_removal",), ("bb.layers.1.blocks.0.attn.relative_position_index",
                                              "decoder.pyramid_necks.0.weight"), "background removal (BiRefNet)"),
 )
-ROLE_LABEL_3D = {r: lab for r, _, _, lab in ROLES_3D}
+# Pixal3D (pixel-aligned, same decoders as TRELLIS.2): its own diffusion models plus MoGe for the camera angle.
+ROLES_PIXAL3D = (
+    ("pixal3d", ("diffusion_models", "unet"), (), "Pixal3D diffusion model"),
+    ("pixal3d_mv", ("diffusion_models", "unet"), (), "Pixal3D multi-view diffusion model"),
+    ("moge", ("geometry_estimation",), (), "MoGe camera/geometry model"),
+)
+ROLE_LABEL_3D = {r: lab for r, _, _, lab in ROLES_3D + ROLES_PIXAL3D}
 
 
 def _has_key(keys, suffix):
@@ -3731,15 +3739,20 @@ def info_3d(path):
         out["texture"] = _has_key(keys, "shape2txt.t_embedder.mlp.0.weight")
         out["int8"] = any(isinstance(v, dict) and v.get("dtype") in ("I8", "U8") for k, v in hdr.items()
                           if k != "__metadata__") or "int8" in out["name"].lower()
+        if out["pixal3d"]:                    # same layout for one and four views; the file name tells them apart
+            out["role"] = "pixal3d_mv" if re.search(r"multi[-_ ]?view", out["name"], re.I) else "pixal3d"
+    elif not out.get("role") and folder == "geometry_estimation" and any(
+            k.startswith(("backbone.", "encoder.backbone.")) for k in keys):
+        out["role"] = "moge"
     RT.model_cache[ck] = out
     return out
 
 
 def scan_3d():
-    """Every usable file per role: {role: [info, ...]} (TRELLIS.2 files that are Pixal3D or shape-only are left out)."""
+    """Every usable file per role: {role: [info, ...]} (shape-only TRELLIS.2/Pixal3D files are left out)."""
     found = {}
     seen = set()
-    for _, folders, _, _ in ROLES_3D:
+    for _, folders, _, _ in ROLES_3D + ROLES_PIXAL3D:
         for sub in folders:
             if sub in seen:
                 continue
@@ -3749,7 +3762,7 @@ def scan_3d():
                     continue
                 mi = info_3d(p)
                 r = mi.get("role")
-                if not r or mi.get("error") or (r == "trellis2" and (mi.get("pixal3d") or not mi.get("texture"))):
+                if not r or mi.get("error") or (r in ("trellis2", "pixal3d", "pixal3d_mv") and not mi.get("texture")):
                     continue
                 found.setdefault(r, []).append(mi)
     return found
@@ -3766,13 +3779,31 @@ def models_3d(settings):
         if role == "trellis2":
             pick = next((m for m in items if want and os.path.abspath(os.path.join(PATHS.root, want)) == os.path.abspath(m["path"])), None)
             pick = pick or next((m for m in items if m.get("int8")), None) or items[0]
+        elif role in ("pixal3d", "pixal3d_mv"):
+            pick = next((m for m in items if m.get("int8")), None) or items[0]
+        elif role == "moge":
+            pick = next((m for m in items if "moge_2" in m["name"]), None) or items[0]
         elif role == "bg_removal":
             pick = next((m for m in items if m["name"] == "birefnet.safetensors"), items[0])
         else:
             pick = items[0]
         chosen[role] = pick
+    eng = engine_3d(settings, chosen)
     needed = [r for r, _, _, _ in ROLES_3D if r != "bg_removal" or settings.get("remove_bg_3d")]
+    if eng == "pixal3d":                      # Pixal3D replaces the TRELLIS.2 diffusion model and adds MoGe
+        needed = [r for r in needed if r != "trellis2"] + ["pixal3d", "moge"]
     return chosen, [r for r in needed if r not in chosen]
+
+
+def engine_3d(settings, chosen=None):
+    """'pixal3d' or 'trellis2'. auto = Pixal3D when its files are there (its front matches the picture pixel for
+    pixel; same decoders and memory as TRELLIS.2), else TRELLIS.2. A hand-set engine is kept even when files are
+    missing, so the message names them."""
+    want = (RT.overrides.get("engine_3d") or settings.get("engine_3d") or "auto")
+    if want in ("pixal3d", "trellis2"):
+        return want
+    chosen = scan_3d() if chosen is None else chosen
+    return "pixal3d" if chosen.get("pixal3d") and chosen.get("moge") else "trellis2"
 
 
 def comfy_version_tuple():
@@ -3805,13 +3836,17 @@ def compute_plan3d(settings, hw, plan):
     faces = int(settings.get("faces_3d"))
     return {"res": res, "texture": texture, "texture_size": tex, "faces": faces,
             "bake": bool(settings.get("bake_3d")) and texture, "remove_bg": bool(settings.get("remove_bg_3d")),
-            "remesh": 768 if res >= 1024 else 512, "notes": notes}
+            "remesh": 768 if res >= 1024 else 512, "engine": engine_3d(settings), "notes": notes}
 
 
-def build_graph3d(models, p3, image, seed, prefix="misa-3d/asset"):
-    """ComfyUI API graph for picture -> textured mesh -> GLB, following ComfyUI's own TRELLIS.2 template
-    (3d_pixal3d_trellis2_image_to_model, TRELLIS.2 branch): structure -> shape (-> upsample) -> texture, then
-    remesh, decimate to the triangle budget, UV unwrap, bake PBR + normal + AO maps from the dense mesh, save GLB."""
+MV_VIEWS = ("front", "left", "back", "right")    # Pixal3DMultiViewConditioning's inputs, 90 degrees apart
+
+
+def build_graph3d(models, p3, image, seed, prefix="misa-3d/asset", views=None):
+    """ComfyUI API graph for picture -> textured mesh -> GLB, following ComfyUI's own templates
+    (3d_pixal3d_trellis2_image_to_model: TRELLIS.2 or Pixal3D branch; 3d_pixal3d_multi_views when `views` maps
+    front/left/back/right to staged pictures): structure -> shape (-> upsample) -> texture, then remesh, decimate
+    to the triangle budget, UV unwrap, bake PBR + normal + AO maps from the dense mesh, save GLB."""
     n = {}
 
     def add(nid, cls, **inputs):
@@ -3819,19 +3854,53 @@ def build_graph3d(models, p3, image, seed, prefix="misa-3d/asset"):
         return str(nid)
 
     name = lambda role: comfy_name(models[role]["path"])
-    add(1, "LoadImage", image=image)
-    if p3["remove_bg"]:
-        add(2, "LoadBackgroundRemovalModel", bg_removal_name=name("bg_removal"))
-        add(3, "RemoveBackground", bg_removal_model=["2", 0], image=["1", 0])
-        mask = ["3", 0]
-    else:                                     # the picture's own transparency (LoadImage's mask is 1 - alpha)
-        add(41, "InvertMask", mask=["1", 1])
-        mask = ["41", 0]
-    add(4, "ImageCropToMask", images=["1", 0], masks=mask, width=1024, height=1024, pad_factor=1.1, grow_mask=0,
-        background="#000000")
+    pixal = p3.get("engine") == "pixal3d"
+    views = {k: v for k, v in (views or {}).items() if v and k in MV_VIEWS} if pixal else {}
+
+    def cut_out(img_id, base):
+        """(cropped 1024 x 1024 picture) for one LoadImage: background removed (or its own alpha), square crop."""
+        if p3["remove_bg"]:
+            if "2" not in n:
+                add(2, "LoadBackgroundRemovalModel", bg_removal_name=name("bg_removal"))
+            add(base + 1, "RemoveBackground", bg_removal_model=["2", 0], image=[img_id, 0])
+            mask = [str(base + 1), 0]
+        else:                                 # the picture's own transparency (LoadImage's mask is 1 - alpha)
+            add(base + 2, "InvertMask", mask=[img_id, 1])
+            mask = [str(base + 2), 0]
+        add(base + 3, "ImageCropToMask", images=[img_id, 0], masks=mask, width=1024, height=1024, pad_factor=1.1,
+            grow_mask=0, background="#000000")
+        return [str(base + 3), 0]
+
     add(5, "CLIPVisionLoader", clip_name=name("dino"))
-    add(6, "Trellis2Conditioning", clip_vision_model=["5", 0], image=["4", 0])
-    add(7, "UNETLoader", unet_name=name("trellis2"), weight_dtype="default")
+    if views:                                 # Pixal3D multi-view: one LoadImage + cut-out per view
+        conds = {}
+        for i, v in enumerate(MV_VIEWS):
+            if v in views:
+                add(60 + 10 * i, "LoadImage", image=views[v])
+                conds[v] = cut_out(str(60 + 10 * i), 60 + 10 * i)
+        add(6, "Pixal3DMultiViewConditioning", clip_vision_model=["5", 0], fov=20.0, **conds)
+        add(7, "UNETLoader", unet_name=name("pixal3d_mv"), weight_dtype="default")
+    else:
+        add(1, "LoadImage", image=image)
+        if p3["remove_bg"]:
+            add(2, "LoadBackgroundRemovalModel", bg_removal_name=name("bg_removal"))
+            add(3, "RemoveBackground", bg_removal_model=["2", 0], image=["1", 0])
+            mask = ["3", 0]
+        else:                                 # the picture's own transparency (LoadImage's mask is 1 - alpha)
+            add(41, "InvertMask", mask=["1", 1])
+            mask = ["41", 0]
+        add(4, "ImageCropToMask", images=["1", 0], masks=mask, width=1024, height=1024, pad_factor=1.1, grow_mask=0,
+            background="#000000")
+        if pixal:                             # the camera angle of the picture (MoGe) places each pixel in 3D
+            add(50, "LoadMoGeModel", model_name=name("moge"))
+            add(51, "MoGeInference", moge_model=["50", 0], image=["4", 0], resolution_level=9, fov_x_degrees=0.0,
+                batch_size=4, force_projection=True, apply_mask=True, refine_steps=3)
+            add(52, "MoGeGeometryToFOV", moge_geometry=["51", 0], axis="horizontal", unit="degrees")
+            add(6, "Pixal3DConditioning", clip_vision_model=["5", 0], image=["4", 0], camera_angle_x=["52", 0])
+            add(7, "UNETLoader", unet_name=name("pixal3d"), weight_dtype="default")
+        else:
+            add(6, "Trellis2Conditioning", clip_vision_model=["5", 0], image=["4", 0])
+            add(7, "UNETLoader", unet_name=name("trellis2"), weight_dtype="default")
     # sampling as the template ("to match the original default pipeline behaviour")
     add(8, "CFGOverride", model=["7", 0], cfg=1.0, start_percent=0.667, end_percent=1.0)
     add(9, "RescaleCFG", model=["8", 0], multiplier=0.7)
@@ -3958,7 +4027,9 @@ def ready_3d(settings):
         err("The 3D models are not all there. Missing:")
         for r in missing:
             print(f"     - {ROLE_LABEL_3D[r]}")
-        print("    Menu 5 -> Download a starter model -> 'TRELLIS.2 3D set' gets all of them (checked with SHA256).")
+        which = "Pixal3D 3D set" if set(missing) <= {"pixal3d", "moge"} else "TRELLIS.2 3D set"
+        print(f"    Menu 5 -> Download a starter model -> '{which}' gets them (checked with SHA256)."
+              + ("\n    Or Manual Settings -> 3D: engine = trellis2." if which.startswith("Pixal3D") else ""))
         return False
     return True
 
@@ -3982,13 +4053,11 @@ def med(i):
     v = sorted(b[i] for b in opaque) or [0]
     return v[len(v) // 2]
 bg = (med(0), med(1), med(2))
+def filled_px(x, y):
+    r, g, b, a = px[x, y]
+    return (a > 40) if transparent else (abs(r - bg[0]) + abs(g - bg[1]) + abs(b - bg[2]) > 60 and a > 40)
 def filled(x):
-    n = 0
-    for y in range(sh):
-        r, g, b, a = px[x, y]
-        if (a > 40) if transparent else (abs(r - bg[0]) + abs(g - bg[1]) + abs(b - bg[2]) > 60 and a > 40):
-            n += 1
-    return n > max(1, sh // 100)
+    return sum(1 for y in range(sh) if filled_px(x, y)) > max(1, sh // 100)
 cols = [filled(x) for x in range(sw)]
 runs, start = [], None
 for x, f in enumerate(cols + [False]):
@@ -4004,14 +4073,33 @@ for r in runs:                               # gaps under 1.5 % of the width bel
     else:
         merged.append(r)
 figs = [r for r in merged if r[1] - r[0] >= sw * 0.06]
+def facing(x0, x1):
+    # a side view: the toes point where the figure faces, so the feet's middle sits ahead of the shins' middle
+    rows = [y for y in range(sh) if any(filled_px(x, y) for x in range(x0, x1))]
+    if not rows:
+        return None
+    top, bot = rows[0], rows[-1]
+    hgt = bot - top + 1
+    def mid(y0, y1):
+        xs = [x for y in range(y0, y1) for x in range(x0, x1) if filled_px(x, y)]
+        return sum(xs) / len(xs) if xs else None
+    feet, shins = mid(bot - max(2, hgt // 30), bot + 1), mid(top + int(hgt * 0.84), top + int(hgt * 0.91))
+    if feet is None or shins is None:
+        return None
+    d = (feet - shins) / max(1, x1 - x0)
+    return "right" if d > 0.06 else "left" if d < -0.06 else None
+small_figs = figs
 k = w / sw
-figs = [[int(a * k), int(b * k)] for a, b in figs]
-res = {"width": w, "height": h, "figures": figs}
+figs = [[int(a * k), int(b * k)] for a, b in small_figs]
+res = {"width": w, "height": h, "figures": figs, "facing": [facing(a, b) for a, b in small_figs]}
 if out and len(figs) >= 2:
-    a, b = figs[0]
-    pad = int((b - a) * 0.12) + 4
-    a, b = max(0, a - pad), min(w, b + pad)
-    rgba.crop((a, 0, b, h)).save(out)
+    res["crops"] = []
+    for i, (a, b) in enumerate(figs):
+        pad = int((b - a) * 0.12) + 4
+        a, b = max(0, a - pad), min(w, b + pad)
+        dst = out if i == 0 else out[:-4] + f"-{i + 1}.png"
+        rgba.crop((a, 0, b, h)).save(dst)
+        res["crops"].append(dst)
     res["crop"] = out
 print("MISA_FIGURES " + json.dumps(res))
 """
@@ -4034,22 +4122,45 @@ def split_figures(settings, picture, crop_to=""):
     return None
 
 
-def one_figure(settings, picture):
-    """TRELLIS.2 makes one object from one view. A sheet with several figures (front/side/back) becomes several
-    flat, low-detail figures in one model. Say so, and use the first figure (usually the front view) instead:
-    asked in the menu, automatic on the command line. Returns the picture to use."""
+def sheet_views(r):
+    """{view: crop path} for Pixal3D multi-view from a sheet's figures, read left to right: a figure whose feet point
+    sideways is the left or right view (facing image-right = its right side), the others are the front, then the back.
+    None when the figures do not make a front plus at least one more view."""
+    views = {}
+    for path, face in zip(r.get("crops") or [], r.get("facing") or []):
+        slot = face if face in ("left", "right") else ("front" if "front" not in views else "back")
+        if slot not in views:
+            views[slot] = path
+    return views if "front" in views and len(views) >= 2 else None
+
+
+def one_figure(settings, picture, multiview=False):
+    """TRELLIS.2 makes one object from one view. A sheet with several figures (front/side/back) would become several
+    flat, low-detail figures in one model. With Pixal3D multi-view the figures are used together as the views of one
+    object; otherwise the first figure (usually the front view). Asked in the menu, automatic on the command line.
+    Returns (picture to use, {view: picture} or None)."""
     tmp = os.path.join(PATHS.inputs, "misa-first-figure-" + hashlib.sha256(os.path.abspath(picture).encode()).hexdigest()[:8] + ".png")
     os.makedirs(PATHS.inputs, exist_ok=True)
     r = split_figures(settings, picture, tmp)
     if not r or len(r.get("figures") or []) < 2 or not r.get("crop") or not os.path.isfile(tmp):
-        return picture
+        return picture, None
     n = len(r["figures"])
-    warn(f"This picture shows {n} separate figures side by side (a turnaround or reference sheet?). TRELLIS.2 makes "
-         "one object from ONE view: all of them would become one wide, flat model with a third of the detail each.")
+    views = sheet_views(r) if multiview else None
+    if views:
+        info(f"This picture shows {n} views of one object side by side (a turnaround sheet): "
+             + ", ".join(f"{v} = figure {r['crops'].index(p) + 1}" for v, p in views.items()) + ".")
+        if RT.noninteractive or yes("Use them together (Pixal3D multi-view: real sides and back)?", True):
+            ok(f"Using {len(views)} views together.")
+            return tmp, views
+    else:
+        warn(f"This picture shows {n} separate figures side by side (a turnaround or reference sheet?). TRELLIS.2 makes "
+             "one object from ONE view: all of them would become one wide, flat model with a third of the detail each.")
+        if multiview is False and engine_3d(settings) == "pixal3d":
+            print("    (Menu 5 -> 'Pixal3D multi-view' uses such a sheet's views together.)")
     if RT.noninteractive or yes("Use only the first figure (usually the front view)?", True):
         ok(f"Using the first figure only ({r['figures'][0][1] - r['figures'][0][0]} px wide).")
-        return tmp
-    return picture
+        return tmp, None
+    return picture, None
 
 
 def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=None):
@@ -4060,13 +4171,17 @@ def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=Non
         return None
     models, _ = models_3d(settings)
     original = os.path.expanduser(picture)
+    views = None
     if os.path.isfile(original):
-        picture = one_figure(settings, original)
+        picture, views = one_figure(settings, original, multiview=engine_3d(settings, models) == "pixal3d"
+                                    and "pixal3d_mv" in models)
     try:
         image = stage_init_image(picture)
+        staged_views = {v: stage_init_image(p) for v, p in (views or {}).items()}
     except (ValueError, OSError) as e:
         err(str(e))
         return None
+    unet_role = "pixal3d_mv" if views else ("pixal3d" if engine_3d(settings, models) == "pixal3d" else "trellis2")
     aid = new_asset_id(name or os.path.splitext(os.path.basename(original))[0])
     adir = os.path.join(PATHS.assets, aid)
     for sub in ("reference", "raw", "work", "previews", "exports"):
@@ -4075,11 +4190,14 @@ def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=Non
     shutil.copy2(original, ref)
     cropped = os.path.abspath(os.path.expanduser(picture)) != os.path.abspath(original)
     if cropped:
-        shutil.copy2(os.path.expanduser(picture), os.path.join(adir, "reference", "used-" + os.path.basename(picture)))
+        for v, p in (views or {"front": picture}).items():
+            shutil.copy2(p, os.path.join(adir, "reference", f"used-{v}-" + os.path.basename(p)))
     seed = random.randint(0, 2**31 - 1) if seed is None else int(seed)
     spec = {"id": aid, "created": time.strftime("%Y-%m-%d %H:%M:%S"), "reference": rel_to_root(ref), "seed": seed,
             "source": source or dict({"picture": os.path.basename(original)},
-                                     **({"used": "first figure of several"} if cropped else {})),
+                                     **({"used": "views " + ", ".join(views) if views else "first figure of several"}
+                                        if cropped else {})),
+            "engine": unet_role,
             "size_m": to_num(RT.overrides.get("size_m", settings.get("size_m")), 1.0),
             "triangle_budget": int(RT.overrides.get("faces_3d", settings.get("faces_3d"))),
             "misa": MISA_VERSION, "comfyui": comfy_version(),
@@ -4094,7 +4212,7 @@ def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=Non
         port = ensure_server(settings, hw, plan, quiet=quiet)
         if not port:
             return None
-        g = build_graph3d(models, p3, image, seed, prefix=f"misa-3d/{aid}")
+        g = build_graph3d(models, p3, image, seed, prefix=f"misa-3d/{aid}", views=staged_views)
         for nt in p3["notes"]:
             info(nt)
         info(f"Making the 3D model: TRELLIS.2 at {p3['res']}, "
@@ -4125,13 +4243,18 @@ def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=Non
             elif kind == "int8" and ("model_3d", "bf16") not in tried:
                 tried.add(("model_3d", "bf16"))
                 bf = next((m for m in scan_3d().get("trellis2", []) if not m.get("int8")), None)
+                # (Pixal3D INT8 failing: TRELLIS.2 full precision is the way through, below)
                 if bf:
-                    fix = ("model_3d", rel_to_root(bf["path"]), "the INT8 TRELLIS.2 weights do not run on this card")
+                    fix = ("model_3d", rel_to_root(bf["path"]), "the INT8 " + ROLE_LABEL_3D[unet_role].split(" diffusion")[0]
+                           + " weights do not run on this card")
             if fix:
                 key, value, why = fix
                 with contextlib.suppress(ComfyError, *NET_ERRORS):
                     api(settings, "/free", {"unload_models": True, "free_memory": True}, port=port)
                 remember_fix(settings, key, value, why, scope="3d")
+                if key == "model_3d" and unet_role != "trellis2":
+                    remember_fix(settings, "engine_3d", "trellis2", why, scope="3d")
+                    unet_role, staged_views = "trellis2", {}
                 plan = None
                 continue
             err(f"The 3D model failed: {e}")
@@ -4154,11 +4277,11 @@ def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=Non
             os.remove(extra)
     peak = ms.peak_used
     ok(f"3D model made in {dt:.0f} s" + (f", peak graphics memory {human_mb(peak)}" if peak else "") + ".")
-    spec.update({"generate": {"seconds": round(dt, 1), "res": p3["res"], "texture_size": p3["texture_size"] if p3["texture"] else 0,
+    spec.update({"generate": {"seconds": round(dt, 1), "engine": unet_role, "res": p3["res"], "texture_size": p3["texture_size"] if p3["texture"] else 0,
                               "bake": p3["bake"], "faces": p3["faces"], "peak_vram_mb": int(peak) if peak else None,
                               "gpu": plan.get("gpu")}})
     save_json(os.path.join(adir, "spec.json"), spec)
-    perf_add({"kind": "3d", "model": models["trellis2"]["name"], "gpu": plan.get("gpu"), "seconds": round(dt, 1),
+    perf_add({"kind": "3d", "model": models[unet_role]["name"], "gpu": plan.get("gpu"), "seconds": round(dt, 1),
               "res": p3["res"], "time": time.strftime("%Y-%m-%d %H:%M:%S")})
     history_add({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "kind": "3d", "asset": aid, "seed": seed,
                  "seconds": round(dt, 1), "files": [rel_to_root(raw)]})
@@ -5219,6 +5342,23 @@ def ask_picture(prompt="Picture (drag it into this window, or type its path)"):
     return os.path.expanduser(v.replace("\\ ", " ")) if v else ""
 
 
+def offer_pixal3d(settings):
+    """Once: Pixal3D makes the model's front match the picture (characters, faces). Asked, never assumed."""
+    st = load_state()
+    if RT.noninteractive or settings.get("engine_3d") != "auto" or engine_3d(settings) == "pixal3d" or st.get("pixal3d_offered"):
+        return
+    st["pixal3d_offered"] = time.strftime("%Y-%m-%d")
+    save_state(st)
+    info("New: Pixal3D builds on TRELLIS.2 but ties every pixel of the picture to the model, so the front matches the "
+         "picture (faces, proportions). 6.2 GB more; the multi-view model (5.6 GB) also uses turnaround sheets.")
+    if yes("Download the Pixal3D 3D set now (from Hugging Face, checked with SHA256)?", False):
+        download_starter(next(x for x in STARTER if x["id"] == "pixal3d"))
+        if yes("Also the multi-view model for turnaround sheets (5.6 GB)?", False):
+            download_starter(next(x for x in STARTER if x["id"] == "pixal3d_mv"))
+    else:
+        info("Later: menu 5 -> Download a starter model -> Pixal3D 3D set.")
+
+
 def act_make3d(settings, hw):
     """Menu 1: picture -> game-ready 3D model."""
     print(c("  Picture to 3D", "b") + c("  (one object on a plain background works best: whole object, no cut-off parts)", "dim"))
@@ -5231,6 +5371,7 @@ def act_make3d(settings, hw):
             download_starter(next(x for x in STARTER if x["id"] == "trellis2"))
     if not ready_3d(settings):
         return pause()
+    offer_pixal3d(settings)
     pic = ask_picture()
     if not pic:
         return
@@ -5600,6 +5741,11 @@ STARTER = [
                ("Comfy-Org/Pixal3D", "vae/trellis_2_texture_vae_bf16.safetensors", "vae"),
                ("Comfy-Org/Pixal3D", "clip_vision/dino_v3_L_naf_fp32.safetensors", "clip_vision"),
                ("Comfy-Org/BiRefNet", "background_removal/birefnet.safetensors", "background_removal")]},
+    {"id": "pixal3d", "label": "Pixal3D 3D set: front matches the picture, best for characters (6.2 GB, adds to TRELLIS.2)",
+     "min_vram": 0, "files": [("Comfy-Org/Pixal3D", "diffusion_models/pixal3d_int8_convrot.safetensors", "diffusion_models"),
+                              ("Comfy-Org/MoGe", "geometry_estimation/moge_2_vitl_normal_fp16.safetensors", "geometry_estimation")]},
+    {"id": "pixal3d_mv", "label": "Pixal3D multi-view: front/side/back pictures or a turnaround sheet together (5.6 GB)",
+     "min_vram": 0, "files": [("Comfy-Org/Pixal3D", "diffusion_models/pixal3d_multiview_int8_convrot.safetensors", "diffusion_models")]},
     {"id": "trellis2_bf16", "label": "TRELLIS.2 full-precision weights (10.3 GB; for cards where the INT8 file fails)",
      "min_vram": 0, "files": [("Comfy-Org/TRELLIS.2", "diffusion_models/trellis_2_bf16.safetensors", "diffusion_models")]},
     {"id": "sd15", "label": "Stable Diffusion 1.5 (2 GB, any card with 4 GB+)", "min_vram": 3000,
@@ -5642,7 +5788,7 @@ STARTER = [
 
 
 STARTER_NOT_A_MODEL = ("flux_te", "upscaler", "qwen_edit_lightning", "qwen_edit_angles", "birefnet_v2", "trellis2",
-                       "trellis2_bf16")   # helpers, not picture models
+                       "trellis2_bf16", "pixal3d", "pixal3d_mv")   # helpers, not picture models
 
 
 def hf_file_info(repo, path):
@@ -5875,8 +6021,8 @@ def check_models(settings, hw):
         label = f"{comfy_folder(p)}/{comfy_name(p)}"
         i3 = info_3d(p) if p.lower().endswith(".safetensors") and not mi.get("error") and not mi.get("family") else {}
         if i3.get("role"):
-            extra = (", INT8" if i3.get("int8") else "") + (" - Pixal3D (works in the ComfyUI GUI; Misa uses TRELLIS.2)" if i3.get("pixal3d")
-                                                            else " - shape-only file, Misa needs the full model" if i3["role"] == "trellis2" and not i3.get("texture") else "")
+            extra = (", INT8" if i3.get("int8") else "") + (" - shape-only file, Misa needs the full model"
+                                                            if i3["role"] in ("trellis2", "pixal3d", "pixal3d_mv") and not i3.get("texture") else "")
             ok(f"{label}: 3D - {ROLE_LABEL_3D[i3['role']]}, {human_mb(i3['mb'])}{extra}")
             continue
         if mi.get("error"):
@@ -7432,7 +7578,7 @@ def act_report(settings, hw):
     pause()
 
 
-HELP = """Misa {ver} - local AI 3D game assets (TRELLIS.2 in ComfyUI, Blender, Godot), offline and self-adjusting
+HELP = """Misa {ver} - local AI 3D game assets (Pixal3D/TRELLIS.2 in ComfyUI, Blender, Godot), offline and self-adjusting
 
 Menu
   1  Picture to 3D  a picture of one object -> textured game model (GLB) with previews, a .blend and a QA report
@@ -7450,7 +7596,8 @@ Menu
 Command line
   ./misa.sh <number>                 open that menu item
   ./misa.sh --make3d PICTURE [--name NAME] [--seed N] [--res 512|1024|1536] [--faces N] [--texture-size N]
-                     [--no-texture] [--size-m METRES] [--send]      picture -> assets/<name>_001/exports/<name>_001.glb
+                     [--no-texture] [--size-m METRES] [--engine3d pixal3d|trellis2] [--send]
+                                     picture (or a turnaround sheet) -> assets/<name>_001/exports/<name>_001.glb
   ./misa.sh --prompt3d "a wooden treasure chest" [--count N] [--seed N] [...]   prompt -> pictures -> 3D (needs a picture model)
   ./misa.sh --send ASSET [--godot-project PATH]   copy an asset's GLB into your Godot project (res://assets/misa/)
   ./misa.sh --recheck ASSET          run Blender, the Godot import check and QA again on an asset
@@ -7492,7 +7639,7 @@ SETTING_ROWS = [  # (label, key, advanced)
     ("Tiled decode", "vae_tiled", False), ("Open finished pictures", "open_images", False),
     ("Automatic ComfyUI updates", "auto_update", False), ("Misa self-update check", "misa_update", False),
     ("Offline mode", "offline", False), ("Load custom nodes", "custom_nodes", False),
-    ("3D: TRELLIS.2 file", "model_3d", True), ("Blender program", "blender", True), ("Godot program", "godot", True),
+    ("3D: TRELLIS.2 file", "model_3d", True), ("3D: engine", "engine_3d", True), ("Blender program", "blender", True), ("Godot program", "godot", True),
     ("AMD hipBLASLt", "hipblaslt", True),
     ("Attention", "attention", True), ("VAE precision", "vae_precision", True), ("Reserve graphics memory (GB)", "reserve_vram_gb", True),
     ("Text encoders (override)", "text_encoders", True), ("VAE file (override)", "vae_file", True),
@@ -7953,7 +8100,7 @@ def acquire_instance_lock():
 
 
 FLAGS_WITH_VALUE = ("--generate", "--workflow", "--seed", "--count", "--steps", "--size", "--neg", "--model", "--out",
-                    "--selftest", "--rollback", "--init", "--denoise", "--make3d", "--prompt3d", "--name", "--res",
+                    "--selftest", "--rollback", "--init", "--denoise", "--make3d", "--prompt3d", "--name", "--res", "--engine3d",
                     "--faces", "--texture-size", "--size-m", "--send", "--godot-project", "--recheck")
 KNOWN_FLAGS = FLAGS_WITH_VALUE + ("--help", "-h", "--version", "--report", "--status", "--scan", "--yes", "-y", "--json", "--upscale",
                                   "--update", "--gpu-check", "--uninstall", "--no-texture", "--install-tools")
@@ -8102,6 +8249,10 @@ def cli_3d(settings, hw, cli):
             return 0 if good else 1
     ov = {}
     try:
+        if "--engine3d" in v:
+            if v["--engine3d"] not in SETTING_CHOICES["engine_3d"][1:]:
+                raise ValueError("--engine3d must be pixal3d or trellis2")
+            ov["engine_3d"] = v["--engine3d"]
         if "--res" in v:
             if v["--res"] not in SETTING_CHOICES["res3d"][1:]:
                 raise ValueError("--res must be 512, 1024, 1536 or 2048")

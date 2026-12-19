@@ -17,7 +17,10 @@ second. Godot 4.8 or newer. Windows and macOS are not goals for now.
 ## What it does
 Give Misa a picture of one object (menu 1, or `./misa.sh --make3d chest.png`). It:
 1. removes the background (BiRefNet) and crops the object,
-2. makes a textured 3D model with **TRELLIS.2** inside ComfyUI (shape, detail upsampling, PBR texture), remeshes it,
+2. makes a textured 3D model with **Pixal3D** (when installed: TRELLIS.2's decoders, but every pixel of the picture
+   is tied to the model, so the front matches the picture) or **TRELLIS.2** inside ComfyUI (shape, detail
+   upsampling, PBR texture). A turnaround sheet (front, side, back side by side) is split into its views: Pixal3D
+   multi-view uses them together, otherwise the front view is used. Then it remeshes the model,
    reduces it to your triangle budget, unwraps UVs and bakes base colour, metal/roughness, a normal map and ambient
    occlusion from the dense mesh (the same recipe as ComfyUI's own TRELLIS.2 template),
 3. cleans it up in Misa's own **Blender** (one object, loose bits removed, budget enforced, scaled to your size in
@@ -172,6 +175,10 @@ Blender and a fake Godot (`tests/fake/`), every menu row, and updates against re
   (remesh, budget, UV unwrap, normal + AO bake, texture, GLB) ran for real in that ComfyUI; real Blender 5.3.1 and
   Godot 4.8 were downloaded, checksum-verified and installed by Misa itself, then cleaned, scaled, rendered and
   imported that GLB: QA pass, Godot saw 1 mesh, 6,000 triangles, albedo/normal/ORM/AO maps, 1.2 m tall, base at 0.
+- **Pixal3D (0.1.0, 2026-12-19):** the real ComfyUI accepts the Pixal3D graph (single picture with MoGe, and
+  multi-view) in 6 more variants; the sheet splitter found front, right and back on the owner's real turnaround
+  sheet. Pixal3D's output quality is not verified here (no graphics card); the owner's GPU check runs it when it is
+  installed.
 - **Not verified yet:** TRELLIS.2 itself with the real weights on a graphics card (this machine has none and cannot
   reach Hugging Face). The first real run is the owner's `./misa.sh --gpu-check`, which now includes a timed TRELLIS.2
   test. Speed, memory use and the INT8 weights on ROCm are estimates from community reports until then.

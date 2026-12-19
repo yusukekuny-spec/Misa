@@ -68,6 +68,10 @@ PIXAL3D = dict(TRELLIS2, **{"img2shape.blocks.0.cross_attn.proj_linear.weight": 
 SHAPE_VAE = {"shape_dec.blocks.1.16.to_subdiv.weight": ("BF16", [8, 64])}
 TEXTURE_VAE = {"txt_dec.blocks.3.4.conv2.weight": ("BF16", [64, 64, 3])}
 DINO3 = {"layer.23.attention.o_proj.bias": ("F32", [1024])}
+MOGE2 = {"encoder.backbone.blocks.0.attn.qkv.weight": ("F16", [3072, 1024]), "normal_head.0.weight": ("F16", [8, 8])}
+SET_PIXAL3D = (("diffusion_models", "pixal3d_int8_convrot.safetensors", dict(PIXAL3D, **{"x.int8": ("I8", [4])})),
+               ("geometry_estimation", "moge_2_vitl_normal_fp16.safetensors", MOGE2))
+SET_PIXAL3D_MV = (("diffusion_models", "pixal3d_multiview_int8_convrot.safetensors", dict(PIXAL3D, **{"x.int8": ("I8", [4])})),)
 BIREFNET = {"bb.layers.1.blocks.0.attn.relative_position_index": ("I64", [144, 144])}
 SET_3D = (("diffusion_models", "trellis_2_int8_convrot.safetensors", TRELLIS2_INT8),
           ("vae", "trellis_2_shape_vae_bf16.safetensors", SHAPE_VAE),
@@ -76,9 +80,11 @@ SET_3D = (("diffusion_models", "trellis_2_int8_convrot.safetensors", TRELLIS2_IN
           ("background_removal", "birefnet.safetensors", BIREFNET))
 
 
-def write_3d_set(models_dir):
-    """The five TRELLIS.2 files (tiny, with the header keys Misa detects them by)."""
-    return [write_st(os.path.join(models_dir, f, n), t) for f, n, t in SET_3D]
+def write_3d_set(models_dir, pixal3d=False, multiview=False):
+    """The five TRELLIS.2 files (tiny, with the header keys Misa detects them by); Pixal3D + MoGe and the
+    multi-view Pixal3D file on request."""
+    sets = SET_3D + (SET_PIXAL3D if pixal3d else ()) + (SET_PIXAL3D_MV if multiview else ())
+    return [write_st(os.path.join(models_dir, f, n), t) for f, n, t in sets]
 
 
 LORA = {"lora_unet_down_blocks_0_attentions_0_proj_in.lora_down.weight": ("F16", [8, 320])}

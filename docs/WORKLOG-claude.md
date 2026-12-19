@@ -2,6 +2,8 @@
 - 2026-12-19: review round 4 from the owner's first real models. Several-figures check (turnaround sheets) with
   the first figure used instead; previews in true colours (Standard view, softer lights); FIRST-RUN and
   TROUBLESHOOTING picture advice (one figure, subject 1000 px or more, characters 40,000-60,000 triangles).
+- 2026-12-19: review round 5. Pixal3D engine (single picture + MoGe, multi-view), turnaround sheets as views,
+  `--engine3d`, starter sets with Hugging Face checksums; research doc; face paint-back prototyped (backlog).
 
 ## 0.1.0
 - 2026-12-19: repository created. Imported Aria 1.1.0 (commit da0e77d) and renamed it to Misa (`misa.py`,

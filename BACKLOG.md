@@ -6,7 +6,17 @@ Ordered by value. The top unblocked item is worked on next. 0.1 details: `DONE_C
 - `./misa.sh --gpu-check` on the RX 7900 XTX: the first real TRELLIS.2 run (speed, peak memory, INT8 on ROCm,
   Blender's render device). Its log decides the items below.
 
-## Now (after the GPU check log)
+## Now (faces and detail, from the research doc "Misa: better faces and detail")
+1. Face paint-back in Blender after Pixal3D: project the (upscaled) picture onto front-facing, unoccluded surface
+   with Pixal3D's own camera (MoGe FOV, pad 1.1), keep the outline fit as a check, before/after face crop in QA.
+   Prototype on TRELLIS.2 output worked where geometry lined up (eyes, mouth), ghosted where the head was 11 % off.
+2. Character preset (standing figure detected): 60,000 triangles, remesh 1024, size = height, upscale small
+   pictures to 1024+ px (Real-ESRGAN starter) before 3D.
+3. UltraTex (native, FLUX.2 Klein 9B, 13 GB, FLUX non-commercial licence) as an optional "repaint texture" for a
+   finished asset (menu 6).
+4. Remesh 1024-1536 for characters (fused fingers at 768: QtMeshEditor PR 1134), measured on the owner's card.
+
+## Then (after the GPU check log)
 1. Tune for 3D: measure 1024 vs 1536 and INT8 vs bf16 on the card, keep the best that fits.
 2. A small benchmark set (sword, chest, crate, tree) with timings, VRAM and QA verdicts.
 

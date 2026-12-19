@@ -67,7 +67,9 @@ It is Airi's design with ComfyUI as the engine; where the two match, the same ru
 - `test_3d.py`: 3D model detection, plan, graph variants (no dangling links), memory ladder, GLB reader (good, cut,
   NaN, bad index, node transforms), asset ids, Godot hand-off, `finish_asset` with the fake tools (pass, Blender crash,
   Godot error, broken GLB), CLI checks; then REAL Misa processes: picture -> Godot project, memory ladder remembered,
-  hipBLASLt off, INT8 -> bf16, broken GLB not sent, missing models, prompt to 3D.
+  hipBLASLt off, INT8 -> bf16, broken GLB not sent, missing models, prompt to 3D, turnaround sheets (first figure,
+  and Pixal3D multi-view), Pixal3D roles/graph/INT8 fallback. `Figures` runs FIGURES_SCRIPT with this Python's
+  Pillow (skipped without it); flows that need it put a `.pth` to it into the fake venv.
 - `test_flow.py` also runs every flow again from a folder with spaces and non-English characters (`OddPathFlow`).
 - `tests/fake/fake_comfy.py`: the fake ComfyUI (same options, same HTTP API, real PNGs, and real GLBs from
   `glb_tools.py` for graphs with SaveGLB, answered under "3d" like ComfyUI's SaveGLB). `fake_blender.py` and

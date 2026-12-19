@@ -75,3 +75,26 @@ Proof: `python3 tests/run_tests.py misa.py` all pass (226).
    trousers now match it.
 Proof of the round: `python3 tests/run_tests.py misa.py` all pass (232); `run_postprocess.py` with the real Blender and Godot: no errors, Godot sees albedo/normal/ORM/AO, 6,000 triangles.
 
+## Round 5 (2026-12-19, owner: "try your best, deep dive for options")
+Research (papers, community reports, the ComfyUI source) in the owner's doc "Misa: better faces and detail". The
+largest gain was a switch Misa had left out: **Pixal3D** (SIGGRAPH 2026, MIT), native in ComfyUI 0.49.3 and the other
+branch of the template Misa already copies. It projects picture pixels into 3D, so the front matches the picture.
+1. **Pixal3D engine.** Roles `pixal3d`, `pixal3d_mv` (file name says multi-view; same layout) and `moge`
+   (geometry_estimation, `backbone.` keys); `engine_3d` auto = Pixal3D when its files are there; `--engine3d`;
+   graph = the template's Pixal3D branch (MoGe on the cropped picture -> horizontal FOV in degrees ->
+   Pixal3DConditioning; the Pixal3D UNet for shape and texture). Starter sets `pixal3d` (6.2 GB) and `pixal3d_mv`
+   (5.6 GB); sizes and SHA256 read from Hugging Face's file list (VAEs and the NAF DINOv3 are the TRELLIS.2 set's own
+   files: same SHA256). Offered once in menu 1, default no. INT8 Pixal3D failing -> TRELLIS.2 full precision,
+   remembered. Proof: real ComfyUI accepts 6 Pixal3D graphs (512/1536/1024 without background removal, single and
+   multi-view), bad 0; tests `test_pixal3d_roles_and_auto_engine`, `test_pixal3d_set_by_hand_without_files_names_them`,
+   `test_pixal3d_graph_follows_the_template`, `test_pixal3d_int8_failing_goes_to_trellis2_full_precision`.
+2. **Turnaround sheets feed Pixal3D multi-view** instead of losing two views. The figure script now crops every
+   figure and reads each one's facing from its feet (toes forward: feet middle vs shins middle, 6 % of its width);
+   `sheet_views` maps side views to left/right (facing image-right = the right view, from the node's orbit rig:
+   azimuth 270, camera right = -Y) and the others to front, then back. Proof: the owner's real sheet ->
+   front = figure 1, right = figure 2, back = figure 3; `test_side_views_are_found_by_their_feet` (4-view sheet),
+   `test_turnaround_sheet_with_pixal3d_multiview` (real Misa process: 3 views wired, spec engine, references kept).
+3. **Face paint-back prototype** (Blender, on the owner's sana_test_2): works where geometry lines up, ghosting where
+   TRELLIS.2's head is 11 % off. Not shipped; planned for Pixal3D (exact camera). See BACKLOG.
+Proof of the round: `python3 tests/run_tests.py misa.py` all pass; `validate_graphs.py` bad 0 (22 3D graphs).
+

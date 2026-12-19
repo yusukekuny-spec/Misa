@@ -32,6 +32,9 @@
   its transparency instead of BiRefNet). One figure only: a turnaround or reference sheet (front, side and back
   side by side) becomes one wide, flat model; Misa notices that and offers to use the first figure. Bigger is
   better: give the subject at least about 1000 px of height (faces and hands come from those pixels).
+- **Pixal3D (recommended for characters):** menu 5 -> Download a starter model -> *Pixal3D 3D set* (6.2 GB) and
+  *Pixal3D multi-view* (5.6 GB, for turnaround sheets). With them installed Misa uses Pixal3D by itself
+  (*3D: engine* = auto); `--engine3d trellis2` compares with TRELLIS.2.
 - **The size:** *3D: size in metres* (default 1.0) is the longest side, or the height if *3D: size means* = height.
   A door: `--size-m 2.1`. A sword: `--size-m 1.0`. A crate: `--size-m 0.8`.
 - **The triangle budget:** *3D: triangle budget* (default 20,000). Props 5,000-20,000, hero objects up to 50,000,

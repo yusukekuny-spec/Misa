@@ -62,6 +62,17 @@ for res in (512, 1024, 1536, 2048):
               "remove_bg": rbg, "remesh": 768 if res >= 1024 else 512, "notes": []}
         graphs[f"3d-{res}" + ("" if tex else "-notex") + ("" if bake or not tex else "-nobake") + ("" if rbg else "-alpha")] = \
             A.build_graph3d(m3, p3, "misa-init-test.png", 1, prefix="misa-3d/test")
+# Pixal3D (single picture with MoGe, and multi-view from a sheet's views)
+L.write_3d_set(os.path.join(root, "models"), pixal3d=True, multiview=True)
+m3, miss3 = A.models_3d(A.Settings())
+assert not miss3 and A.engine_3d(A.Settings()) == "pixal3d", miss3
+for res, rbg in ((512, True), (1536, True), (1024, False)):
+    p3 = {"res": res, "texture": True, "texture_size": 2048, "faces": 20000, "bake": True, "remove_bg": rbg,
+          "remesh": 768 if res >= 1024 else 512, "notes": [], "engine": "pixal3d"}
+    graphs[f"3d-pixal3d-{res}" + ("" if rbg else "-alpha")] = A.build_graph3d(m3, p3, "misa-init-test.png", 1)
+    graphs[f"3d-pixal3d-mv-{res}" + ("" if rbg else "-alpha")] = A.build_graph3d(
+        m3, p3, "misa-init-test.png", 1, views={"front": "misa-init-test.png", "right": "misa-init-test.png",
+                                                "back": "misa-init-test.png"})
 L.write_st(os.path.join(root, "models", "upscale_models", "RealESRGAN_x4plus.safetensors"), {"model.0.weight": ("F32", [64, 3, 3, 3])})
 os.makedirs(os.path.join(root, "inputs"), exist_ok=True)
 A.png_write(os.path.join(root, "inputs", "misa-init-test.png"), 64, 64, bytes(range(192)) * 64)
