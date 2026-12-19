@@ -200,5 +200,86 @@ class AmdTest(unittest.TestCase):
         self.assertIsNone(A.hsa_override(self.RDNA2, ["gfx1031:xnack-"]))      # target names may carry features
 
 
+class RocmOneCard(unittest.TestCase):
+    """PyTorch's ROCm 10 torch requires rocm[device-all] (~6 GB of libraries for every AMD generation); Misa installs
+    the libraries for the card's own gfx target only, and falls back to the full install when that does not work."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        A.PATHS.reset(self.tmp)
+        A.ensure_dirs()
+        self.saved = {k: getattr(A, k) for k in ("pip_install", "run_quiet", "engine_python", "load_hw_cache")}
+        self.calls = []
+        self.deps = ["filelock", "rocm[device-all,libraries]==10.0.*", "triton-rocm~=3.9.0; platform_system == \"Linux\"",
+                     "numpy", "pillow (!=8.3.*,>=5.3.0)"]
+        self.fail_deps = False
+
+        def pip(py, args, settings=None, label="pip"):
+            self.calls.append(list(args))
+            if self.fail_deps and any(a.startswith("rocm[") for a in args):
+                return 1, "ERROR: no matching distribution"
+            return 0, ""
+        A.pip_install = pip
+        A.run_quiet = lambda cmd, **k: "MISA_DEPS " + A.json.dumps(self.deps) if "MISA_DEPS" in " ".join(cmd) else ""
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(A, k, v)
+
+    def test_amd_card_gets_its_own_libraries_only(self):
+        self.assertTrue(A.install_torch("py", "rocm", A.Settings(), hw(AMD)))
+        self.assertIn("--no-deps", self.calls[0])
+        self.assertIn("rocm[device-gfx1100,libraries]==10.0.*", self.calls[1])
+        self.assertNotIn("filelock; extra", " ".join(self.calls[1]))
+        self.assertEqual(len(self.calls), 2)                     # no full install afterwards
+
+    def test_falls_back_to_the_full_install(self):
+        self.fail_deps = True
+        self.assertTrue(A.install_torch("py", "rocm", A.Settings(), hw(AMD)))
+        self.assertEqual(self.calls[-1][:4], ["--upgrade", "torch", "torchvision", "torchaudio"])
+        self.calls, self.fail_deps = [], False
+        self.deps = ["filelock", "rocm[libraries]==7.2.*"]       # an index whose torch has no device-all: full install
+        self.assertTrue(A.install_torch("py", "rocm", A.Settings(), hw(AMD)))
+        self.assertEqual(self.calls[-1][:4], ["--upgrade", "torch", "torchvision", "torchaudio"])
+
+    def test_other_cards_and_nightly_use_the_normal_install(self):
+        A.install_torch("py", "cuda", A.Settings(), hw(NV))
+        self.assertNotIn("--no-deps", self.calls[0])
+        self.calls = []
+        A.install_torch("py", "rocm", A.Settings(), hw(dict(AMD, gfx="")))
+        self.assertNotIn("--no-deps", self.calls[0])
+        self.calls = []
+        s = A.Settings()
+        s["torch_channel"] = "nightly"
+        A.install_torch("py", "rocm", s, hw(AMD))
+        self.assertNotIn("--no-deps", self.calls[0])
+
+    def test_free_space_offers_the_other_generations_only(self):
+        import os
+        site = os.path.join(self.tmp, "site")
+        lib = os.path.join(site, "_rocm_sdk_libraries", ".kpack")
+        os.makedirs(lib)
+        for gfx in ("gfx1100", "gfx1010", "gfx942"):
+            di = os.path.join(site, f"rocm_sdk_device_{gfx}-10.0.0.dist-info")
+            os.makedirs(di)
+            f = os.path.join(lib, f"blas_lib_{gfx}.kpack")
+            open(f, "w").write("x" * 100)
+            with open(os.path.join(di, "RECORD"), "w") as r:
+                r.write(f"_rocm_sdk_libraries/.kpack/blas_lib_{gfx}.kpack,sha256=x,100\n"
+                        f"rocm_sdk_device_{gfx}-10.0.0.dist-info/RECORD,,\n../../../outside.txt,sha256=y,1\n")
+        A.engine_python = lambda: "py"
+        A.load_hw_cache = lambda: hw(AMD)
+        A.run_quiet = lambda cmd, **k: site + "\n"
+        names, paths, own = A.rocm_other_card_files()
+        self.assertEqual((names, own), (["gfx1010", "gfx942"], "gfx1100"))
+        self.assertNotIn(os.path.join(lib, "blas_lib_gfx1100.kpack"), paths)
+        self.assertIn(os.path.join(lib, "blas_lib_gfx942.kpack"), paths)
+        self.assertFalse(any("outside" in p for p in paths))      # nothing outside site-packages
+        os.remove(os.path.join(site, "rocm_sdk_device_gfx1100-10.0.0.dist-info", "RECORD"))
+        os.rmdir(os.path.join(site, "rocm_sdk_device_gfx1100-10.0.0.dist-info"))
+        self.assertIsNone(A.rocm_other_card_files())              # own package missing: offer nothing
+
+
 if __name__ == "__main__":
     unittest.main()

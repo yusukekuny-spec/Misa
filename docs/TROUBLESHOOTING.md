@@ -8,6 +8,7 @@ ignored on purpose), `logs/misa-selftest-*.txt`. Menu 10 (Status) lists what is 
 |---|---|---|
 | "ComfyUI is not installed" | first start, or `bin/` was deleted | menu 1 or 7 (Update), or say yes on the first start |
 | "The 3D models are not all there" | the TRELLIS.2 set is missing a file | menu 1 offers the download; or menu 5 -> Download a starter model -> TRELLIS.2 3D set |
+| The PyTorch install downloads `rocm_sdk_device_gfx1010`, `gfx942` ... (all AMD cards) | an install by Misa before this fix, or the one-card install failed and Misa fell back to the full set | works anyway; Manual Settings -> Free disk space -> "PyTorch's GPU libraries for other AMD card generations" removes the extra ~6 GB+ |
 | "ComfyUI ... is too old for TRELLIS.2" | ComfyUI before 0.34 | menu 7 (Update) |
 | "Adjusted for 3D on this PC: 3D: resolution ... = 1024" | the card ran out of memory | nothing: Misa stepped down and remembers it; Manual Settings changes it back (menu 10 shows every 3D fix) |
 | "AMD hipBLASLt refused an operation" / `HIPBLAS_STATUS_INVALID_VALUE` | a known RDNA3 issue with hipBLASLt | Misa switches it off (`TORCH_BLAS_PREFER_HIPBLASLT=0`) and tries again; Manual Settings -> AMD hipBLASLt |

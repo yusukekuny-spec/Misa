@@ -28,6 +28,11 @@
 - **Blender is used for clean-up only**, not as an editor: one embedded script, one job JSON, a JSON report. If
   Blender fails the raw model is exported unscaled and QA says so ("pass with notes"); Godot failing is a QA fail.
 
+- **ROCm 10 PyTorch with one card's libraries (2026-12-19).** PyTorch 2.15's ROCm 10 `torch` requires
+  `rocm[device-all,libraries]`, i.e. GPU code for 25 AMD targets (6.2 GB of downloads). Misa installs torch without
+  dependencies, then the same dependency list with `device-<gfx>` (217 MB for gfx1100). Verified for real here;
+  falls back to the full install on any failure. The `rocm` packages are served by stable.repo.amd.com, not PyTorch.
+
 ## 3D: verified here (2026-12-19, CPU-only container, no graphics card, no Hugging Face access)
 - Real ComfyUI 0.49.3 (installed by Misa, CPU PyTorch) accepts 16 variants of `build_graph3d` (res 512/1024/1536/2048 x
   textured+maps / no maps / no texture / own transparency) with synthetic model files. The validator does not check

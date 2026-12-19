@@ -2119,7 +2119,11 @@ def install_torch(py, backend, settings, hw=None):
         elif why:
             info("PyTorch choice: " + why + ".")
         idxs = chosen or idxs
+    target = rocm_device_target(backend, hw)
     for idx in idxs:
+        if target and idx and "/rocm" in idx and req == "torch" and settings.get("torch_channel") != "nightly":
+            if install_torch_one_card(py, idx, target, settings):
+                return True
         args = ["--upgrade", req, "torchvision", "torchaudio"]
         if settings.get("torch_channel") == "nightly":
             args.insert(0, "--pre")
@@ -2134,6 +2138,54 @@ def install_torch(py, backend, settings, hw=None):
             return True
         last = tail_
     raise RuntimeError("PyTorch could not be installed:\n" + log_gist(last))
+
+
+def rocm_device_target(backend, hw):
+    """The gfx target of the AMD card PyTorch will run on (e.g. 'gfx1100'), or None."""
+    if backend != "rocm" or not hw:
+        return None
+    g = pick_gpu(hw) or {}
+    gfx = str(g.get("gfx") or "")
+    return gfx if g.get("vendor") == "amd" and re.fullmatch(r"gfx[0-9a-f]{3,4}", gfx) else None
+
+
+TORCH_DEPS_PROBE = r"""
+import importlib.metadata as m, json, re
+out = []
+for d in ("torch", "torchvision", "torchaudio"):
+    for r in m.requires(d) or []:
+        if "extra ==" in r.replace("'", '"').replace("extra==", "extra =="):
+            continue
+        if re.match(r"\s*(torch|torchvision|torchaudio)\b", r):
+            continue
+        out.append(r)
+print("MISA_DEPS " + json.dumps(out))
+"""
+
+
+def install_torch_one_card(py, idx, target, settings):
+    """ROCm 10 PyTorch with the GPU libraries of this card only. PyTorch's torch requires rocm[device-all], which
+    downloads the libraries of every AMD generation (about 6 GB; this card needs about 0.2 GB). So: torch,
+    torchvision and torchaudio without dependencies, then their own dependency list with device-all replaced by
+    this card's target. False (and the caller does the normal full install) when anything does not fit."""
+    info(f"Installing PyTorch for rocm from {idx.rsplit('/', 1)[-1]}, with the GPU libraries for {target} only ...")
+    rc, _ = pip_install(py, ["--upgrade", "--no-deps", "torch", "torchvision", "torchaudio", "--index-url", idx],
+                        settings, label="torch rocm (no deps)")
+    if rc != 0:
+        return False
+    out = run_quiet([py, "-c", TORCH_DEPS_PROBE], timeout=120, env=engine_env(settings))
+    m = re.search(r"^MISA_DEPS (\[.*\])\s*$", out, re.M)
+    deps = json.loads(m.group(1)) if m else []
+    rocm = [d for d in deps if re.match(r"rocm\[[^\]]*\bdevice-all\b", d)]
+    if len(rocm) != 1:
+        dbg(f"one-card ROCm install: no rocm[device-all] requirement found in {deps}")
+        return False
+    deps[deps.index(rocm[0])] = re.sub(r"\bdevice-all\b", "device-" + target, rocm[0])
+    rc, _ = pip_install(py, deps + ["--index-url", idx], settings, label=f"torch rocm deps ({target})")
+    if rc != 0:
+        warn(f"PyTorch's ROCm libraries for {target} alone did not install; installing the full set instead.")
+        return False
+    return True
 
 
 def fetch_comfy_tag(tag, expect=None):
@@ -7549,6 +7601,48 @@ def act_uninstall(settings, confirmed=False):
     return True
 
 
+def rocm_other_card_files():
+    """([gfx, ...], [paths], own gfx) of installed rocm-sdk-device-* packages for cards other than this one (an
+    older Misa, or PyTorch's own dependency list, installed all ~25 of them), or None. Only offered when this card's
+    own package is installed, so removing the others cannot break PyTorch here."""
+    g = pick_gpu(load_hw_cache() or {}) or {}
+    own = str(g.get("gfx") or "")
+    py = engine_python()
+    if g.get("vendor") != "amd" or not own or not py:
+        return None
+    site = run_quiet([py, "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"], timeout=60).strip().splitlines()
+    site = site[-1] if site else ""
+    if not site or not os.path.isdir(site):
+        return None
+    infos = {}
+    for d in os.listdir(site):
+        m = re.fullmatch(r"rocm_sdk_device_(gfx[0-9a-f]+)-[^/]+\.dist-info", d)
+        if m:
+            infos[m.group(1)] = os.path.join(site, d)
+    if own not in infos or len(infos) < 2:
+        return None
+    real_site = os.path.realpath(site)
+
+    def record(info_dir):
+        out = []
+        with contextlib.suppress(OSError):
+            with open(os.path.join(info_dir, "RECORD"), encoding="utf-8", errors="replace") as f:
+                for row in f:
+                    rel = row.rsplit(",", 2)[0] if row.count(",") >= 2 else row.strip()
+                    out.append((rel, os.path.realpath(os.path.join(site, rel))))
+        return out
+    keep = {p for _, p in record(infos[own])}
+    names, paths = [], []
+    for gfx, info_dir in sorted(infos.items()):
+        if gfx == own:
+            continue
+        names.append(gfx)
+        paths += [p for rel, p in record(info_dir) if p.startswith(real_site + os.sep) and p not in keep
+                  and os.path.isfile(p) and ".dist-info" not in rel]
+        paths.append(info_dir)
+    return names, paths, own
+
+
 def space_items():
     """What can be removed safely: (label, paths, bytes). Nothing a person made (models, pictures, workflows) is listed."""
     items = []
@@ -7576,6 +7670,10 @@ def space_items():
     add("Blender's and Godot's caches and the scratch import-check folders",
         [os.path.join(PATHS.tool_home, "cache"), PATHS.godot_check, os.path.join(PATHS.data, "blender-check")])
     add("3D models ComfyUI saved that never became an asset (outputs/misa-3d)", [os.path.join(PATHS.outputs, "misa-3d")])
+    other = rocm_other_card_files()
+    if other:
+        add(f"PyTorch's GPU libraries for other AMD card generations ({', '.join(other[0])}; this card uses {other[2]})",
+            other[1])
     add("old logs (misa-selftest-*, misa-gpu-check-* except the newest)",
         sorted(glob.glob(os.path.join(PATHS.logs, "misa-selftest-*.txt")))[:-1]
         + sorted(glob.glob(os.path.join(PATHS.logs, "misa-gpu-check-*.txt")))[:-1])

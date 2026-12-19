@@ -40,3 +40,19 @@ downloaded, verified and started Blender 5.3.1 and Godot 4.8 from the official s
 2. **The fake Blender wrote a .blend even when the job asked for none** (hid that the check job uses `"blend": ""`).
    Fixed in the fake; the real script already skipped it.
 Proof: `python3 tests/run_tests.py misa.py` all pass (222).
+
+## Round 3 (2026-12-19, owner's first real install: "why all ROCm drivers, not just gfx1100?")
+1. **PyTorch 2.15's ROCm 10 `torch` requires `rocm[device-all,libraries]`**: pip downloaded the GPU libraries of all
+   25 AMD targets (6,163 MB of `rocm-sdk-device-*` wheels, measured from AMD's server) while a 7900 XTX needs
+   `rocm-sdk-device-gfx1100` (217 MB). The `rocm` package has per-target extras (its setup.py: `rocm[device-gfx942]`
+   etc.). Fix: `install_torch_one_card` installs torch/torchvision/torchaudio with `--no-deps`, reads their own
+   dependency list from the installed metadata, swaps `device-all` for `device-<card gfx>`, installs that; any
+   failure falls back to the old full install. Proof: real run here (Python 3.12 venv): torch 2.15.0+rocm10.0 with
+   only `rocm-sdk-device-gfx1100`, `pip check` clean, `import torch` works; unit tests `RocmOneCard` (one-card path,
+   both fallbacks, CUDA/no-gfx/nightly untouched).
+2. **Installs that already have all targets** (like the owner's) get a Free disk space item that removes the other
+   generations' files, listed from each package's RECORD, never outside site-packages, never a file the card's own
+   package lists, and only when the card's own package is installed. Proof: real venv with gfx1100 + gfx1010: the
+   item listed gfx1010 only (68 MB), removal left torch importing and the gfx1100 files in place; unit test with
+   three fake targets.
+Proof: `python3 tests/run_tests.py misa.py` all pass (226).

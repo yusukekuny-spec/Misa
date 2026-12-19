@@ -18,3 +18,7 @@
   `tests/real/validate_graphs.py` -> bad 0 (16 3D variants); `tests/real/run_postprocess.py` with real Blender 5.3.1 +
   Godot 4.8 -> QA PASS; `install_tool` for both tools from the real servers:
   `A.PATHS.reset("/tmp/toolinst"); A.install_tool(A.Settings(), "blender"); A.install_tool(A.Settings(), "godot")`.
+- 2026-12-19: ROCm 10 PyTorch with only the card's GPU libraries (`install_torch_one_card`, saves about 6 GB of
+  download on a 7900 XTX), and a Free disk space item for installs that have all of them. Found during the owner's
+  first install. Checks: real install of torch 2.15.0+rocm10.0 with `rocm-sdk-device-gfx1100` only (pip check clean);
+  real removal of an extra target; `python3 tests/run_tests.py misa.py` all pass (226).
