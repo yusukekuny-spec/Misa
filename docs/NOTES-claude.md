@@ -17,6 +17,30 @@
   No system install is needed or touched.
 - **Cloud LLM layer comes later** (0.3): a Claude/OpenAI tool loop or MCP server over Misa's CLI. 0.1 is local only.
 - Planning document: "Misa: what to reuse from Nana, Airi and Aria" (Claude Doc in the owner's project).
+- **The 3D graph copies ComfyUI's own template** (`3d_pixal3d_trellis2_image_to_model`, TRELLIS.2 branch, in the
+  `comfyui-workflow-templates-json` 0.1.165 package): same samplers, steps, CFG overrides, remesh and bake values.
+  Differences on purpose: the triangle budget (template 700,000, Misa 20,000 by default: game props), remesh 512 for
+  the 512 resolution, the auto resolution per card (1536 = template's value on 24 GB cards, 1024 from 14 GB, else 512),
+  and `InvertMask` when the picture's own transparency is used (the template feeds LoadImage's `1 - alpha` mask).
+- **INT8 file first** (5.25 GB, the template's choice); bf16 (10.3 GB) is the fallback when INT8 fails. comfy_kitchen
+  0.2.44 has a HIP backend and an eager fallback, so INT8 should run on ROCm; unverified until the GPU check.
+- **3D self-fixes are per PC**, not per picture model (state `fixes_3d`, shown in Status).
+- **Blender is used for clean-up only**, not as an editor: one embedded script, one job JSON, a JSON report. If
+  Blender fails the raw model is exported unscaled and QA says so ("pass with notes"); Godot failing is a QA fail.
+
+## 3D: verified here (2026-12-19, CPU-only container, no graphics card, no Hugging Face access)
+- Real ComfyUI 0.49.3 (installed by Misa, CPU PyTorch) accepts 16 variants of `build_graph3d` (res 512/1024/1536/2048 x
+  textured+maps / no maps / no texture / own transparency) with synthetic model files. The validator does not check
+  V3 combo values, so that alone is not proof.
+- Misa's mesh chain (nodes 30-40, exact parameters) **executed** in that ComfyUI on a dense test mesh: remesh solid 512,
+  decimate to 6,000 "midpoint", smooth normals, UV unwrap "pec" 1024, normal + AO bake, texture, SaveGLB: 145 s on CPU,
+  GLB with 3 x 1024 px maps. Then `finish_asset` with real Blender 5.3.1 + Godot 4.8: QA pass, 1.2 m tall, base at 0,
+  Godot: 1 mesh, 6,000 triangles, albedo/normal/ORM/AO. Previews looked right (checked by eye).
+- `install_tool` downloaded Blender 5.3.1 (43 s) and Godot 4.8-stable (5 s) from the official servers, verified the
+  published SHA256/SHA512, unpacked into `bin/<tool>/<version>/`, and each started (`--version`). A second call said
+  "already newest".
+- Not verified: TRELLIS.2 sampling and the VAEs with the real weights (no card, no Hugging Face here), speed and memory
+  on the 7900 XTX, INT8 on ROCm, Blender HIP rendering. The owner's `./misa.sh --gpu-check` covers these.
 
 ## Decisions (inherited from Aria)
 - **Same shape as Airi.** One stdlib file, numbered menu, planner + Tune, tested updates with rollback, versions/ for

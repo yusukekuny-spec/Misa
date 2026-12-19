@@ -1,8 +1,20 @@
 # Work log
 
-## 0.1.0 (in development)
+## 0.1.0
 - 2026-12-19: repository created. Imported Aria 1.1.0 (commit da0e77d) and renamed it to Misa (`misa.py`,
   `misa.sh`, `Misa.desktop`, all names and texts). Version set to 0.1.0. Aria's history files (REVIEW_LOG, WORKLOG,
   BACKLOG, DONE_CRITERIA, changelog) were not carried over; they stay in the Aria repository. New README, CLAUDE.md,
   DONE_CRITERIA.md (0.1 = picture to Godot-ready GLB), BACKLOG.md and the Misa decisions in NOTES-claude.md.
   Check: `python3 tests/run_tests.py misa.py` -> all 193 inherited tests pass.
+- 2026-12-19: the 3D layer. Menu 1 Picture to 3D, menu 4 Pictures (prompt to 3D, pictures, workflows), menu 6 Godot
+  and Blender; custom nodes moved into Manual Settings. TRELLIS.2 set detected by header keys (5 roles), starter
+  download, `build_graph3d` from ComfyUI's template, memory ladder + hipBLASLt + INT8 fallbacks (remembered per PC),
+  stdlib GLB reader, portable Blender (blender.org, SHA256) and Godot (GitHub release, SHA512) with update and
+  rollback, embedded Blender clean-up/preview script and Godot import-check script, `qa.json` verdicts, Godot project
+  hand-off, `--make3d/--prompt3d/--send/--recheck/--install-tools/--godot-project`, 3D status/report/health lines,
+  first start with 4 questions, GPU check with a timed TRELLIS.2 run and Blender's render device, uninstall and free
+  space know about Blender/Godot.
+  Checks: `python3 tests/run_tests.py misa.py` -> all pass (221 tests: 193 inherited, some adapted to the new menu, + 28 new in test_3d.py);
+  `tests/real/validate_graphs.py` -> bad 0 (16 3D variants); `tests/real/run_postprocess.py` with real Blender 5.3.1 +
+  Godot 4.8 -> QA PASS; `install_tool` for both tools from the real servers:
+  `A.PATHS.reset("/tmp/toolinst"); A.install_tool(A.Settings(), "blender"); A.install_tool(A.Settings(), "godot")`.

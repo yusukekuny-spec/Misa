@@ -13,18 +13,39 @@
 ## First start
 1. `./misa.sh` (or double-click the icon after `bash setup-launcher.sh`).
 2. Misa shows what it found (CPU, RAM, graphics card) and which PyTorch build fits (CUDA, ROCm, XPU, MPS or CPU).
-3. It asks three questions, all answered with Enter for the usual choice: install ComfyUI? download the starter model
-   that fits this card (Z-Image Turbo from 12 GB, FLUX.2 klein 4B from 8 GB, otherwise SD 1.5)? run the GPU check?
-4. Then it works on its own; the model downloads while ComfyUI installs:
-   - the newest ComfyUI release with git into `bin/ComfyUI` (the exact commit the release names),
+3. It asks four questions, all answered with Enter for the usual choice: install ComfyUI? download the TRELLIS.2 3D
+   set (8.7 GB)? download Misa's own Blender and Godot (about 470 MB; nothing goes into the system)? run the GPU check?
+4. Then it works on its own; the 3D models download while ComfyUI installs:
+   - the newest ComfyUI release with git into `bin/ComfyUI` (the exact commit the release names; TRELLIS.2 needs 0.34+),
    - a Python environment for it (your system Python 3.10+ in `bin/venv`, or a portable Python in `runtime/python`
      downloaded with a SHA256 check when the system has none),
    - PyTorch for your card and driver, and ComfyUI's packages (the downloads are kept in `bin/pip-cache`),
-   - the GPU check: driver, PyTorch, the card's math and a timed render, saved to one log file.
-5. It ends at the prompt of menu 1: type what you want to see. From then on everything works offline.
+   - Blender (official linux-x64 build, SHA256 from blender.org) into `bin/blender/<version>/` and Godot (official
+     build, SHA512 from its release) into `bin/godot/<version>/`; each must start before Misa switches to it,
+   - the GPU check: driver, PyTorch, the card's math, a timed render, a timed TRELLIS.2 run at 512 and a Blender
+     preview render, saved to one log file.
+5. It ends in menu 1, Picture to 3D. From then on everything works offline.
+
+## Making your first asset
+- **The picture:** one object, all of it in view, on a plain background, nothing cut off at the edges; a three-quarter
+  view shows the most. A PNG with a transparent background is perfect (switch *3D: remove the background* off to use
+  its transparency instead of BiRefNet).
+- **The size:** *3D: size in metres* (default 1.0) is the longest side, or the height if *3D: size means* = height.
+  A door: `--size-m 2.1`. A sword: `--size-m 1.0`. A crate: `--size-m 0.8`.
+- **The triangle budget:** *3D: triangle budget* (default 20,000). Props 5,000-20,000, hero objects up to 50,000.
+- **What you get:** `assets/<name>_001/exports/<name>_001.glb` plus previews and `qa.json`; menu 6 sends it to your
+  Godot project (`res://assets/misa/`). Godot imports it when its editor next has focus.
+- **Prompt to 3D:** menu 4 or `--prompt3d "..."` makes reference pictures with a picture model first (pick one in
+  menu 5 or put your own into `models/`), you choose one, then it becomes 3D.
 
 ## Getting a model
-Menu 5 -> *Download a starter model* offers well-known files from Hugging Face (checked with the SHA256 Hugging Face lists; a cut
+The 3D models are one starter: menu 5 -> *Download a starter model* -> *TRELLIS.2 3D set*. Misa recognises each file by
+its header, not its name: TRELLIS.2 (`models/diffusion_models/`, INT8 or bf16; Pixal3D files are a different model
+and are not used), its shape and texture VAEs (`models/vae/`), DINOv3 (`models/clip_vision/`) and BiRefNet
+(`models/background_removal/`). If the INT8 file does not run on your card, Misa switches to the full-precision file
+when it is there (starter *TRELLIS.2 full-precision weights*, 10.3 GB).
+
+Picture models (for prompt to 3D and making pictures) come from the same menu: well-known files from Hugging Face (checked with the SHA256 Hugging Face lists; a cut
 download continues where it stopped when you start it again; gated models need `HF_TOKEN`, see TROUBLESHOOTING):
 
 | Model | Size | Card |
@@ -59,11 +80,11 @@ Models Misa recognises but has no quick recipe for (FLUX.3, HiDream, video model
 ComfyUI GUI (menu 2).
 
 ## Making pictures
-- Menu 1: type a prompt. At the end you can add `--seed 42`, `--count 4`, `--neg "blurry, text"`.
+- Menu 4 -> Make pictures: type a prompt. At the end you can add `--seed 42`, `--count 4`, `--neg "blurry, text"`.
 - Command line: `./misa.sh --generate "a red fox in the snow" --count 2 --size 1024x768`.
 - The first picture takes longer (ComfyUI loads the model); the next ones are faster while ComfyUI keeps running.
 - Every picture is listed in `data/history.jsonl` with its prompt, seed and settings.
-- In the GUI (menu 2) save a workflow with *Export (API)* into `workflows/`; menu 4 runs it again with a new prompt and seed.
+- In the GUI (menu 2) save a workflow with *Export (API)* into `workflows/`; menu 4 -> Run a saved workflow runs it again with a new prompt and seed.
 
 ## Tune
 Menu 11 -> Tune, once per model and card (a few minutes). It makes real pictures with each layout worth trying on your
@@ -81,6 +102,12 @@ PC, Misa offers to tune again.
 # Changelog
 
 ## New in 0.1.0
-- Misa starts as a copy of Aria 1.1.0 (the picture engine: ComfyUI, ROCm/CUDA PyTorch, planner, Tune, tested updates).
-  Everything above describes that engine and works today. The 3D part (picture to 3D with TRELLIS.2, Blender cleanup,
-  export to Godot) is being built; see `DONE_CRITERIA.md`. Aria's own changelog is in the Aria repository.
+- Picture to 3D (menu 1, `--make3d`): TRELLIS.2 in ComfyUI, then Misa's own Blender (clean-up, size in metres, origin
+  at the base, triangle budget, previews, .blend), then Misa's own Godot checks the import; `qa.json` gives the
+  verdict. Menu 6 sends an asset to your Godot project. Prompt to 3D in menu 4 (`--prompt3d`).
+- Self-adjusting 3D: out of memory steps down (resolution, low-memory mode, texture size, extra maps), hipBLASLt errors
+  switch it off, an INT8 file that fails switches to the full-precision one; each fix is remembered for this PC.
+- First start: four questions (ComfyUI, the TRELLIS.2 set, Blender + Godot, GPU check), then unattended.
+- GPU check: a timed TRELLIS.2 run at 512 and a Blender preview render with its render device.
+- Misa started as a copy of Aria 1.1.0 (the engine: ComfyUI, ROCm/CUDA PyTorch, planner, Tune, tested updates).
+  Aria's own changelog is in the Aria repository.

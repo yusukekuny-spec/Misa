@@ -3739,9 +3739,9 @@ def compute_plan3d(settings, hw, plan):
     notes = []
     res = settings.get("res3d")
     if res == "auto":
-        # 1024 is TRELLIS.2's sweet spot (community runs on a 24 GB Radeon: about 90 s); 1536 is the template's
-        # maximum and Tune's job to prove; small cards and the CPU start at 512
-        res = 512 if cpu or (free and free < 14000) else 1024
+        # 1536 is the resolution ComfyUI's own template uses (the most detail); it needs a 24 GB-class card. 1024 is
+        # the middle, small cards and the CPU start at 512. Running out of memory steps down once and is remembered.
+        res = 512 if cpu or (free and free < 14000) else (1536 if free >= 20000 else 1024)
         if res == 512 and not cpu:
             notes.append(f"3D resolution 512 (the card has {human_mb(free)} free; 1024 wants about 14 GB)")
     res = int(res)
@@ -3772,9 +3772,10 @@ def build_graph3d(models, p3, image, seed, prefix="misa-3d/asset"):
         add(2, "LoadBackgroundRemovalModel", bg_removal_name=name("bg_removal"))
         add(3, "RemoveBackground", bg_removal_model=["2", 0], image=["1", 0])
         mask = ["3", 0]
-    else:
-        mask = ["1", 1]                       # the picture's own transparency
-    add(4, "ImageCropToMask", images=["1", 0], masks=mask, width=1024, height=1024, pad_factor=1.0, grow_mask=0,
+    else:                                     # the picture's own transparency (LoadImage's mask is 1 - alpha)
+        add(41, "InvertMask", mask=["1", 1])
+        mask = ["41", 0]
+    add(4, "ImageCropToMask", images=["1", 0], masks=mask, width=1024, height=1024, pad_factor=1.1, grow_mask=0,
         background="#000000")
     add(5, "CLIPVisionLoader", clip_name=name("dino"))
     add(6, "Trellis2Conditioning", clip_vision_model=["5", 0], image=["4", 0])
@@ -4725,7 +4726,15 @@ def do_render(obj):
         cam_d.clip_start, cam_d.clip_end = dist / 100, dist * 10
         path = os.path.join(job["previews_dir"], f"{job['name']}_{name}.png")
         scene.render.filepath = path
-        bpy.ops.render.render(write_still=True)
+        try:
+            bpy.ops.render.render(write_still=True)
+        except RuntimeError as e:
+            if scene.cycles.device != "GPU":
+                raise
+            scene.cycles.device = "CPU"           # a GPU that Blender lists but cannot render on: once more on the CPU
+            rep["warnings"].append(f"the graphics card could not render ({e}); previews were rendered on the CPU")
+            rep["render_device"] += " -> CPU"
+            bpy.ops.render.render(write_still=True)
         files.append(path)
     rep["previews"] = files
     for o in [o for o in scene.objects if o.type in ("LIGHT", "CAMERA")]:
@@ -4742,9 +4751,12 @@ if meshes:
         do_shading(obj)
         do_inspect(obj)
         do_export()
+        rep["exported"] = os.path.isfile(job["output"]) and not rep["errors"]
+        save_report()                             # a crash while rendering must not lose the finished export
         do_render(obj)
         do_save_blend()
 rep["ok"] = not rep["errors"]
+rep["finished"] = True
 save_report()
 sys.exit(0 if rep["ok"] else 1)
 '''
@@ -4850,9 +4862,14 @@ def run_blender(exe, job, log_path, timeout=1800):
         with open(log_path, "w", encoding="utf-8") as f:
             f.write(text)
     rep = load_json(job["report"], None)
+    last = [ln for ln in text.strip().splitlines() if ln.strip()]
     if not isinstance(rep, dict):
-        last = [ln for ln in text.strip().splitlines() if ln.strip()]
         return None, "Blender stopped without a report" + (f": {last[-1][:200]}" if last else "")
+    if not rep.get("finished"):
+        what = f"Blender stopped before it finished (exit code {r.returncode}" + (f": {last[-1][:160]}" if last else "") + ")"
+        if not rep.get("exported"):
+            return None, what
+        rep.setdefault("warnings", []).append(what + "; the model was already exported, previews or the .blend may be missing")
     return rep, "; ".join(rep.get("errors") or [])
 
 

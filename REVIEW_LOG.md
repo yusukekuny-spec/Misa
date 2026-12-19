@@ -2,3 +2,31 @@
 
 Each round: the top issues found by a hostile review ("what breaks on a real user's machine that tests miss"), the
 fixes, and the proof. Rounds before Misa 0.1 belong to Aria and are in its repository.
+
+## Round 1 (2026-12-19, Misa 0.1.0, the 3D layer)
+Method: read every 3D function against ComfyUI 0.49.3's source and its own TRELLIS.2 template, then ran the real
+programs (ComfyUI, Blender 5.3.1, Godot 4.8) here.
+1. **Transparent pictures were inverted.** With *remove the background* off, the graph fed LoadImage's mask to
+   ImageCropToMask; that mask is `1 - alpha` (nodes.py), so the object would have been cut away. Fix: `InvertMask`
+   (node 41). Proof: `test_no_background_removal_uses_the_pictures_alpha`; real validator accepts the `-alpha` variants.
+2. **Crop margin differed from the template** (pad 1.0 instead of 1.1): objects could touch the crop edge. Fixed.
+3. **24 GB cards started at 1024** although the template uses 1536. Auto is now 1536 with 20 GB+ free, 1024 from
+   14 GB, else 512; the memory ladder steps 1536 -> 1024 -> 512 and remembers. Proof: `test_plan_follows_the_card...`,
+   `test_memory_ladder_remembered` (real Misa process, fake ComfyUI that runs out of memory above 512).
+4. **3D self-fixes were saved into the picture model's profile** and announced as "for this model" with internal key
+   names. Now `remember_fix(scope="3d")`: per PC (state `fixes_3d`), plain labels, listed in Status.
+5. **Menu 1 asked for a picture before saying the models were missing**, and did not offer the engine install or the
+   download. Now: engine offer, then the TRELLIS.2 set offer, then the picture. Proof: `test_menus` row.
+6. **A Blender crash while rendering lost the finished export** (no report). The script now saves its report right
+   after the export; `run_blender` keeps a finished export when Blender dies later, and a GPU that cannot render is
+   retried on the CPU. Proof: `test_finish_blender_crash_after_export_keeps_the_clean_model`; real Blender run: pass.
+7. **Uninstall and Free disk space did not know Blender/Godot**: labels, `data/tool-home`, the scratch Godot project,
+   previous tool copies, unfinished tool downloads and stray `outputs/misa-3d` are now listed; assets are never touched.
+8. **`--send -y` took `-y` as the asset name.** Flag values are now anything that is not itself a known flag.
+   Proof: `test_cli_parsing`.
+9. **ComfyUI's validator does not check V3 combo values** (a bogus `placement_mode` passes), so graph validation alone
+   proves less than it seems. Added `tests/real/run_postprocess.py`, which executes Misa's exact mesh chain in the real
+   ComfyUI and hands the GLB to the real Blender and Godot.
+Proof of the whole round: `python3 tests/run_tests.py misa.py` all pass; `validate_graphs.py` bad 0 (16 3D variants);
+`run_postprocess.py` QA PASS (6,000 triangles, 1.2 m, base at 0, Godot sees albedo/normal/ORM/AO); `install_tool`
+downloaded, verified and started Blender 5.3.1 and Godot 4.8 from the official servers.

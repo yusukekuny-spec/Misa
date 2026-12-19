@@ -68,7 +68,9 @@ class Unit(unittest.TestCase):
     # plan -----------------------------------------------------------------------------------------------
     def test_plan_follows_the_card_settings_and_overrides(self):
         p = A.compute_plan3d(self.s, HW24, {"free_mb": 23000, "vram_mode": "normal"})
-        self.assertEqual((p["res"], p["texture_size"], p["remesh"], p["faces"]), (1024, 2048, 768, 20000))
+        self.assertEqual((p["res"], p["texture_size"], p["remesh"], p["faces"]), (1536, 2048, 768, 20000))
+        p = A.compute_plan3d(self.s, HW24, {"free_mb": 16000, "vram_mode": "normal"})
+        self.assertEqual(p["res"], 1024)
         p = A.compute_plan3d(self.s, HW24, {"free_mb": 8000, "vram_mode": "normal"})
         self.assertEqual((p["res"], p["texture_size"]), (512, 1024))
         self.assertTrue(p["notes"])
@@ -111,7 +113,8 @@ class Unit(unittest.TestCase):
 
     def test_no_background_removal_uses_the_pictures_alpha(self):
         g = self.graph(remove_bg=False)
-        self.assertEqual(g["4"]["inputs"]["masks"], ["1", 1])
+        self.assertEqual(g["4"]["inputs"]["masks"], ["41", 0])
+        self.assertEqual(g["41"], {"class_type": "InvertMask", "inputs": {"mask": ["1", 1]}})
 
     # memory ladder --------------------------------------------------------------------------------------
     def test_memory_ladder_cheapest_loss_first_and_respects_command_line(self):
@@ -239,6 +242,13 @@ class Unit(unittest.TestCase):
                 self.assertEqual(qa["verdict"], "pass with notes", qa)
                 self.assertIn("Blender clean-up failed", " ".join(qa["warnings"]))
                 self.assertEqual(qa["export"]["size_m"], [0.5, 0.8, 0.3])          # the raw model, unscaled
+
+    def test_finish_blender_crash_after_export_keeps_the_clean_model(self):
+        qa = self.finish(self.raw_asset(), {"FAKE_BLENDER": json.dumps({"crash_after_export": True})})
+        self.assertEqual(qa["verdict"], "pass with notes", qa)
+        self.assertIn("stopped before it finished", " ".join(qa["warnings"]))
+        self.assertAlmostEqual(max(qa["export"]["size_m"]), 1.5, places=3)  # the scaled export, not the raw model
+        self.assertEqual(qa["previews"], [])
 
     def test_finish_godot_error_fails_qa(self):
         qa = self.finish(self.raw_asset(), {"FAKE_GODOT": json.dumps({"error": "Mesh has no surfaces"})})
@@ -400,6 +410,19 @@ class Flow3D(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("QA FAIL", out)
         self.assertFalse(os.path.exists(os.path.join(self.proj, "assets")))
+
+    def test_prompt_to_3d(self):
+        rc, out = self.misa("--prompt3d", "a wooden barrel", "--count", "2", "--seed", "5")
+        self.assertEqual(rc, 1, out)                                       # no picture model yet: says so
+        self.assertIn("picture model", out)
+        L.write_st(os.path.join(self.root, "models", "checkpoints", "m.safetensors"), L.SD15)
+        self.settings({"model": "models/checkpoints/m.safetensors"})
+        rc, out = self.misa("--prompt3d", "a wooden barrel", "--count", "2", "--seed", "5")
+        self.assertEqual(rc, 0, out)
+        spec = json.load(open(os.path.join(self.root, "assets", "a_wooden_barrel_001", "spec.json")))
+        self.assertEqual(spec["source"]["prompt"], "a wooden barrel")
+        self.assertEqual(spec["seed"], 5)
+        self.assertTrue(os.path.isfile(os.path.join(self.root, spec["reference"])))
 
     def test_missing_models_say_what_to_download(self):
         os.remove(os.path.join(self.root, "models", "vae", "trellis_2_texture_vae_bf16.safetensors"))

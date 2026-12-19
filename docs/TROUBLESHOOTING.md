@@ -6,7 +6,17 @@ ignored on purpose), `logs/misa-selftest-*.txt`. Menu 10 (Status) lists what is 
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| "ComfyUI is not installed" | first start, or `bin/` was deleted | menu 7 (Update) or say yes on the first start |
+| "ComfyUI is not installed" | first start, or `bin/` was deleted | menu 1 or 7 (Update), or say yes on the first start |
+| "The 3D models are not all there" | the TRELLIS.2 set is missing a file | menu 1 offers the download; or menu 5 -> Download a starter model -> TRELLIS.2 3D set |
+| "ComfyUI ... is too old for TRELLIS.2" | ComfyUI before 0.34 | menu 7 (Update) |
+| "Adjusted for 3D on this PC: 3D: resolution ... = 1024" | the card ran out of memory | nothing: Misa stepped down and remembers it; Manual Settings changes it back (menu 10 shows every 3D fix) |
+| "AMD hipBLASLt refused an operation" / `HIPBLAS_STATUS_INVALID_VALUE` | a known RDNA3 issue with hipBLASLt | Misa switches it off (`TORCH_BLAS_PREFER_HIPBLASLT=0`) and tries again; Manual Settings -> AMD hipBLASLt |
+| "the INT8 TRELLIS.2 weights do not run on this card" | the INT8 (ConvRot) file needs maths this card/PyTorch lacks | download *TRELLIS.2 full-precision weights* (menu 5); Misa then uses it by itself |
+| QA "pass with notes": "Blender clean-up failed" | Blender crashed or is missing libraries | `assets/<id>/work/blender.log`; menu 6 -> Install or update (or go back to the previous Blender); the export is the unscaled raw model meanwhile |
+| QA "fail": "Godot could not import the model" | the GLB is broken or Godot rejects it | `qa.json` lists Godot's ERROR lines; menu 6 -> Check an asset again after an update; try another seed |
+| The model is a flat card or has the background in it | the picture had a busy background, or *remove the background* is off on a picture without transparency | a plain background, whole object in view; keep *3D: remove the background* on |
+| Thin parts (sword blades, chair legs) are missing | the triangle budget or resolution is too low for them | raise *3D: triangle budget*; *3D: resolution* 1536 on a 24 GB card |
+| Blender previews render on the CPU on AMD | Blender's HIP needs AMD's HIP runtime on the system | optional; previews are small. Misa never installs it |
 | "git is needed" | no git on the PC | install git (`sudo pacman -S git` / `sudo apt install git`) |
 | "PyTorch could not be installed" | no network, or no PyTorch build for this card/Python | check the network; Manual Settings -> Python for ComfyUI = portable; see `logs/install.log` |
 | "PyTorch does not see a graphics card" | driver missing, or the wrong PyTorch build (CUDA on AMD...) | install/repair the driver, then Manual Settings -> Repair engine |

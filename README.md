@@ -11,39 +11,75 @@ Misa is the sister of [Airi](https://github.com/yusukekuny-spec/Airi), [Nana](ht
 and [Aria](https://github.com/yusukekuny-spec/Aria): one file, standard-library Python, a numbered menu, a planner, Tune,
 self-updates with rollback. It started as a copy of Aria 1.1.0, whose ComfyUI engine it shares.
 
-Version **0.1.0 (in development).** Target: Linux with an AMD Radeon (ROCm), reference PC RX 7900 XTX 24 GB; NVIDIA and
-CPU-only second. Godot 4.8 or newer. Windows and macOS are not goals for now.
+Version **0.1.0.** Target: Linux with an AMD Radeon (ROCm), reference PC RX 7900 XTX 24 GB; NVIDIA and CPU-only
+second. Godot 4.8 or newer. Windows and macOS are not goals for now.
 
-## Where Misa is now
-- **Works today (from Aria 1.1.0, all tests pass):** installing ComfyUI and PyTorch for your card, the GPU check, the
-  planner, Tune, making pictures, workflows, the background API server, tested updates and rollback. Everything below
-  this section describes that engine.
-- **Being built for 0.1** (see [`DONE_CRITERIA.md`](DONE_CRITERIA.md)): picture to 3D with TRELLIS.2, portable Blender
-  for cleanup (scale, pivot, triangle budget) and 4-view previews, a GLB export with a QA report, a portable Godot that
-  checks the import, and the 3D menu below.
+## What it does
+Give Misa a picture of one object (menu 1, or `./misa.sh --make3d chest.png`). It:
+1. removes the background (BiRefNet) and crops the object,
+2. makes a textured 3D model with **TRELLIS.2** inside ComfyUI (shape, detail upsampling, PBR texture), remeshes it,
+   reduces it to your triangle budget, unwraps UVs and bakes base colour, metal/roughness, a normal map and ambient
+   occlusion from the dense mesh (the same recipe as ComfyUI's own TRELLIS.2 template),
+3. cleans it up in Misa's own **Blender** (one object, loose bits removed, budget enforced, scaled to your size in
+   metres, origin at the bottom centre, Y-up for Godot), renders front/right/back/three-quarter previews and saves a
+   `.blend`,
+4. imports the game file into a scratch project with Misa's own **Godot** (headless) and loads it the way a game does,
+5. writes `qa.json` with the verdict **pass**, **pass with notes** or **fail**, and copies the GLB into your Godot
+   project when you want (`res://assets/misa/<id>.glb`, never overwriting a different file without asking).
 
-Planned 3D menu (replaces the picture menu in 0.1):
+On a 24 GB card Misa starts at TRELLIS.2's highest template resolution (1536) with 2048 px textures; on smaller cards
+it starts lower. If the card runs out of memory it steps down once per try (resolution, low-memory mode, texture size,
+extra maps), and remembers what worked. AMD's hipBLASLt errors and INT8 weights that a card cannot run are fixed the
+same way.
 
-| # | What it will do |
+Each asset gets its own folder:
+
+```
+assets/wooden_chest_001/
+  spec.json            what was asked: picture, seed, size, budget, models, how long it took, peak memory
+  reference/           the picture you gave
+  raw/                 TRELLIS.2's untouched GLB
+  work/                the .blend, Blender's report and log
+  previews/            4 PNG renders
+  exports/             wooden_chest_001.glb  <- the game file
+  qa.json              verdict, triangles, size in metres, textures, what Godot saw
+```
+
+## The menu
+| # | What it does |
 |---|---|
-| 1 | **Picture to 3D**: reference picture in, GLB out, with previews and a QA report |
-| 2 | **Prompt to 3D**: makes reference pictures first, you pick one, then 3D (0.2) |
-| 3 | **ComfyUI GUI** |
-| 4 | **Server**: ComfyUI in the background as an API |
-| 5 | **Models**: pick, check, download the starter set (TRELLIS.2) |
-| 6 | **Send to Godot**: copy an approved asset into your Godot project |
-| 7 | **Update** |
-| 8 | **Manual Settings** |
+| 1 | **Picture to 3D**: a picture of one object in, a game-ready GLB out, with previews, a .blend and a QA report |
+| 2 | **ComfyUI GUI**: ComfyUI's own node editor in your browser (TRELLIS.2 templates included) |
+| 3 | **Server**: ComfyUI in the background as an API (`http://127.0.0.1:8188`) |
+| 4 | **Pictures**: prompt to 3D (makes reference pictures, you pick one, then 3D), make pictures, run saved workflows |
+| 5 | **Models**: the TRELLIS.2 3D set and picture models: pick, check, download (SHA256-checked) |
+| 6 | **Godot and Blender**: send an asset to your Godot project, choose the project, open it in Godot, check an asset again, install/update or go back |
+| 7 | **Update**: ComfyUI (tested, rolled back if it fails), PyTorch, custom nodes, Misa itself |
+| 8 | **Manual Settings**: 3D resolution, triangle budget, textures, size in metres, Godot project ... and every engine option; custom nodes |
 | 9 | **Help** |
-| 10 | **Status and health** |
-| 11 | **Test**: GPU check, self-tests, Tune |
+| 10 | **Status and health**: 3D models, Blender, Godot, assets and their verdicts, what is wrong and what to do |
+| 11 | **Test**: **GPU check** (now with a timed TRELLIS.2 run and Blender's render device), self-tests, Tune |
 
-Each asset gets its own folder: `assets/<id>/` with `spec.json`, `reference/`, `raw/` (TRELLIS.2's untouched output),
-`work/`, `previews/`, `exports/<id>.glb` and `qa.json`.
+Command line:
+
+```
+./misa.sh --make3d PICTURE [--name NAME] [--seed N] [--res 512|1024|1536|2048] [--faces N]
+                   [--texture-size 512|1024|2048|4096] [--no-texture] [--size-m METRES] [--send] [--godot-project PATH]
+./misa.sh --prompt3d "a wooden treasure chest" [--count N] [...same options]   (needs a picture model)
+./misa.sh --send [ASSET] [--godot-project PATH]     ./misa.sh --recheck ASSET     ./misa.sh --install-tools
+```
+`--make3d` prints the path of the game GLB and exits 0 when QA did not fail.
+
+## What it needs
+- Linux, `git`, Python 3, about 30 GB free: ComfyUI + PyTorch for ROCm (about 15 GB), the TRELLIS.2 set (8.7 GB:
+  TRELLIS.2 INT8, its shape and texture VAEs, DINOv3, BiRefNet), Blender (about 400 MB download) and Godot (70 MB).
+- A graphics card with 12 GB or more for 512/1024; 24 GB for 1536. CPU-only works for testing but is very slow.
+- Nothing is installed into the system: everything goes into the Misa folder, and Blender and Godot keep their
+  settings in `data/tool-home/`. Downloads are https and checked against published SHA256/SHA512 sums.
 
 ## The engine (from Aria)
-- **A launcher.** Menu 1 makes a picture from a prompt in the terminal, menu 2 opens ComfyUI's node editor in the browser,
-  menu 3 runs ComfyUI in the background as an API for other programs, menu 4 runs your own saved workflows with a new prompt.
+- **A launcher.** Menu 4 makes pictures from a prompt in the terminal and runs your own saved workflows, menu 2 opens
+  ComfyUI's node editor in the browser, menu 3 runs ComfyUI in the background as an API for other programs.
 - **An auto-tuner.** It reads CPU, RAM and the graphics card, and reads the model's own file header (never the weights) to
   know what the model is: SD 1.x, SD 2.x, SDXL, SD 3.x, FLUX.1 dev/schnell, FLUX.2, Chroma, Z-Image, Lumina 2, Qwen-Image.
   From that it plans ComfyUI's memory mode, fp8 weights when a model does not fit, picture size, steps, guidance,
@@ -82,47 +118,27 @@ too, and it is menu 11's first entry.
 ## Quick start
 1. Put the Misa folder anywhere (an external drive is fine, but it must not be mounted `noexec`). You need `git` and Python 3.
 2. Optional: `bash setup-launcher.sh` once for an application-menu entry and a desktop icon.
-3. Start Misa with `./misa.sh` (or the icon). The first start asks three questions (install ComfyUI? download the
-   starter model that fits your card? run the GPU check?), then installs, downloads and checks on its own and ends at
-   the prompt. Your own `.safetensors` files go into `models/checkpoints/` (full checkpoints) or
-   `models/diffusion_models/` (diffusion-only files; Misa tells you which text encoder and VAE they need).
-4. Type a prompt, press Enter. The picture lands in `outputs/<date>/`.
-5. Menu **11 -> Tune** once per model to get the fastest layout for your card.
+3. Start Misa with `./misa.sh`. The first start asks four questions (install ComfyUI? download the TRELLIS.2 3D set?
+   download Misa's own Blender and Godot? run the GPU check?), then does all of it without further answers and ends
+   in menu 1.
+4. Give it a picture of one object: whole object visible, plain background, no cut-off parts. A 3/4 view works best.
+5. Menu 6 -> Choose the Godot project folder once; after that each asset is one key away from your project.
 
-More: [`docs/FIRST-RUN.md`](docs/FIRST-RUN.md).
-
-## The menu
-| # | What it does |
-|---|---|
-| 1 | **Generate**: prompt in, picture out (`--seed N --count N --neg "..."` at the end of the prompt) |
-| 2 | **ComfyUI GUI**: ComfyUI's own node editor in your browser, with your models and outputs |
-| 3 | **Server**: ComfyUI in the background at `http://127.0.0.1:8188` (keeps running after Misa closes); choose again to stop or restart it or view the log |
-| 4 | **Workflows**: run a workflow you saved with *Export (API)* into `workflows/`; Misa fills in your prompt, negative prompt and seed (and, for programs that call it, input pictures and LoRA strengths) |
-| 5 | **Models**: pick, check (damaged, cut-off, missing companions), download starter models (SHA256-checked) |
-| 6 | **Custom nodes**: switch node packs on/off, install one from a git address (asks first), update all |
-| 7 | **Update**: ComfyUI, ComfyUI + PyTorch, custom nodes, Misa itself, or everything |
-| 8 | **Manual Settings**: every option (with what "auto" means right now), repair engine, report, rollback, reset |
-| 9 | **Help** |
-| 10 | **Status and health**: what runs, what is wrong and what to do |
-| 11 | **Test**: **GPU check**, Quick / Full self-test, and **Tune** |
-
-Command line: `./misa.sh <number>`, `--generate "prompt" [--seed N] [--count N] [--steps N] [--size WxH] [--neg "..."]
-[--model FILE] [--out PATH] [--upscale] [--init PICTURE [--denoise 0.6]]`, `--generate @prompts.txt`, `--uninstall`, `--workflow FILE.json ["prompt"]`, `--status [--json]`, `--report`, `--scan`, `--update`,
-`--gpu-check`, `--selftest gpu|quick|full|tune`, `--yes <number>`, `--rollback [N]`, `--version`, `--help`.
-Exit codes: 0 done, 1 could not do it (the message says why and what to do), 2 wrong command line, 3 Misa is already
-open for this folder, 70 a bug (send `logs/misa-debug.log`).
+More: [`docs/FIRST-RUN.md`](docs/FIRST-RUN.md). Exit codes: 0 done, 1 could not do it (the message says why and what to
+do), 2 wrong command line, 3 Misa is already open for this folder, 70 a bug (send `logs/misa-debug.log`).
 
 ## Folders
 | Folder | Contents |
 |---|---|
+| `assets/` | one folder per 3D model (see above) |
 | `models/` | ComfyUI's layout: `checkpoints/`, `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `upscale_models/`, `background_removal/`, ... |
 | `outputs/` | your pictures |
 | `inputs/` | pictures for img2img / ControlNet workflows in the GUI |
 | `workflows/` | your API-format workflows for menu 4 |
-| `bin/` | ComfyUI (a git checkout), its Python environment, the pip cache (so a rebuild works mostly offline) |
+| `bin/` | ComfyUI (a git checkout), its Python environment, the pip cache; `bin/blender/<version>/` and `bin/godot/<version>/` (current and previous) |
 | `runtime/` | the portable Python, when Misa brought its own |
 | `config/` | settings, per-model profiles (Tune results), hardware scan, state |
-| `data/` | ComfyUI's user folder (GUI settings), picture history, speed records |
+| `data/` | ComfyUI's user folder (GUI settings), history, speed records, Blender/Godot settings (`tool-home/`), the scratch Godot project |
 | `logs/` | ComfyUI log, install log, debug log, diagnostic report, self-test results |
 | `versions/` | the last two saved versions of `misa.py` (for rollback) |
 
@@ -146,16 +162,17 @@ Runtime folders are created on your machine and are not part of this repository.
 ## Tests
     python3 tests/run_tests.py misa.py      # everything; exit 0 = pass
 
-Standard library only. Includes whole flows with a real Misa process against a fake ComfyUI (`tests/fake/`), every menu
-row, and updates against real git repositories on disk.
+Standard library only. Whole flows with a real Misa process against a fake ComfyUI that writes real GLB files, a fake
+Blender and a fake Godot (`tests/fake/`), every menu row, and updates against real git repositories on disk.
+`tests/real/` holds the checks against the real programs (see `docs/DEVELOPING.md`).
 
 ## Status and limits
-- The 3D part is not built yet; nothing 3D has run on a real card. The first 3D check on the reference PC will be
-  `./misa.sh --gpu-check` once it includes a TRELLIS.2 test.
-- Verified for real (on a CPU-only Linux machine): Misa installed ComfyUI 0.47.3 and PyTorch, generated pictures through
-  the real ComfyUI with a real (tiny, random-weight) SD 1.x checkpoint, the black-picture self-fix, workflows, self-test,
-  Tune, the GPU check, picture to picture, upscaling, a real ComfyUI update v0.47.2 -> v0.47.3 with its speed check, a
-  real rollback, and an install in a folder with spaces and non-English characters. Round-by-round proof: Aria's REVIEW_LOG.md.
-- Not verified on a real graphics card or with full-size models yet: the GPU-specific planner rules, Tune's GPU candidates,
-  fp8 weights, and the FLUX.2 / Z-Image / Qwen-Image / Chroma recipes are built from ComfyUI's own source and docs. Run
-  `./misa.sh --gpu-check` on the reference PC first, then Tune. Details in [`docs/NOTES-claude.md`](docs/NOTES-claude.md).
+- **Verified here (CPU-only Linux, no graphics card):** the real ComfyUI 0.49.3 accepts every variant of Misa's
+  TRELLIS.2 graph (16 combinations of resolution, texture, extra maps and background removal); Misa's mesh chain
+  (remesh, budget, UV unwrap, normal + AO bake, texture, GLB) ran for real in that ComfyUI; real Blender 5.3.1 and
+  Godot 4.8 were downloaded, checksum-verified and installed by Misa itself, then cleaned, scaled, rendered and
+  imported that GLB: QA pass, Godot saw 1 mesh, 6,000 triangles, albedo/normal/ORM/AO maps, 1.2 m tall, base at 0.
+- **Not verified yet:** TRELLIS.2 itself with the real weights on a graphics card (this machine has none and cannot
+  reach Hugging Face). The first real run is the owner's `./misa.sh --gpu-check`, which now includes a timed TRELLIS.2
+  test. Speed, memory use and the INT8 weights on ROCm are estimates from community reports until then.
+- The engine part (from Aria) was verified on CPU with real ComfyUI; see Aria's REVIEW_LOG.md.

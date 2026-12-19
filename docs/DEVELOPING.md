@@ -21,7 +21,8 @@ It is Airi's design with ComfyUI as the engine; where the two match, the same ru
 | Workflows | `build_graph` (API-format graph per family), `graph_problems`, `load_user_workflow`, `fill_workflow` |
 | PNG | `png_read`/`png_write` (stdlib), `image_is_blank`, `psnr` |
 | Generating | `prepare_model`, `generate_once` (self-adjusts once per failure kind, remembers fixes), `memory_fallback` |
-| Menu actions | generate, GUI, server, workflows, models (+ starter downloads), custom nodes |
+| 3D layer (before "Menu actions") | `ROLES_3D`/`info_3d`/`scan_3d`/`models_3d` (TRELLIS.2 set by header keys), `compute_plan3d` (pure), `build_graph3d` (mirrors ComfyUI's `3d_pixal3d_trellis2_image_to_model` template, TRELLIS.2 branch; node ids 1-41), `memory_fallback3d`, `ready_3d`, `make_3d` (retry loop: memory ladder, hipBLASLt off, INT8 -> bf16; `remember_fix(scope="3d")`), `glb_info` (stdlib GLB reader), Blender/Godot install (`latest_blender`, `latest_godot`, `install_tool`, `rollback_tool`, `tool_env`), `BLENDER_SCRIPT` / `GODOT_CHECK_SCRIPT` (embedded, written to `data/`), `run_blender`, `godot_check`, `finish_asset` (QA verdict), `send_to_godot`, `prompt_to_3d`, `act_make3d`/`act_pictures`/`act_godot` |
+| Menu actions | generate, GUI, server, workflows, models (+ starter downloads, `download_starter`), custom nodes |
 | Updates | `update_engine` (test, speed check, rollback), `update_misa` (git origin, `gate_candidate`), versions/rollback, `check_updates_background` |
 | Tune | `tune_candidates`, `tune_measure`, `act_tune` |
 | Self-test, status, report, settings, main | `act_selftest`, `health_findings`, `build_report`/`redact_report`, `SETTING_ROWS`, `MENU`, `parse_cli`, `main` |
@@ -62,9 +63,15 @@ It is Airi's design with ComfyUI as the engine; where the two match, the same ru
 - `test_tune.py`: Tune's candidates, reference picture, tie rule and saving (measurements replaced by fixed numbers).
 - `test_gpucheck.py`: the GPU check's verdicts and the PyTorch choice over a hardware matrix (NVIDIA old/new drivers,
   Pascal..Blackwell, AMD permissions/builds, Intel Arc, Apple, CPU only).
-- `test_firstrun.py`: the first start asks three questions, then installs and downloads together, ends at the prompt.
+- `test_firstrun.py`: the first start asks four questions, then installs, downloads the 3D set and the tools, ends in menu 1.
+- `test_3d.py`: 3D model detection, plan, graph variants (no dangling links), memory ladder, GLB reader (good, cut,
+  NaN, bad index, node transforms), asset ids, Godot hand-off, `finish_asset` with the fake tools (pass, Blender crash,
+  Godot error, broken GLB), CLI checks; then REAL Misa processes: picture -> Godot project, memory ladder remembered,
+  hipBLASLt off, INT8 -> bf16, broken GLB not sent, missing models, prompt to 3D.
 - `test_flow.py` also runs every flow again from a folder with spaces and non-English characters (`OddPathFlow`).
-- `tests/fake/fake_comfy.py`: the fake ComfyUI (same options, same HTTP API, real PNGs). `mode.json` next to it changes
+- `tests/fake/fake_comfy.py`: the fake ComfyUI (same options, same HTTP API, real PNGs, and real GLBs from
+  `glb_tools.py` for graphs with SaveGLB, answered under "3d" like ComfyUI's SaveGLB). `fake_blender.py` and
+  `fake_godot.py` stand in for the tools (`FAKE_BLENDER` / `FAKE_GODOT` environment JSON picks a failure). `mode.json` next to it changes
   what it does (see its docstring). `_load.make_root()` builds an Misa folder with it and a pip-less venv holding a
   stand-in `torch`.
 
@@ -76,7 +83,16 @@ Unit tests and fakes hide real bugs. After a change to the engine, server, API o
 3. `./misa.sh --generate "x" --steps 4 --size 256x256`, `--selftest quick`, `--selftest tune`, `--update` (check out an
    older tag in `bin/ComfyUI` first to see a real update).
 4. After graph changes: `python3 tests/real/validate_graphs.py <empty dir> <that folder>` posts every family's graph
-   (plain, tiled+LoRA, FLUX.2 klein/klein-base/dev) to the real ComfyUI's validator and must end with `bad 0`.
+   (plain, tiled+LoRA, FLUX.2 klein/klein-base/dev) and 16 variants of the 3D graph to the real ComfyUI's validator
+   and must end with `bad 0`. Note: ComfyUI's validator does not check combo values of the newer (V3) nodes (a bogus
+   `placement_mode` passes), so it only proves node names, inputs and links.
+5. After 3D graph or Blender/Godot changes: `BLENDER=<blender> GODOT=<godot> python3 tests/real/run_postprocess.py
+   misa.py <that folder> <scratch dir>` runs Misa's exact mesh chain (nodes 30-40: remesh, decimate, smooth, unwrap,
+   normal + AO bake, texture, SaveGLB) for real on the CPU from a dense test mesh (`misa_test_mesh.py`, copied into
+   `custom_nodes/` for the run and removed after), then `finish_asset` with the real Blender and Godot. Takes about
+   3 minutes; must print `QA PASS`. This proves the combo values the validator cannot.
+6. Blender/Godot downloads: `install_tool` in a scratch folder (see WORKLOG 0.1.0 for the exact call) downloads the
+   newest of each, checks the published sum, and proves the program starts.
 
 ## How to add things
 - **A model family:** detection rule in `detect_family` (keys and shapes; ComfyUI's `comfy/model_detection.py` is the
@@ -100,6 +116,12 @@ Unit tests and fakes hide real bugs. After a change to the engine, server, API o
 - `/proc/<pid>/cmdline` can be empty right after a start: `_is_our_server` re-reads a few times.
 - The fake ComfyUI is fast; real first pictures include model loading (seconds to minutes). Timeouts are generous.
 - `pick_gpu` merges PyTorch's device view with the OS view (display flag, gfx target); keep both.
+- ComfyUI's LoadImage MASK is `1 - alpha`; ImageCropToMask wants the object = 1. Hence `InvertMask` (node 41) when the
+  picture's own transparency is used (ComfyUI's template feeds the raw mask there; that looks like a template bug).
+- DynamicCombo inputs (RemeshMesh `sign_mode`) are sent flat in API format: `"sign_mode": "solid", "sign_mode.fill": 20.0`.
+- Blender: `obj.bound_box` is stale after `data.transform()`; measure from vertex coordinates. Blender and Godot run
+  with `tool_env()` (XDG_* and BLENDER_USER_RESOURCES inside `data/tool-home/`) so nothing lands in the home folder.
+- A 3D self-fix is per PC (state `fixes_3d`), not per picture model: `remember_fix(..., scope="3d")`.
 
 ## Releasing
 1. Bump `MISA_VERSION`. 2. `python3 tests/run_tests.py misa.py`, and the real-ComfyUI run above when engine code changed.
