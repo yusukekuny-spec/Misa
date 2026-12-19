@@ -56,6 +56,13 @@
   the 3D files' commit + SHA256 (read 2026-12-19); other files are listed and downloaded at one resolved commit.
   Not done (later, see BACKLOG): Khronos validator, immutable asset revisions, cleanup profiles per asset type.
 
+- **Character preset (0.1.2).** FIGURES_SCRIPT also returns each figure's `shape` (aspect, legs = two runs of pixels
+  near the bottom in 2 of 3 rows, head = top narrower than the shoulders AND a neck under it; the neck test keeps
+  bottles out). `looks_like_character`: aspect 1.4-5 and legs or head. The preset goes into RT.overrides for this
+  asset only (make_3d restores them), and only for values at their defaults; `character_3d` makes compute_plan3d use
+  remesh 1024 at res >= 1024 (RemeshMesh allows up to 2048). The spec stores kind, size_axis, floater_ratio so a
+  re-check uses the same. Real Blender: a 29-part model scaled to 1.80 m height, no part dropped at ratio 0.0005.
+
 ## 3D: verified on the owner's PC (GPU check 2026-12-18, RESULT: PASS)
 - CachyOS, kernel 7.3.9, RX 7900 XTX (gfx1100), Python 3.14.10, PyTorch 2.15.0+rocm10.0 (HIP 7.15), ComfyUI 0.49.3.
   fp16 72.6 / bf16 76.7 TFLOPS, 17.5 GB allocation OK. comfy_kitchen's HIP backend runs the INT8 ConvRot weights natively.

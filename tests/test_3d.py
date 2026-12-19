@@ -822,6 +822,41 @@ class Flow3D(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertNotIn("separate figures", out)
 
+    @unittest.skipUnless(importlib.util.find_spec("PIL"), "Pillow is not installed for this Python")
+    def test_a_standing_character_gets_the_character_settings(self):
+        import PIL
+        sys.path.insert(0, L.HERE)
+        from test_character import draw
+        site = subprocess.run([os.path.join(self.root, "bin", "venv", "bin", "python3"), "-c",
+                               "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        with open(os.path.join(site, "pil.pth"), "w") as f:
+            f.write(os.path.dirname(os.path.dirname(PIL.__file__)) + "\n")
+        hero = os.path.join(self.tmp, "Knight.png")
+        draw(hero, "character")
+        rc, out = self.misa("--make3d", hero, "--res", "1024")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Character settings", out)
+        with open(os.path.join(self.root, "assets", "knight_001", "spec.json")) as f:
+            spec = json.load(f)
+        self.assertEqual((spec["kind"], spec["triangle_budget"], spec["size_axis"], spec["size_m"]),
+                         ("character", 60000, "height", 1.8))
+        self.assertEqual(self.last_graph()["30"]["inputs"]["resolution"], 1024)
+        self.assertNotIn("kind_3d", self.read_settings())                  # nothing saved: per asset only
+        crate = os.path.join(self.tmp, "Crate.png")
+        draw(crate, "crate")
+        rc, out = self.misa("--make3d", crate, "--res", "1024")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("Character settings", out)
+        with open(os.path.join(self.root, "assets", "crate_001", "spec.json")) as f:
+            spec = json.load(f)
+        self.assertEqual((spec["kind"], spec["triangle_budget"]), ("object", 20000))
+        self.assertEqual(self.last_graph()["30"]["inputs"]["resolution"], 768)
+        rc, out = self.misa("--make3d", hero, "--kind", "object", "--faces", "25000")
+        self.assertEqual(rc, 0, out)
+        with open(os.path.join(self.root, "assets", "knight_002", "spec.json")) as f:
+            self.assertEqual(json.load(f)["triangle_budget"], 25000)
+
 
 if __name__ == "__main__":
     unittest.main()

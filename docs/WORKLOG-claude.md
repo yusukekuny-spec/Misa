@@ -14,6 +14,10 @@
   exactly like the owner's (backtracking into pydantic) before and resolved after; new real-pip test
   RocmMetadataAfterOneCard; `python3 tests/run_tests.py misa.py` all pass.
 
+## 0.1.2
+- 2026-12-19: review round 9. Character preset (detected standing figure, `--kind`, setting *3D: kind of asset*).
+  Checks: full suite 273 pass; real Blender + Godot QA pass at 1.80 m; real ComfyUI character graphs bad 0.
+
 ## 0.1.1
 - 2026-12-19: review round 8 (independent review): QA fails closed and is bound to the game file's SHA-256, Godot exit
   codes, GLB reference checks, strict `--engine3d`, engine-aware GPU check, unknown free memory, bounded view zips

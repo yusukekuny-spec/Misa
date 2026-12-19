@@ -115,6 +115,12 @@ PC, Misa offers to tune again.
 
 # Changelog
 
+## New in 0.1.2
+- Character preset: a picture of a standing character gets more triangles (60,000), a finer surface, a height of
+  1.8 m and a clean-up that keeps thin parts (fingers, straps, a sword in the hand). The menu asks; the command
+  line does it by itself and says so. `--kind object` (or *3D: kind of asset* in Manual Settings) switches it off,
+  `--kind character` forces it; your own triangle budget, size or size axis always win.
+
 ## New in 0.1.1 (stability fixes from an independent review)
 - A model goes into your Godot project only with a passing QA result for that exact file: no `qa.json`, an unknown
   verdict, or a game file changed after its check is refused on the command line and asked about (default no) in the

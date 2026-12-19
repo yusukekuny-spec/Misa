@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.1.1"
+MISA_VERSION = "0.1.2"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -195,6 +195,7 @@ DEFAULT_SETTINGS = {
     # --- 3D (picture -> TRELLIS.2 -> Blender -> GLB for Godot)
     "model_3d": "",               # TRELLIS.2 diffusion model under models/ (blank = the INT8 file, else any)
     "engine_3d": "auto",          # auto | pixal3d | trellis2   (auto = Pixal3D when its files are there)
+    "kind_3d": "auto",            # auto | character | object   (character = more triangles, size by height, gentle clean-up)
     "res3d": "auto",              # auto | 512 | 1024 | 1536 | 2048   (TRELLIS.2 voxel resolution: detail vs memory)
     "faces_3d": 20000,            # triangle budget of the game model (ComfyUI decimates to it; Blender checks it)
     "texture_3d": True,           # PBR textures (off = shape only, much faster)
@@ -226,6 +227,7 @@ SETTING_CHOICES = {
     "keep_server": ("auto", "keep", "stop"),
     "res3d": ("auto", "512", "1024", "1536", "2048"),
     "engine_3d": ("auto", "pixal3d", "trellis2"),
+    "kind_3d": ("auto", "character", "object"),
     "texture_size_3d": ("auto", "512", "1024", "2048", "4096"),
     "size_axis_3d": ("longest", "height"),
     "hipblaslt": ("auto", "off"),
@@ -3913,7 +3915,8 @@ def compute_plan3d(settings, hw, plan):
     faces = int(settings.get("faces_3d"))
     return {"res": res, "texture": texture, "texture_size": tex, "faces": faces,
             "bake": bool(settings.get("bake_3d")) and texture, "remove_bg": bool(settings.get("remove_bg_3d")),
-            "remesh": 768 if res >= 1024 else 512, "engine": engine_3d(settings), "notes": notes}
+            "remesh": (1024 if RT.overrides.get("character_3d") else 768) if res >= 1024 else 512,
+            "engine": engine_3d(settings), "notes": notes}
 
 
 MV_VIEWS = ("front", "left", "back", "right")    # Pixal3DMultiViewConditioning's inputs, 90 degrees apart
@@ -4173,10 +4176,54 @@ def facing(x0, x1):
         return None
     d = (feet - shins) / max(1, x1 - x0)
     return "right" if d > 0.06 else "left" if d < -0.06 else None
+def shape(x0, x1):
+    # a standing character: taller than wide, with legs (two runs of filled pixels near the bottom) or a head (the
+    # top narrower than the shoulders below it). Cheap and rough: the menu asks, the command line has --kind.
+    rows = [y for y in range(sh) if any(filled_px(x, y) for x in range(x0, x1))]
+    if not rows:
+        return None
+    top, bot = rows[0], rows[-1]
+    hgt, wid = bot - top + 1, x1 - x0
+    def runs_at(y):
+        n, inside, last_end, gaps = 0, False, None, []
+        for x in range(x0, x1 + 1):
+            f = x < x1 and filled_px(x, y)
+            if f and not inside:
+                if last_end is not None:
+                    gaps.append(x - last_end)
+                n, inside = n + 1, True
+            elif not f and inside:
+                inside, last_end = False, x
+        return n, gaps
+    def width(y0, y1):
+        best = 0
+        for y in range(max(top, y0), min(bot, y1) + 1):
+            xs = [x for x in range(x0, x1) if filled_px(x, y)]
+            if xs:
+                best = max(best, xs[-1] - xs[0] + 1)
+        return best
+    legs = 0
+    for f in (0.90, 0.93, 0.96):
+        n, gaps = runs_at(top + int(hgt * f))
+        if n >= 2 and max(gaps) >= max(2, wid * 0.04):
+            legs += 1
+    def narrowest(y0, y1):
+        ws = []
+        for y in range(max(top, y0), min(bot, y1) + 1):
+            xs = [x for x in range(x0, x1) if filled_px(x, y)]
+            if xs:
+                ws.append(xs[-1] - xs[0] + 1)
+        return min(ws) if ws else 0
+    # a head: narrower than the shoulders AND a neck under it (a bottle's cap has no neck under it)
+    head_w, shoulder_w = width(top, top + int(hgt * 0.12)), width(top + int(hgt * 0.16), top + int(hgt * 0.40))
+    neck_w = narrowest(top + int(hgt * 0.08), top + int(hgt * 0.22))
+    return {"aspect": round(hgt / max(1, wid), 2), "legs": legs >= 2,
+            "head": bool(shoulder_w and head_w) and head_w < shoulder_w * 0.7 and neck_w < head_w * 0.8}
 small_figs = figs
 k = w / sw
 figs = [[int(a * k), int(b * k)] for a, b in small_figs]
-res = {"width": w, "height": h, "figures": figs, "facing": [facing(a, b) for a, b in small_figs]}
+res = {"width": w, "height": h, "figures": figs, "facing": [facing(a, b) for a, b in small_figs],
+       "shapes": [shape(a, b) for a, b in small_figs]}
 if out and len(figs) >= 2:
     res["crops"] = []
     for i, (a, b) in enumerate(figs):
@@ -4335,7 +4382,43 @@ def one_figure(settings, picture, multiview=False):
     return picture, None
 
 
+CHARACTER_PRESET = {"faces_3d": 60000, "size_axis_3d": "height", "size_m": "1.8"}
+CHARACTER_FLOATER_RATIO = 0.0005      # characters: only true crumbs go (a sword hilt, a hand, a strap stays)
+
+
+def looks_like_character(shape):
+    """A figure's shape from FIGURES_SCRIPT -> True for a standing character (taller than wide, legs or a head)."""
+    if not isinstance(shape, dict):
+        return False
+    return 1.4 <= float(shape.get("aspect") or 0) <= 5.0 and bool(shape.get("legs") or shape.get("head"))
+
+
+def asset_kind(settings, picture):
+    """'character' or 'object' for the picture that goes to the 3D model: the setting / --kind, else a look at it."""
+    want = RT.overrides.get("kind_3d") or settings.get("kind_3d") or "auto"
+    if want in ("character", "object"):
+        return want, False
+    r = split_figures(settings, picture) or {}
+    shapes = r.get("shapes") or []
+    return ("character" if shapes and looks_like_character(shapes[0]) else "object"), True
+
+
+def character_preset(settings):
+    """The character values that are still at their defaults (a hand-set value or a command-line value wins)."""
+    return {k: v for k, v in CHARACTER_PRESET.items()
+            if k not in RT.overrides and settings.get(k) == DEFAULT_SETTINGS[k]}
+
+
 def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=None):
+    """make_3d with the per-asset preset kept to this asset (RT.overrides is put back afterwards)."""
+    saved = dict(RT.overrides)
+    try:
+        return _make_3d(settings, hw, picture, name=name, seed=seed, quiet=quiet, source=source)
+    finally:
+        RT.overrides = saved
+
+
+def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=None):
     """Picture -> TRELLIS.2 in ComfyUI -> raw GLB -> Blender (clean, scale, previews, .blend) -> game GLB -> Godot
     import check -> qa.json, all in assets/<id>/. Self-adjusts once per failure kind and remembers the fix.
     Returns the asset id, or None (the message says why and what to do)."""
@@ -4375,6 +4458,19 @@ def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=Non
         return None
     unet_role = "pixal3d_mv" if views else ("pixal3d" if engine_3d(settings, models) == "pixal3d" else "trellis2")
     forced_engine = RT.overrides.get("engine_3d") in ("pixal3d", "trellis2")
+    kind, guessed = asset_kind(settings, picture)
+    if kind == "character":
+        preset = character_preset(settings)
+        text = ", ".join(f"{label} {preset[k]}" for k, label in (("faces_3d", "triangles"), ("size_m", "height (m)"))
+                         if k in preset)
+        if guessed and not RT.noninteractive and not yes(
+                "This looks like a standing character. Use the character settings (more triangles, finer surface, "
+                "size by height, thin parts kept)?", True):
+            kind = "object"
+        else:
+            info("Character settings" + (" (it looks like a standing character; --kind object to switch off)"
+                                         if guessed else "") + (f": {text}" if text else "") + ".")
+            RT.overrides = dict(RT.overrides, character_3d=True, **preset)
     aid = new_asset_id(name or os.path.splitext(os.path.basename(original))[0])
     adir = os.path.join(PATHS.assets, aid)
     for sub in ("reference", "raw", "work", "previews", "exports"):
@@ -4390,6 +4486,8 @@ def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=Non
             "source": source or dict({"picture": os.path.basename(original)},
                                      **({"used": "views " + ", ".join(views) if views else "first figure of several"}
                                         if cropped or views else {})),
+            "kind": kind, "size_axis": RT.overrides.get("size_axis_3d", settings.get("size_axis_3d")),
+            "floater_ratio": CHARACTER_FLOATER_RATIO if kind == "character" else 0.005,
             "engine": unet_role, "engine_chosen_by": "command line" if forced_engine else
             ("setting" if settings.get("engine_3d") in ("pixal3d", "trellis2") else "auto"),
             "size_m": to_num(RT.overrides.get("size_m", settings.get("size_m")), 1.0),
@@ -5502,8 +5600,8 @@ def finish_asset(settings, hw, aid, quiet=False):
         job = {"input": raw, "output": export + ".tmp.glb", "blend": os.path.join(adir, "work", f"{aid}.blend"),
                "previews_dir": os.path.join(adir, "previews") if settings.get("previews_3d") else "",
                "report": os.path.join(adir, "work", "blender-report.json"), "name": aid, "size_m": size_m,
-               "size_axis": settings.get("size_axis_3d"), "max_triangles": budget, "preview_px": 512, "samples": 24,
-               "drop_floaters": True, "device": "auto"}
+               "size_axis": spec.get("size_axis") or settings.get("size_axis_3d"), "max_triangles": budget, "preview_px": 512, "samples": 24,
+               "drop_floaters": True, "floater_ratio": to_num(spec.get("floater_ratio"), 0.005), "device": "auto"}
         rep, why = run_blender(exe, job, os.path.join(adir, "work", "blender.log"))
         qa["blender"] = rep or {"errors": [why]}
         if rep and os.path.isfile(job["output"]) and os.path.getsize(job["output"]) > 100:
@@ -5533,7 +5631,7 @@ def finish_asset(settings, hw, aid, quiet=False):
     if want_tex and tex_max > want_tex:
         qa["warnings"].append(f"textures are {tex_max} px, larger than the {want_tex} px asked for")
     if blend_ok and ex.get("size_m"):
-        got = ex["size_m"][1] if settings.get("size_axis_3d") == "height" else max(ex["size_m"])
+        got = ex["size_m"][1] if (spec.get("size_axis") or settings.get("size_axis_3d")) == "height" else max(ex["size_m"])
         if size_m and abs(got - size_m) > size_m * 0.02:
             qa["warnings"].append(f"size {got:.3f} m instead of {size_m:g} m")
         if abs(ex.get("min_y", 0)) > 0.005:
@@ -8055,7 +8153,8 @@ Menu
 Command line
   ./misa.sh <number>                 open that menu item
   ./misa.sh --make3d PICTURE [--name NAME] [--seed N] [--res 512|1024|1536] [--faces N] [--texture-size N]
-                     [--no-texture] [--size-m METRES] [--engine3d pixal3d|trellis2] [--send]
+                     [--no-texture] [--size-m METRES] [--engine3d pixal3d|trellis2]
+                     [--kind auto|character|object] [--send]
                                      picture (or a turnaround sheet) -> assets/<name>_001/exports/<name>_001.glb
   ./misa.sh --prompt3d "a wooden treasure chest" [--count N] [--seed N] [...]   prompt -> pictures -> 3D (needs a picture model)
   ./misa.sh --make3d NAME.zip | FOLDER | NAME_front.png      views named NAME_front/_left/_back/_right.png together
@@ -8162,7 +8261,7 @@ SETTING_ROWS = [  # (label, key, advanced)
     ("Tiled decode", "vae_tiled", False), ("Open finished pictures", "open_images", False),
     ("Automatic ComfyUI updates", "auto_update", False), ("Misa self-update check", "misa_update", False),
     ("Offline mode", "offline", False), ("Load custom nodes", "custom_nodes", False),
-    ("3D: TRELLIS.2 file", "model_3d", True), ("3D: engine", "engine_3d", True), ("Blender program", "blender", True), ("Godot program", "godot", True),
+    ("3D: TRELLIS.2 file", "model_3d", True), ("3D: engine", "engine_3d", True), ("3D: kind of asset", "kind_3d", True), ("Blender program", "blender", True), ("Godot program", "godot", True),
     ("AMD hipBLASLt", "hipblaslt", True), ("Misa update source", "misa_origin", True),
     ("Attention", "attention", True), ("VAE precision", "vae_precision", True), ("Reserve graphics memory (GB)", "reserve_vram_gb", True),
     ("Text encoders (override)", "text_encoders", True), ("VAE file (override)", "vae_file", True),
@@ -8623,7 +8722,7 @@ def acquire_instance_lock():
 
 
 FLAGS_WITH_VALUE = ("--generate", "--workflow", "--seed", "--count", "--steps", "--size", "--neg", "--model", "--out",
-                    "--selftest", "--rollback", "--init", "--denoise", "--make3d", "--prompt3d", "--name", "--res", "--engine3d",
+                    "--selftest", "--rollback", "--init", "--denoise", "--make3d", "--prompt3d", "--name", "--res", "--engine3d", "--kind",
                     "--faces", "--texture-size", "--size-m", "--send", "--godot-project", "--recheck")
 KNOWN_FLAGS = FLAGS_WITH_VALUE + ("--help", "-h", "--version", "--picture-prompt", "--report", "--status", "--scan", "--yes", "-y", "--json", "--upscale",
                                   "--update", "--gpu-check", "--uninstall", "--no-texture", "--install-tools")
@@ -8776,6 +8875,10 @@ def cli_3d(settings, hw, cli):
             if v["--engine3d"] not in SETTING_CHOICES["engine_3d"][1:]:
                 raise ValueError("--engine3d must be pixal3d or trellis2")
             ov["engine_3d"] = v["--engine3d"]
+        if "--kind" in v:
+            if v["--kind"] not in SETTING_CHOICES["kind_3d"]:
+                raise ValueError("--kind must be auto, character or object")
+            ov["kind_3d"] = v["--kind"]
         if "--res" in v:
             if v["--res"] not in SETTING_CHOICES["res3d"][1:]:
                 raise ValueError("--res must be 512, 1024, 1536 or 2048")

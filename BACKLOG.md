@@ -9,9 +9,9 @@ Ordered by value. The top unblocked item is worked on next. 0.1 details: `DONE_C
 1. Face paint-back in Blender after Pixal3D: project the (upscaled) picture onto front-facing, unoccluded surface
    with Pixal3D's own camera (MoGe FOV, pad 1.1), keep the outline fit as a check, before/after face crop in QA.
    Prototype on TRELLIS.2 output worked where geometry lined up (eyes, mouth), ghosted where the head was 11 % off.
-2. Character preset (standing figure detected; = the review's MISA-007 cleanup profiles per asset type, with the
-   pivot per type and thin-part protection): 60,000 triangles, remesh 1024, size = height, upscale small
-   pictures to 1024+ px (Real-ESRGAN starter) before 3D.
+2. Character preset: DONE in 0.1.2 (60,000 triangles, remesh 1024, 1.8 m by height, thin parts kept). Still open:
+   upscale small pictures to 1024+ px (Real-ESRGAN starter) before 3D; more profiles (weapon: pivot at the grip,
+   wall-mounted: pivot at the back) from the review's MISA-007.
 3. UltraTex (native, FLUX.2 Klein 9B, 13 GB, FLUX non-commercial licence) as an optional "repaint texture" for a
    finished asset (menu 6).
 4. Remesh 1024-1536 for characters (fused fingers at 768: QtMeshEditor PR 1134), measured on the owner's card.

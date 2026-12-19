@@ -151,3 +151,13 @@ Also this round: the owner's menu 7 -> 1 `ResolutionImpossible` (one-card ROCm m
 Proof: `python3 tests/run_tests.py misa.py` all pass (266: test_review011.py 13, test_3d.py +3); real Blender 5.3.1 +
 Godot 4.8 `tests/real/run_postprocess.py` -> QA PASS, `exit_codes {import: 0, check: 0}`, `export_sha256` set,
 `qa_state` ok; `tests/real/validate_graphs.py` against the real ComfyUI 0.49.3 -> bad 0.
+
+## Round 9 (2026-12-19, owner: "keep working" - backlog Now #2, the character preset)
+1. FIGURES_SCRIPT returns each figure's shape; `looks_like_character` (aspect 1.4-5, legs or a head over a neck).
+2. `asset_kind`: `--kind` / setting `kind_3d` first, else the look; the menu asks (default yes), the CLI says it.
+3. `character_preset`: 60,000 triangles, height axis, 1.8 m, only for values at their defaults; remesh 1024 at
+   resolution 1024+; Blender keeps parts down to 0.05 % of the main part. Per asset only; recorded in spec.json.
+Proof: `test_character.py` (6) and the real-process flow in `test_3d.py` (character -> 60,000 / height / 1.8 m /
+remesh 1024; crate -> object, 20,000, 768; `--kind object --faces 25000` wins); full suite 273 pass; real Blender
+5.3.1 + Godot 4.8 `finish_asset` with the character spec: 1.80 m tall, 29 parts, 0 dropped, QA pass;
+`tests/real/validate_graphs.py` with the new 1024/1536 character graphs: bad 0.

@@ -24,6 +24,7 @@ ignored on purpose), `logs/misa-selftest-*.txt`. Menu 10 (Status) lists what is 
 | "Adjusted for 3D on this PC: 3D: engine = trellis2" | the INT8 Pixal3D weights do not run on this card | nothing: Misa switched to TRELLIS.2 full precision; or download Pixal3D's bf16 file by hand |
 | A turnaround sheet's side view lands on the wrong side | Misa reads the side from where the feet point (toes forward); a sheet without visible feet can fool it | give the views as a sheet with feet in view, or crop the front view |
 | Face or fingers blurry on a character | TRELLIS.2's texture comes from its voxels: a face 50 px tall in the picture stays a smudge | a bigger front picture (subject 1000 px or more tall, face large), `--faces 60000`, *3D: resolution* 1536; Pixal3D (menu 5) |
+| A character came out 1.8 m tall / with 60,000 triangles, or an object was treated as a character | the character preset (a standing figure is detected by its legs or a head over a neck) | `--kind object` or `--kind character`, or set *3D: kind of asset*; your own triangle budget and size always win |
 | Thin parts (sword blades, chair legs) are missing | the triangle budget or resolution is too low for them | raise *3D: triangle budget*; *3D: resolution* 1536 on a 24 GB card |
 | Blender previews render on the CPU on AMD | Blender's HIP needs AMD's HIP runtime on the system | optional; previews are small. Misa never installs it |
 | "git is needed" | no git on the PC | install git (`sudo pacman -S git` / `sudo apt install git`) |

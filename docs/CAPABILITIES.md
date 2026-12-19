@@ -1,6 +1,6 @@
 # Misa: capabilities and technical details
 
-Misa 0.1.1 as of 2026-12-19. Misa is a portable, offline-first local AI that turns pictures,
+Misa 0.1.2 as of 2026-12-19. Misa is a portable, offline-first local AI that turns pictures,
 view sets or prompts into game-ready 3D models (GLB) for Godot. It runs on your own graphics card.
 
 ## At a glance
@@ -71,6 +71,10 @@ Every automatic change is printed, saved, listed in Status (menu 10) and can be 
 - **Textures:** 2048 px (1024 below 10 GB or on the CPU), PBR plus normal and AO maps.
 - **Triangle budget:** 20,000 by default. Props take 5,000-20,000, hero objects up to 50,000, characters 40,000-60,000 (`--faces`).
 - **Engine:** auto picks Pixal3D when its files are present, otherwise TRELLIS.2. `--engine3d` overrides it.
+- **Character preset (0.1.2):** a standing figure (legs, or a head over a neck; taller than wide) gets 60,000
+  triangles, a 1024 remesh (at resolution 1024 and up), 1.8 m by height and a gentler clean-up that keeps thin
+  parts. Only values still at their defaults change; the menu asks first; `--kind character|object` or the
+  *3D: kind of asset* setting decides instead of the look. Recorded per asset in `spec.json` (`kind`).
 
 ## Models
 | Set (menu 5) | Files | Size |
@@ -104,7 +108,7 @@ Every automatic change is printed, saved, listed in Status (menu 10) and can be 
 ```
 ./misa.sh --make3d PICTURE|SHEET|NAME.zip|FOLDER|NAME_front.png [--name NAME] [--seed N]
           [--res 512|1024|1536|2048] [--faces N] [--texture-size 512|1024|2048|4096] [--no-texture]
-          [--size-m METRES] [--engine3d pixal3d|trellis2] [--send] [--godot-project PATH]
+          [--size-m METRES] [--engine3d pixal3d|trellis2] [--kind auto|character|object] [--send] [--godot-project PATH]
 ./misa.sh --prompt3d "a wooden treasure chest" [--count N] [...]   prompt -> pictures -> you pick -> 3D
 ./misa.sh --send [ASSET] [--godot-project PATH]   ./misa.sh --recheck ASSET   ./misa.sh --install-tools
 ./misa.sh --picture-prompt     the prompt for image AIs (also docs/PICTURE-PROMPT.md)
@@ -148,7 +152,7 @@ Every automatic change is printed, saved, listed in Status (menu 10) and can be 
 
 ## Verification status
 - **Tested here** (CPU-only Linux):
-  - 266 automated tests pass, including real Misa processes against a fake ComfyUI, Blender and Godot.
+  - 273 automated tests pass, including real Misa processes against a fake ComfyUI, Blender and Godot.
   - The real ComfyUI 0.49.3 accepts all 22 3D graph variants (16 TRELLIS.2, 6 Pixal3D).
   - The real mesh chain, Blender 5.3.1 and Godot 4.8 gave a QA pass.
   - A real one-card ROCm install worked.
