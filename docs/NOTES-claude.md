@@ -1,0 +1,83 @@
+# Notes (decisions, verification, open items)
+
+## Misa decisions (2026-12-19)
+- **Misa = Aria 1.1.0 + a 3D layer.** The owner asked for a 3D game-asset tool like Nana/Airi/Aria. Misa was started
+  as a renamed copy of `aria.py` (the way Nana started from Airi), so the ComfyUI engine, ROCm PyTorch choice,
+  planner, Tune, tested updates and rollback come proven. Everything below "Decisions" up to the 3D part is Aria's,
+  kept because it still describes the engine. Aria's history: its `REVIEW_LOG.md` and `docs/WORKLOG-claude.md`.
+- **Reference PC is AMD** (RX 7900 XTX 24 GB, Ryzen 9 5950X, 128 GB, CachyOS), from the Airi/Aria docs. Microsoft's
+  official TRELLIS.2 setup builds CUDA-only extensions (flash-attn, nvdiffrast, CuMesh, O-Voxel, FlexGEMM), so it is
+  not used. **TRELLIS.2 runs as ComfyUI's native nodes (ComfyUI 0.34.0+)**, which Comfy says need no compiled CUDA
+  extensions (post-processing rewritten in PyTorch/SciPy). Community reports show TRELLIS.2 in ComfyUI working on a
+  7900 XTX (custom-node route; `TORCH_BLAS_PREFER_HIPBLASLT=0`, SDPA attention). Native nodes on ROCm: unverified.
+- **Second 3D model:** Hunyuan3D 2.1 (AMD documents a ComfyUI template on ROCm). After 0.1.
+- **Engine target: Godot only, GLB only.** The owner uses the latest Godot (4.8, released 2026-12-10). Personal use.
+- **Self-contained like Aria (owner, 2026-12-19).** Misa downloads its own portable Blender (official linux-x64
+  tar.xz + its published SHA256) and portable Godot (official GitHub release zip + SHA512-SUMS.txt) into `bin/`.
+  No system install is needed or touched.
+- **Cloud LLM layer comes later** (0.3): a Claude/OpenAI tool loop or MCP server over Misa's CLI. 0.1 is local only.
+- Planning document: "Misa: what to reuse from Nana, Airi and Aria" (Claude Doc in the owner's project).
+
+## Decisions (inherited from Aria)
+- **Same shape as Airi.** One stdlib file, numbered menu, planner + Tune, tested updates with rollback, versions/ for
+  self-rollback, read-only modes, ownership rules. The owner already knows how to use Airi; Misa should feel the same.
+- **ComfyUI from release tags with git**, updated in place (`fetch tag` + `checkout`), so custom nodes survive and the
+  previous commit stays available for rollback. Release tags are read with `git ls-remote` (no GitHub API, no rate limit).
+- **PyTorch per backend from PyTorch's own indexes** (CUDA cu130 first, ROCm 10.0 then 7.14 first, XPU, CPU), newest first with
+  fallbacks, because names change over time. `MISA_TORCH_INDEX` overrides it (`pypi` = the plain PyPI wheels).
+- **Python for ComfyUI:** the system Python (3.10+) in a venv when there is one, else a portable python-build-standalone
+  3.12 (SHA256 from its release's SHA256SUMS). Packages are cached in `bin/pip-cache`.
+- **The model file decides the recipe.** The header (tensor names and shapes) tells the family and whether the file is
+  an all-in-one checkpoint or diffusion-only; text encoders and VAEs are found by their shapes, not names.
+- **Few launch flags.** ComfyUI's README says the commonly recommended performance flags usually make things worse and
+  current ComfyUI manages memory dynamically. The planner only adds `--cpu`, `--lowvram`/`--novram` for small cards,
+  `--reserve-vram` on the card that drives the screen, and a preview method. fp8 weights are chosen per workflow
+  (UNETLoader `weight_dtype`), not globally.
+- **Self-adjusting = measured or observed, never guessed twice.** Out-of-memory and black pictures trigger one fix each,
+  saved per model; a fix that does not help is undone. Tune measures; an update is checked against Tune's number.
+- **Offline first:** `--offline` for ComfyUI, `HF_HUB_OFFLINE`/`TRANSFORMERS_OFFLINE`, telemetry off. Update checks run
+  at most once a day, in the background, with short timeouts; `auto_update=off` and `misa_update=off` stop them.
+- **Misa self-update from git only.** The repository is private, so a raw download would need a token; a git clone with
+  the owner's credentials works. The candidate is tested in a temp folder (compile, `--version`, its own test suite)
+  before `git merge --ff-only`; hand-edited files block the update instead of being overwritten.
+
+## What was verified, and how
+On a cloud Linux machine without a graphics card (4 cores, 16 GB RAM), with the real ComfyUI:
+- `--yes 7` installed ComfyUI v0.47.3 (git), a venv from the system Python 3.12, PyTorch (PyPI wheels: the PyTorch
+  index was not reachable from that machine, so `MISA_TORCH_INDEX=pypi` was used) and ComfyUI's packages.
+- A tiny SD 1.x-architecture checkpoint with random weights (recipe below) was recognised as SD 1.x; `--generate`
+  produced real PNGs through ComfyUI (about 5 s at 256x256, 4 steps, CPU).
+- The black-picture path ran for real (a broken VAE gave black pictures; Misa switched to fp32 and, when that did not
+  help, the later version undoes it).
+- `--workflow`, `--selftest quick/full`, `--selftest tune` (CPU: one layout) worked.
+- `--update` from v0.47.2 to v0.47.3 installed, tested (picture + speed check 103-110%) and kept the update; a forced test
+  failure rolled ComfyUI back to v0.47.2 and restored the pip packages.
+- Later rounds (see Aria's REVIEW_LOG.md), all against the real ComfyUI there: `--gpu-check` (tiny test model built in
+  ComfyUI's Python, timed render, log), a fresh first run with install (PyPI fallback found by itself), an install in a
+  folder named "Ária test 画像", the v0.47.2 -> v0.47.3 update pinned to its commit, picture to picture, an upscale
+  through ComfyUI's ESRGAN loader, a custom node asking for another PyTorch being refused, and 52 graph variants
+  accepted by ComfyUI's validator (`tests/real/validate_graphs.py`).
+- 148 automated tests pass (see DEVELOPING.md).
+
+Not verified (no graphics card or large models there; Hugging Face and download.pytorch.org were blocked):
+- Anything GPU-specific: ROCm/CUDA installs, `HSA_OVERRIDE_GFX_VERSION`, fp8 weights, Tune's GPU candidates, MemSampler
+  peaks, the reserve on a display card, the out-of-memory fallback against a real OOM.
+- The FLUX.1/FLUX.2/Chroma/Z-Image/Lumina 2/Qwen-Image/SD3 recipes with real weights (graphs follow ComfyUI's own node
+  definitions in v0.47.3 and its official example workflows; sampler defaults are from the model cards/templates).
+- Starter-model downloads and the portable-Python download.
+- First thing to do on the reference PC (RX 7900 XTX): `./misa.sh --gpu-check`, send the log, then Tune (menu 11).
+
+## Tiny test checkpoint (real ComfyUI, random weights)
+Built inside ComfyUI's own Python with ComfyUI's classes: `UNetModel` with `model_channels=320`, `channel_mult=[1]`,
+`num_res_blocks=[1]`, transformer depth 1, `context_dim=768` (ComfyUI derives everything else from the shapes and matches
+it to SD 1.5); a randomly initialised `CLIPTextModel` from `comfy/sd1_clip_config.json`; an `AutoencoderKL` with the
+standard SD ddconfig. All weights must be initialised explicitly (ComfyUI's ops skip init, leaving garbage that decodes to
+NaN = black). Keys are prefixed `model.diffusion_model.`, `cond_stage_model.transformer.`, `first_stage_model.`.
+Result: a 450 MB file that loads like an SD 1.5 checkpoint and makes flat-noise pictures.
+
+## Open items / ideas
+- Run the whole thing on the reference PC and calibrate: `act_gb_mp` per family, the 40% activation headroom, Tune's
+  candidate list on RDNA3, `TUNE_MIN_PSNR`.
+- Pictures in the terminal: progress comes from ComfyUI's log; a websocket client would give exact node progress.
+- img2img / inpainting / upscaling recipes in menu 1 (today: through the GUI or a saved workflow).
+- GGUF diffusion models are refused with a pointer to ComfyUI's native formats (ComfyUI's own recommendation).

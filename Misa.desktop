@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Misa
+Comment=Local AI 3D game assets (ComfyUI + TRELLIS.2 + Blender), offline and self-adjusting
+Exec=bash -c 'cd "$(dirname "%k")" && bash ./misa.sh'
+Terminal=true
+Categories=Graphics;

@@ -1,0 +1,35 @@
+# Troubleshooting
+
+Logs: `logs/comfyui.log` (ComfyUI itself), `logs/install.log` (git and pip), `logs/misa-debug.log` (things Misa
+ignored on purpose), `logs/misa-selftest-*.txt`. Menu 10 (Status) lists what is wrong and what to do; Manual Settings
+-> Diagnostic report writes `logs/misa-report.txt` (paths, user and host names removed) to share.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| "ComfyUI is not installed" | first start, or `bin/` was deleted | menu 7 (Update) or say yes on the first start |
+| "git is needed" | no git on the PC | install git (`sudo pacman -S git` / `sudo apt install git`) |
+| "PyTorch could not be installed" | no network, or no PyTorch build for this card/Python | check the network; Manual Settings -> Python for ComfyUI = portable; see `logs/install.log` |
+| "PyTorch does not see a graphics card" | driver missing, or the wrong PyTorch build (CUDA on AMD...) | install/repair the driver, then Manual Settings -> Repair engine |
+| "this PyTorch build has no code for this graphics card" (AMD) | the card's gfx target is not in the installed ROCm build | Misa sets `HSA_OVERRIDE_GFX_VERSION` by itself, only for cards the build lacks (e.g. RX 6700/6600 run as gfx1030); RDNA1 and older are not supported by current ROCm builds. Do not export your own override: the GPU check warns about one |
+| GPU check: "The amdgpu kernel driver is not loaded" / "/dev/kfd is missing" (AMD) | `nomodeset` or a blacklist on the kernel command line, or an old kernel | remove them, update the kernel and linux-firmware, reboot |
+| GPU check: "This user may not use the card (/dev/kfd or /dev/dri/renderD*)" (AMD) | your user is not in the `render`/`video` groups | `sudo usermod -aG render,video $USER`, log out and in |
+| GPU check: "does not see the card although the driver looks fine" (AMD) | kernel or linux-firmware too old for a new card (RX 9000) | update both, reboot, then Manual Settings -> Repair engine |
+| "the graphics card stopped with a fault" ("Memory access fault by GPU") | on AMD usually a self-set HSA override, an old kernel/firmware, or memory running out | run `./misa.sh --gpu-check`; remove your own `HSA_OVERRIDE_GFX_VERSION`; update kernel + linux-firmware; Tune (menu 11) finds safe sizes |
+| Ryzen laptop/desktop graphics (780M, 890M, 8060S) | the GPU shares system RAM | Misa counts the shared memory (BIOS carve-out + GTT) and plans like other shared-memory GPUs; a separate Radeon is always preferred |
+| "the graphics card ran out of memory" | picture too big, model too big | Misa retries by itself (tiled decode, fp8 weights, low-memory mode, smaller picture) and remembers what worked; run Tune; close other programs that use the card |
+| Black pictures | half-precision VAE on some cards | Misa switches to a full-precision VAE by itself; if it says that did not help, the model file or prompt is the problem |
+| "Port 8188 is used by another program" | a ComfyUI you started yourself, or another app | Misa uses the next free port this time; or change Manual Settings -> Port (advanced) |
+| "the model file is damaged" / "cut short" | download or copy not finished | download/copy it again; menu 5 -> Check shows every file |
+| "the download stopped at ... run it again to continue" | the connection broke | run the same download again: it continues from the `.part` file instead of starting over |
+| Download fails with HTTP 401/403 | a gated model (licence to accept on Hugging Face) | accept the licence on the model's page, make a read token, start Misa with `HF_TOKEN=<token> ./misa.sh` |
+| "The internet connection failed ... the install continues where it stopped" | the connection (or a proxy) broke during the first install | run `./misa.sh` again when online; ComfyUI is not downloaded again (`bin/.install-incomplete` marks the unfinished install) |
+| "the disk is full" | a download or copy ran out of space | the unfinished file is removed at once; free space (Manual Settings -> Free disk space) and try again |
+| "Misa ... hit an unexpected error (a bug)" (exit code 70) | a bug in Misa | send the text above it and `logs/misa-debug.log`; if it started right after an Misa update, `./misa.sh --rollback` |
+| "not enough free disk space for the engine" | a first install needs ~12 GB (NVIDIA) / ~25 GB (AMD ROCm) | free space or move the Misa folder to a bigger drive |
+| "also needs ... text encoder" | a diffusion-only model without its companions | put the listed files into `models/text_encoders/` and `models/vae/` (menu 5 can download the usual ones) |
+| "ComfyUI does not understand one of its start options" | an old ComfyUI, or Extra ComfyUI options | Misa leaves the unknown option out and retries; update ComfyUI (menu 7) |
+| "a Python package ComfyUI needs is missing" | an update or a custom node needs a package | Misa repairs once by itself; else Manual Settings -> Repair engine, or switch the custom node off (menu 6) |
+| "a program could not be started (noexec ...)" | the drive is mounted `noexec`, or permissions | remount without `noexec`, or move the folder |
+| Engine stopped working after moving the folder to another PC | the Python environment was made for the other system | Misa notices at start and offers Repair (the pip cache makes it quick) |
+| An update made things worse | | it should have been rolled back automatically; if not, `cd bin/ComfyUI && git checkout <old tag>` then Repair engine; for Misa itself `./misa.sh --rollback` |
+| "Misa is already open for this folder" | another Misa window or a running job | close it; `--status` and `--report` work alongside |

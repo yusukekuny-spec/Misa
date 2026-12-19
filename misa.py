@@ -1,0 +1,6164 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Misa - a portable, self-adjusting local AI for making 3D game assets (based on Aria 1.1.0).
+
+Runs ComfyUI (https://github.com/Comfy-Org/ComfyUI) behind one numbered menu.
+
+* Everything lives next to this file, so the whole folder can sit on an
+  external drive and move between PCs.
+* On every start Misa reads the hardware it is running on (CPU, RAM, GPU/VRAM)
+  and the model's own file header, and plans how ComfyUI should run: launch
+  options, weight precision, resolution, steps, tiled decoding.
+* It installs and updates ComfyUI and PyTorch, checks every update with a real
+  test, rolls back when the test fails, and keeps its own earlier versions.
+* Pure Python 3.8+ standard library for Misa itself (ComfyUI gets its own
+  Python environment inside the folder).
+
+Usage:  python misa.py              -> interactive menu
+        python misa.py 1            -> jump straight to menu option 1
+        python misa.py --generate "a red fox in snow"
+        python misa.py --scan       -> print hardware + plan and exit
+"""
+
+import atexit
+import contextlib
+import errno
+import glob
+import hashlib
+import http.client
+import json
+import os
+import platform
+import random
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import signal
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import webbrowser
+import zipfile
+import zlib
+
+MISA_VERSION = "0.1.0"
+MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
+MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
+NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
+COMFY_REPO = "Comfy-Org/ComfyUI"
+COMFY_GIT = "https://github.com/Comfy-Org/ComfyUI.git"
+PY_STANDALONE_REPO = "astral-sh/python-build-standalone"
+ENGINE_PY = "3.12"                # Python series Misa installs for ComfyUI when it brings its own (ComfyUI: 3.12-3.14 recommended)
+MIN_ENGINE_PY = (3, 10)           # oldest Python ComfyUI still runs on
+TUNE_STEPS = 6                    # sampling steps per Tune measurement (short, but long enough to be steady)
+TUNE_TIE = 1.05                   # layouts within 5% of the fastest are a tie (run-to-run noise); the simpler one wins
+TUNE_MIN_PSNR = 26.0              # a faster layout must stay this close (dB) to the full-precision image to count
+BUILD_CHECK_MIN_RATIO = 0.85      # an engine update that is more than 15% slower than Tune measured is reported
+UPDATE_CHECK_EVERY_S = 20 * 3600  # automatic update checks: at most about once a day
+MIN_COMFY_BIREFNET = "0.48.0"     # first ComfyUI with native background removal (LoadBackgroundRemovalModel, BiRefNet)
+
+# --------------------------------------------------------------------------
+# Paths (all relative to this file -> portable)
+# --------------------------------------------------------------------------
+class Paths:
+    """Every folder and file Misa uses, derived from one root. Nothing else in the program builds a path from
+    __file__, so a test (or a second install) only has to call `reset(other_root)`."""
+
+    _DERIVED = {
+        "bin": lambda p: os.path.join(p.root, "bin"),
+        "comfy": lambda p: os.path.join(p.bin, "ComfyUI"),            # the engine (a git checkout of a release tag)
+        "venv": lambda p: os.path.join(p.bin, "venv"),               # engine Python environment (system Python case)
+        "pip_cache": lambda p: os.path.join(p.bin, "pip-cache"),     # wheels kept so a rebuild works mostly offline
+        "install_mark": lambda p: os.path.join(p.bin, ".install-incomplete"),  # a first install that did not finish
+        "runtime": lambda p: os.path.join(p.root, "runtime"),
+        "py_portable": lambda p: os.path.join(p.runtime, "python"),  # Misa's own portable Python (optional)
+        "models": lambda p: os.path.join(p.root, "models"),          # ComfyUI layout: checkpoints/, loras/, vae/ ...
+        "outputs": lambda p: os.path.join(p.root, "outputs"),
+        "inputs": lambda p: os.path.join(p.root, "inputs"),
+        "workflows": lambda p: os.path.join(p.root, "workflows"),    # your own API-format workflows
+        "conf": lambda p: os.path.join(p.root, "config"),
+        "data": lambda p: os.path.join(p.root, "data"),
+        "user_dir": lambda p: os.path.join(p.data, "comfy-user"),    # ComfyUI's user folder (GUI settings, saved workflows)
+        "temp_dir": lambda p: os.path.join(p.data, "comfy-temp"),
+        "custom_nodes": lambda p: os.path.join(p.comfy, "custom_nodes"),
+        "nodes_off": lambda p: os.path.join(p.data, "custom_nodes.disabled"),
+        "logs": lambda p: os.path.join(p.root, "logs"),
+        "settings_f": lambda p: os.path.join(p.conf, "settings.json"),
+        "profiles_f": lambda p: os.path.join(p.conf, "profiles.json"),
+        "hw_f": lambda p: os.path.join(p.conf, "hardware.json"),
+        "state_f": lambda p: os.path.join(p.conf, "state.json"),
+        "server_log": lambda p: os.path.join(p.logs, "comfyui.log"),
+        "install_log": lambda p: os.path.join(p.logs, "install.log"),
+        "versions": lambda p: os.path.join(p.root, "versions"),      # snapshots of misa.py for rollback
+        "perf_f": lambda p: os.path.join(p.data, "perf.json"),
+        "history_f": lambda p: os.path.join(p.data, "history.jsonl"),
+    }
+
+    def __init__(self, root):
+        self.reset(root)
+
+    def reset(self, root):
+        self.__dict__.clear()
+        self.root = os.path.abspath(root)
+
+    def __getattr__(self, name):
+        try:
+            return Paths._DERIVED[name](self)
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+PATHS = Paths(os.path.dirname(os.path.abspath(__file__)))
+KEEP_VERSIONS = 2
+
+MODEL_DIRS = ("checkpoints", "diffusion_models", "unet", "text_encoders", "clip", "vae", "loras", "upscale_models",
+              "embeddings", "controlnet", "clip_vision", "background_removal")
+
+
+class Runtime:
+    """Everything that changes while Misa runs, in one place (instead of module globals)."""
+    def __init__(self):
+        self.server_proc = None      # Popen of the ComfyUI server Misa started in this process
+        self.model_cache = {}        # model path -> parsed header facts
+        self.sandbox = {}            # which OS sandbox works on this machine
+        self.lock = None             # open handle that holds the single-instance lock
+        self.noninteractive = False  # --yes: answer every question with its default
+        self.keep_server_on_exit = False
+        self.read_only = False       # --status / --report / --scan: look, do not write
+        self.json_out = None
+        self.engine_help = None      # text of `main.py --help` (which options this ComfyUI understands)
+        self.update_note = ""        # set by the automatic update check, shown in the header
+        self.overrides = {}          # this run only (command-line --steps / --size): never saved
+        self.exit_code = 0           # a direct command (./misa.sh --yes 7) that failed ends with 1
+
+
+RT = Runtime()
+
+IS_WIN = os.name == "nt"
+IS_MAC = sys.platform == "darwin"
+EXE = ".exe" if IS_WIN else ""
+SERVER_MARK = "--misa-owned"   # not a ComfyUI option: Misa passes it through MISA_OWNER env instead (see build_server_cmd)
+
+DEFAULT_SETTINGS = {
+    "backend": "auto",            # auto | cuda | rocm | xpu | mps | cpu   (which PyTorch build ComfyUI runs on)
+    "model": "",                  # path under models/ (checkpoint or diffusion model)
+    "host": "127.0.0.1",
+    "port": 8188,
+    "vram_mode": "auto",          # auto | normal | high | low | no | gpu_only | cpu
+    "weights": "auto",            # auto | default | fp8_e4m3fn | fp8_e4m3fn_fast | fp8_e5m2  (diffusion-model precision)
+    "attention": "auto",          # auto | pytorch | split | quad | sage | flash
+    "vae_precision": "auto",      # auto | fp16 | bf16 | fp32
+    "vae_tiled": "auto",          # auto | on | off
+    "reserve_vram_gb": "auto",    # auto | number
+    "width": "auto",              # auto | number
+    "height": "auto",
+    "steps": "auto",
+    "cfg": "auto",
+    "sampler": "auto",            # auto | any ComfyUI sampler name
+    "scheduler": "auto",
+    "batch": 1,
+    "negative": "",               # default negative prompt (models that use one)
+    "lora": "",                   # optional LoRA file under models/loras
+    "lora_strength": "1.0",
+    "text_encoders": "",          # comma-separated override for diffusion-only models (blank = Misa finds them)
+    "vae_file": "",               # override VAE (blank = the checkpoint's own, or found by Misa)
+    "extra_comfy_args": "",
+    "preview": "auto",            # auto | none | latent2rgb | taesd
+    "offline": True,              # ComfyUI --offline + no Hugging Face/telemetry calls
+    "manager": False,             # ComfyUI-Manager (--enable-manager), needs network to be useful
+    "custom_nodes": True,         # load custom_nodes/ (off = --disable-all-custom-nodes)
+    "open_images": True,          # open a finished image in the system viewer (terminal generate)
+    "auto_update": "notify",      # off | notify | apply   (ComfyUI updates; apply = install + test + roll back on failure)
+    "misa_update": "notify",      # off | notify          (Misa's own updates, from its git origin)
+    "python": "auto",             # auto | portable | system: which Python runs ComfyUI
+    "torch_channel": "stable",    # stable | nightly
+    "show_advanced": False,
+    "wizard_fp": "",
+    "keep_server": "auto",        # auto | keep | stop: what happens to ComfyUI when the GUI (menu 2) closes
+    "date_folders": True,         # pictures go into outputs/<yyyy-mm-dd>/ (off = straight into outputs/)
+}
+
+SETTING_CHOICES = {
+    "backend": ("auto", "cuda", "rocm", "xpu", "mps", "cpu"),
+    "vram_mode": ("auto", "normal", "high", "low", "no", "gpu_only", "cpu"),
+    "weights": ("auto", "default", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2"),
+    "attention": ("auto", "pytorch", "split", "quad", "sage", "flash"),
+    "vae_precision": ("auto", "fp16", "bf16", "fp32"),
+    "vae_tiled": ("auto", "on", "off"),
+    "preview": ("auto", "none", "latent2rgb", "taesd"),
+    "auto_update": ("off", "notify", "apply"),
+    "misa_update": ("off", "notify"),
+    "python": ("auto", "portable", "system"),
+    "torch_channel": ("stable", "nightly"),
+    "keep_server": ("auto", "keep", "stop"),
+}
+SETTING_AUTO_OR_NUMBER = frozenset({"reserve_vram_gb", "width", "height", "steps", "cfg"})
+SETTING_PORTS = frozenset({"port"})
+
+
+def setting_problem(key, value):
+    """None if `value` is acceptable for the setting, else a short reason (a hand-edit falls back to the default)."""
+    default = DEFAULT_SETTINGS[key]
+    if isinstance(default, bool):
+        return None if isinstance(value, bool) else "must be true or false"
+    if key in SETTING_PORTS:
+        ok_ = isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535
+        return None if ok_ else "must be a port number 1-65535"
+    if key == "batch":
+        ok_ = isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 16
+        return None if ok_ else "must be a whole number 1-16"
+    if isinstance(default, int):
+        return None if isinstance(value, int) and not isinstance(value, bool) else "must be a whole number"
+    if key in SETTING_CHOICES:
+        return None if value in SETTING_CHOICES[key] else "must be one of " + ", ".join(SETTING_CHOICES[key])
+    if key in SETTING_AUTO_OR_NUMBER:
+        if value == "auto":
+            return None
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 100000:
+            return None
+        return None if isinstance(value, str) and re.fullmatch(r"[0-9]+(\.[0-9]+)?", value.strip()) else \
+            "must be 'auto' or a number"
+    if key == "lora_strength":
+        return None if isinstance(value, str) and re.fullmatch(r"-?[0-9]+(\.[0-9]+)?", value.strip()) else "must be a number"
+    if key in ("sampler", "scheduler"):
+        return None if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_]+", value) else "must be a name"
+    if key == "host":
+        ok_ = isinstance(value, str) and (re.fullmatch(r"[A-Za-z0-9.-]{1,253}", value) or re.fullmatch(r"[0-9A-Fa-f:]{2,39}", value))
+        return None if ok_ else "must be an address such as 127.0.0.1, 0.0.0.0 or localhost"
+    return None if isinstance(value, str) else "must be text"
+
+
+class Settings(dict):
+    """The user's settings. A dict, but strict about its keys: a name that is not in DEFAULT_SETTINGS raises
+    KeyError at once, so a typo cannot silently turn into None/auto."""
+
+    def __init__(self, data=None):
+        super().__init__(DEFAULT_SETTINGS)
+        self.problems = []
+        for k, v in (data or {}).items():
+            if k not in DEFAULT_SETTINGS:
+                self.problems.append(f"{k}: unknown setting, ignored")
+                continue
+            why = setting_problem(k, v)
+            if why:
+                self.problems.append(f"{k}={v!r}: {why}; using the default")
+            else:
+                dict.__setitem__(self, k, v)
+
+    def __setitem__(self, key, value):
+        if key not in DEFAULT_SETTINGS:
+            raise KeyError(f"unknown setting {key!r}")
+        super().__setitem__(key, value)
+
+    def get(self, key, default=None):
+        if key not in DEFAULT_SETTINGS:
+            raise KeyError(f"unknown setting {key!r}")
+        return super().get(key, default)
+
+    def update(self, *a, **k):
+        for key, value in dict(*a, **k).items():
+            self[key] = value
+
+
+# --------------------------------------------------------------------------
+# Small UI helpers
+# --------------------------------------------------------------------------
+C = {"r": "\033[0m", "b": "\033[1m", "dim": "\033[2m", "red": "\033[31m",
+     "grn": "\033[32m", "yel": "\033[33m", "cyn": "\033[36m", "mag": "\033[35m"}
+
+
+def _color_on():
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
+
+
+_ANSI_COLOUR = re.compile(r"\x1b\[[0-9;]*m")
+_SGR_ONLY = re.compile(r"\x1b\[[0-9;]*m|[\x00-\x08\x0b-\x1f\x7f-\x9f]|\x1b")
+
+
+def clean_text(text):
+    """Remove terminal control sequences from text that came from outside (file names, logs, release notes).
+    Colour codes are kept; cursor moves, screen clears, window titles and the like are dropped."""
+    text = str(text)
+    if "\x1b" not in text and not any(ord(ch) < 32 and ch not in "\n\t" or 0x7f <= ord(ch) <= 0x9f for ch in text):
+        return text
+    text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?", "", text)
+    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-ln-z@`]", "", text)                 # cursor moves, clears (not colours)
+    return _SGR_ONLY.sub(lambda m: m.group(0) if m.group(0).startswith("\x1b[") else "", text)
+
+
+def c(text, *styles):
+    plain = clean_text(text)
+    if not _color_on():
+        return _ANSI_COLOUR.sub("", plain)
+    return "".join(C[s] for s in styles) + plain + C["r"]
+
+
+def is_uint(text):
+    """True for plain ASCII digits only ('²' passes str.isdigit() but crashes int())."""
+    return isinstance(text, str) and text.isascii() and text.isdigit() and len(text) <= 15
+
+
+def _say(sym, col):
+    return lambda msg: print(c(f"  {sym} ", col) + clean_text(msg))
+
+
+info, ok, warn, err = _say("»", "cyn"), _say("✔", "grn"), _say("!", "yel"), _say("✘", "red")
+
+
+def dbg(what, exc=None):
+    """Record an error that Misa decided to ignore (logs/misa-debug.log, capped at 200 KB)."""
+    if os.environ.get("MISA_NO_DEBUG_LOG"):
+        return
+    try:
+        import traceback
+        p = os.path.join(PATHS.logs, "misa-debug.log")
+        os.makedirs(PATHS.logs, exist_ok=True)
+        if os.path.exists(p) and os.path.getsize(p) > 200_000:
+            os.replace(p, p + ".1")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {what}\n")
+            if exc is not None:
+                f.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)[-3:]))
+    except Exception:       # the logger itself must never be the thing that fails
+        pass
+
+
+def ask(prompt, default=None):
+    if RT.noninteractive:
+        return "" if default is None else str(default)
+    suffix = f" [{default}]" if default not in (None, "") else ""
+    try:
+        val = input(c("  ? ", "mag") + prompt + suffix + ": ").replace("\x00", "").strip()
+    except EOFError:
+        print()
+        raise SystemExit(0) from None
+    return val if val else ("" if default is None else str(default))
+
+
+def yes(prompt, default=True):
+    v = ask(f"{prompt} ({'Y/n' if default else 'y/N'})").lower()
+    return default if not v else v.startswith("y")
+
+
+def pause():
+    if RT.noninteractive:
+        return
+    with contextlib.suppress(EOFError):
+        input(c("\n  Press Enter to return to the menu...", "dim"))
+
+
+def clear():
+    if sys.stdout.isatty() and not RT.noninteractive:
+        sys.stdout.write("\033[2J\033[3J\033[H")
+        sys.stdout.flush()
+
+
+def human_mb(mb):
+    if mb is None:
+        return "?"
+    return f"{mb / 1024:.1f} GiB" if mb >= 1024 else f"{int(mb)} MiB"
+
+
+def run_quiet(cmd, timeout=20, env=None, cwd=None):
+    """Run a command, return combined stdout+stderr ('' on any failure)."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd, errors="replace")
+        return (p.stdout or "") + (p.stderr or "")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+
+
+def read_small(path, default=""):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def rel_to_root(path):
+    """Store paths relative to Misa's folder when possible (drive letters and mount points change)."""
+    ap = os.path.abspath(path)
+    try:
+        if os.path.commonpath([ap, PATHS.root]) == PATHS.root:
+            return os.path.relpath(ap, PATHS.root)
+    except ValueError:
+        pass
+    return ap
+
+
+def abs_from_root(path):
+    return path if os.path.isabs(path) else os.path.join(PATHS.root, path)
+
+
+def to_num(value, default, kind=float):
+    """'auto'/bad text -> default; numbers and numeric strings -> kind(value)."""
+    try:
+        if value in (None, "", "auto"):
+            return default
+        return kind(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def load_json(path, default):
+    """Read a JSON file; a missing file gives the default, a damaged one is kept aside (*.corrupt-<time>)."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(default, (dict, list)) and not isinstance(data, type(default)):
+            raise ValueError("wrong kind of JSON: expected " + type(default).__name__)
+        return data
+    except FileNotFoundError:
+        return default
+    except ValueError:
+        if RT.read_only:
+            return default
+        try:
+            bad = f"{path}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}"
+            os.replace(path, bad)
+            warn(f"{os.path.basename(path)} was damaged. A copy was kept as {os.path.basename(bad)}; using defaults.")
+        except OSError:
+            pass
+        return default
+    except OSError:
+        return default
+
+
+def save_json(path, data):
+    """Write atomically (temp file, fsync, rename). A full or read-only disk is reported in plain words. True = saved."""
+    if RT.read_only:
+        return False
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return True
+    except OSError as e:
+        err(f"Could not save {os.path.basename(path)}: {e.strerror or e}. Is the disk full or read-only?")
+        dbg("save_json " + path, e)
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        return False
+
+
+def ensure_dirs():
+    for d in (PATHS.bin, PATHS.models, PATHS.outputs, PATHS.inputs, PATHS.workflows, PATHS.conf, PATHS.data,
+              PATHS.logs):
+        os.makedirs(d, exist_ok=True)
+    for sub in MODEL_DIRS:
+        os.makedirs(os.path.join(PATHS.models, sub), exist_ok=True)
+
+
+def load_settings():
+    raw = load_json(PATHS.settings_f, {})
+    s = Settings(raw if isinstance(raw, dict) else {})
+    for p in s.problems:
+        dbg("settings.json: " + p)
+    return s
+
+
+def save_settings(s):
+    save_json(PATHS.settings_f, s)
+
+
+def load_state():
+    st = load_json(PATHS.state_f, {})
+    for k in ("server", "engine", "torch", "updates"):
+        if k in st and not isinstance(st[k], dict):
+            st.pop(k)
+    return st
+
+
+def save_state(st):
+    save_json(PATHS.state_f, st)
+
+
+# Settings that belong to ONE model on ONE machine (what Tune measures). They are kept per model in
+# config/profiles.json and swapped when the model changes, so a layout tuned for one model never leaks to another.
+PROFILE_KEYS = ("vram_mode", "weights", "attention", "vae_precision", "vae_tiled", "width", "height", "steps", "cfg",
+                "sampler", "scheduler", "text_encoders", "vae_file", "extra_comfy_args")
+
+
+def model_key(model):
+    return os.path.basename(str(model or "").replace("\\", "/"))
+
+
+def load_profiles():
+    raw = load_json(PATHS.profiles_f, {})
+    return {k: v for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
+
+
+def remember_profile(settings, tuned=None, meta=None, fix=None):
+    key = model_key(settings.get("model"))
+    if not key:
+        return
+    profiles = load_profiles()
+    p = profiles.get(key, {})
+    p["settings"] = {k: settings.get(k) for k in PROFILE_KEYS}
+    if tuned is not None:
+        p["tuned_values"] = {k: v for k, v in tuned.items() if k in PROFILE_KEYS}
+        p["tuned_meta"] = dict(meta or {})
+        p.pop("auto_fixes", None)                # Tune measured this card for real: older guesses are settled
+    if fix:
+        k, v, why = fix
+        p.setdefault("auto_fixes", {})[k] = {"value": v, "why": why, "time": time.strftime("%Y-%m-%d %H:%M")}
+    profiles[key] = p
+    save_json(PATHS.profiles_f, profiles)
+
+
+def switch_model(settings, new_model):
+    """Change the model and swap the model-bound settings. Returns the names of the settings that changed."""
+    old = settings.get("model", "")
+    if model_key(old) == model_key(new_model):
+        settings["model"] = new_model
+        return []
+    if old:
+        remember_profile(settings)
+    before = {k: settings.get(k) for k in PROFILE_KEYS}
+    settings["model"] = new_model
+    saved = (load_profiles().get(model_key(new_model)) or {}).get("settings") or {}
+    for k in PROFILE_KEYS:
+        v = saved.get(k, DEFAULT_SETTINGS[k])
+        settings[k] = DEFAULT_SETTINGS[k] if setting_problem(k, v) else v
+    return [k for k in PROFILE_KEYS if str(before[k]) != str(settings.get(k))]
+
+
+def tune_status(settings, gpu):
+    """For the header: None, 'untuned', or 'other-gpu:<name>' for the current model."""
+    p = load_profiles().get(model_key(settings.get("model")))
+    tv = (p or {}).get("tuned_values")
+    if not tv:
+        return None if (p or {}).get("declined") else "untuned"
+    if any(str(settings.get(k)) != str(v) for k, v in tv.items()):
+        return None
+    was = ((p or {}).get("tuned_meta") or {}).get("gpu")
+    now = (gpu or {}).get("name")
+    return "other-gpu:" + str(was) if was and now and was != now else None
+
+
+def mark_tune_declined(settings, gpu):
+    key = model_key(settings.get("model"))
+    if key:
+        profiles = load_profiles()
+        profiles.setdefault(key, {})["declined"] = (gpu or {}).get("name") or "?"
+        save_json(PATHS.profiles_f, profiles)
+
+
+# --------------------------------------------------------------------------
+# Hardware detection
+# --------------------------------------------------------------------------
+KNOWN_VRAM_MB = {
+    "7900 XTX": 24576, "7900 XT": 20480, "7900 GRE": 16384, "7800 XT": 16384, "7700 XT": 12288, "7600 XT": 16384,
+    "7600": 8192, "9070 XT": 16384, "9070": 16384, "9060 XT": 16384, "6950 XT": 16384, "6900 XT": 16384,
+    "6800 XT": 16384, "6800": 16384, "6700 XT": 12288, "6600 XT": 8192, "6600": 8192,
+    "RTX 5090": 32768, "RTX 5080": 16384, "RTX 5070 Ti": 16384, "RTX 5070": 12288, "RTX 5060 Ti": 16384,
+    "RTX 4090": 24576, "RTX 4080": 16384, "RTX 4070 Ti": 12288, "RTX 4070": 12288, "RTX 4060 Ti": 8192,
+    "RTX 4060": 8192, "RTX 3090": 24576, "RTX 3080": 10240, "RTX 3070": 8192, "RTX 3060": 12288,
+    "Arc A770": 16384, "Arc A750": 8192, "Arc B580": 12288,
+}
+
+# AMD cards that ROCm PyTorch does not list officially but that run with the next supported target
+# (HSA_OVERRIDE_GFX_VERSION). Only applied when the owner has not set it already.
+# cards on which ComfyUI enables PyTorch attention by itself (comfy/model_management.py, ROCm builds)
+AMD_AUTO_PYTORCH_ATTENTION = {"gfx90a", "gfx942", "gfx950", "gfx1100", "gfx1101", "gfx1150", "gfx1151", "gfx1170",
+                              "gfx1171", "gfx1200", "gfx1201"}
+HSA_OVERRIDES = {"gfx1031": "10.3.0", "gfx1032": "10.3.0", "gfx1034": "10.3.0", "gfx1035": "10.3.0",
+                 "gfx1036": "10.3.0", "gfx1101": "11.0.0", "gfx1102": "11.0.0", "gfx1103": "11.0.0"}
+
+
+def hsa_override(g, arch_list=None):
+    """HSA_OVERRIDE_GFX_VERSION for this AMD card, or None. When the installed ROCm PyTorch's own target list is known
+    (recorded by the probe) the override is used only for a card that list lacks: newer builds (ROCm 7.14 / 10, TheRock)
+    have code for gfx1101-1103 themselves, and forcing gfx1100 code on them would be needless."""
+    if not g or g.get("vendor") != "amd" or g.get("gfx") not in HSA_OVERRIDES:
+        return None
+    archs = arch_list if arch_list is not None else (load_state().get("torch") or {}).get("arch_list")
+    if archs and any(a.split(":")[0] == g["gfx"] for a in archs):
+        return None
+    return HSA_OVERRIDES[g["gfx"]]
+
+
+def detect_cpu():
+    name, phys, logical = platform.processor() or "Unknown CPU", None, os.cpu_count() or 1
+    try:
+        if sys.platform.startswith("linux"):
+            cores = set()
+            pid = None
+            with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.startswith("model name"):
+                        name = line.split(":", 1)[1].strip()
+                    elif line.startswith("physical id"):
+                        pid = line.split(":", 1)[1].strip()
+                    elif line.startswith("core id"):
+                        cores.add((pid, line.split(":", 1)[1].strip()))
+            phys = len(cores) or None
+        elif IS_MAC:
+            name = run_quiet(["sysctl", "-n", "machdep.cpu.brand_string"]).strip() or name
+            m = re.search(r"\d+", run_quiet(["sysctl", "-n", "hw.physicalcpu"]))
+            phys = int(m.group()) if m else None
+    except (OSError, ValueError) as e:
+        dbg("detect_cpu", e)
+    return {"name": name, "physical_cores": phys or max(1, logical // 2), "logical_cores": logical}
+
+
+def detect_ram():
+    total = avail = None
+    try:
+        if sys.platform.startswith("linux"):
+            mi = {}
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    k, v = line.split(":", 1)
+                    mi[k] = int(v.strip().split()[0]) // 1024
+            total, avail = mi.get("MemTotal"), mi.get("MemAvailable")
+        elif IS_MAC:
+            m = re.search(r"\d+", run_quiet(["sysctl", "-n", "hw.memsize"]))
+            if m:
+                total = int(m.group()) // 2**20
+                avail = int(total * 0.6)
+    except (OSError, ValueError, IndexError) as e:
+        dbg("detect_ram", e)
+    return {"total_mb": total, "available_mb": avail}
+
+
+def _vendor_of(name):
+    n = name.lower()
+    if any(x in n for x in ("amd", "radeon", "ati ")):
+        return "amd"
+    if any(x in n for x in ("nvidia", "geforce", "rtx", "quadro", "tesla")):
+        return "nvidia"
+    if "intel" in n or re.search(r"\barc\b", n):
+        return "intel"
+    if "apple" in n:
+        return "apple"
+    return "unknown"
+
+
+def _known_vram(name):
+    for key in sorted(KNOWN_VRAM_MB, key=len, reverse=True):
+        if key.lower() in name.lower():
+            return KNOWN_VRAM_MB[key]
+    return None
+
+
+# AMD APUs (Ryzen graphics): the GPU shares system RAM. sysfs VRAM is only the BIOS carve-out; the kernel also lets the
+# GPU use GTT (system RAM), which ROCm uses too. Strix Halo (gfx1151) can have a very large carve-out.
+AMD_APU_GFX = {"gfx902", "gfx909", "gfx90c", "gfx1033", "gfx1035", "gfx1036", "gfx1037", "gfx1103", "gfx1150",
+               "gfx1151", "gfx1152", "gfx1153"}
+
+
+def amd_gfx_targets(root="/sys/class/kfd/kfd/topology/nodes"):
+    """[(pci_slot, gfx)] of the AMD GPUs the kernel driver knows (e.g. [('0000:03:00.0', 'gfx1100')]), from the KFD
+    topology. The PCI slot ties each gfx name to the right card when there are several (an iGPU next to a Radeon)."""
+    out = []
+    nodes = glob.glob(os.path.join(root, "*", "properties"))
+    for props in sorted(nodes, key=lambda p: int(re.sub(r"\D", "", os.path.basename(os.path.dirname(p))) or 0)):
+        txt = read_small(props)
+        m = re.search(r"gfx_target_version\s+(\d+)", txt)
+        if m and int(m.group(1)):
+            v = int(m.group(1))
+            loc = re.search(r"location_id\s+(\d+)", txt)
+            dom = re.search(r"domain\s+(\d+)", txt)
+            slot = None
+            if loc:
+                lid = int(loc.group(1))
+                slot = "%04x:%02x:%02x.%x" % (int(dom.group(1)) if dom else 0, lid >> 8, (lid >> 3) & 0x1f, lid & 7)
+            out.append((slot, "gfx%d%x%x" % (v // 10000, (v // 100) % 100, v % 100)))
+    return out
+
+
+def detect_gpus_os():
+    """GPU list from the operating system (works before ComfyUI or PyTorch is installed)."""
+    gpus = []
+    try:
+        if sys.platform.startswith("linux"):
+            vend = {"0x1002": "amd", "0x10de": "nvidia", "0x8086": "intel"}
+            lspci = run_quiet(["lspci"])
+            for card in sorted(glob.glob("/sys/class/drm/card[0-9]*/device")):
+                if re.search(r"card\d+-", card):
+                    continue
+                v = read_small(os.path.join(card, "vendor"), "?").strip()
+                cls = read_small(os.path.join(card, "class"), "").strip()
+                if cls and not cls.startswith("0x03"):
+                    continue
+                slot = os.path.basename(os.path.realpath(card))
+                short = slot.split(":", 1)[-1] if slot.count(":") == 2 else slot
+                name = next((ln.split(": ", 1)[-1] for ln in lspci.splitlines() if ln.startswith(short)),
+                            f"{vend.get(v, 'unknown')} GPU")
+                vram = used = None
+                total_txt = read_small(os.path.join(card, "mem_info_vram_total"), "").strip()
+                used_txt = read_small(os.path.join(card, "mem_info_vram_used"), "").strip()
+                if is_uint(total_txt):
+                    vram = int(total_txt) // 2**20
+                if is_uint(used_txt):
+                    used = int(used_txt) // 2**20
+                g = {"name": name, "vendor": vend.get(v, _vendor_of(name)), "vram_mb": vram}
+                gtt_txt = read_small(os.path.join(card, "mem_info_gtt_total"), "").strip()
+                if is_uint(gtt_txt):
+                    g["gtt_mb"] = int(gtt_txt) // 2**20
+                if vram and used is not None:
+                    g["free_mb"] = max(0, vram - used)
+                boot = read_small(os.path.join(card, "boot_vga"), "").strip()
+                g["display"] = boot == "1"
+                g["slot"] = slot
+                gpus.append(g)
+            nsmi = run_quiet(["nvidia-smi", "--query-gpu=name,memory.total,memory.free,compute_cap",
+                              "--format=csv,noheader,nounits"])
+            nv = [ln.split(",") for ln in nsmi.splitlines() if ln.count(",") == 3]
+            for g in gpus:
+                if g["vendor"] == "nvidia" and nv:
+                    nm, mem, free, cc = nv.pop(0)
+                    with contextlib.suppress(ValueError):
+                        g["name"], g["vram_mb"], g["free_mb"] = nm.strip(), int(float(mem)), int(float(free))
+                        g["compute_cap"] = cc.strip()
+            gfx = amd_gfx_targets()
+            by_slot = {sl: gx for sl, gx in gfx if sl}
+            rest = [gx for sl, gx in gfx if not sl or sl not in {g.get("slot") for g in gpus}]
+            for g in (g for g in gpus if g["vendor"] == "amd"):
+                if g.get("slot") in by_slot:
+                    g["gfx"] = by_slot[g["slot"]]
+                elif rest:
+                    g["gfx"] = rest.pop(0)
+        elif IS_MAC:
+            out = run_quiet(["system_profiler", "SPDisplaysDataType"])
+            m = re.search(r"Chipset Model:\s*(.+)", out)
+            ram = detect_ram()["total_mb"] or 0
+            gpus.append({"name": m.group(1).strip() if m else "Apple GPU", "vendor": "apple",
+                         "vram_mb": int(ram * 0.70), "unified": True})
+    except (OSError, ValueError) as e:
+        dbg("detect_gpus_os", e)
+    return finish_gpu_list(gpus)
+
+
+def finish_gpu_list(gpus):
+    """Fill in memory sizes and drop integrated GPUs when a separate card is there. Pure: unit-tested."""
+    for g in gpus:
+        if g.get("vendor") == "amd" and g.get("gfx") in AMD_APU_GFX:
+            # shared memory: carve-out + GTT is what the GPU can use; planned like other unified memory
+            g["apu"] = g["unified"] = True
+            g["vram_carveout_mb"] = g.get("vram_mb")
+            g["vram_mb"] = ((g.get("vram_mb") or 0) + (g.get("gtt_mb") or 0)) or g.get("vram_mb")
+        if not g.get("vram_mb"):
+            g["vram_mb"] = _known_vram(g["name"])
+    # an integrated GPU next to a real card is not where images should be made (an APU's shared memory can look
+    # bigger than the real card's, so APUs never count as "real" when a separate card is there)
+    real = [g for g in gpus if (g.get("vram_mb") or 0) >= 2048 and not g.get("apu")]
+    return real or gpus
+
+
+def hw_fingerprint(cpu, ram, gpus):
+    key = f"{cpu['name']}|{round((ram['total_mb'] or 0) / 1024)}|" + "|".join(sorted(g["name"] for g in gpus))
+    return hashlib.sha256(key.encode()).hexdigest()[:12]
+
+
+def load_hw_cache():
+    raw = load_json(PATHS.hw_f, {})
+    out = {}
+    for k, v in raw.items():
+        if k in ("cpu", "ram", "engine_devices") and isinstance(v, dict):
+            out[k] = v
+        elif k == "gpus" and isinstance(v, list) and all(isinstance(g, dict) for g in v):
+            out[k] = v
+        elif k in ("fingerprint", "scanned", "os", "arch") and isinstance(v, str):
+            out[k] = v
+    return out
+
+
+def scan_hardware(quiet=False):
+    """Read the machine. Warns once when the folder was carried to a different PC."""
+    cached = load_hw_cache()
+    cpu, ram, gpus = detect_cpu(), detect_ram(), detect_gpus_os()
+    fp = hw_fingerprint(cpu, ram, gpus)
+    if cached and cached.get("fingerprint") != fp and not quiet:
+        warn("Different hardware detected since last run - Misa re-plans for this machine.")
+    hw = {"fingerprint": fp, "scanned": time.strftime("%Y-%m-%d %H:%M:%S"),
+          "os": f"{platform.system()} {platform.release()}", "arch": platform.machine(),
+          "cpu": cpu, "ram": ram, "gpus": gpus}
+    if cached.get("fingerprint") == fp and cached.get("engine_devices"):
+        hw["engine_devices"] = cached["engine_devices"]       # what PyTorch saw last time on this same PC
+    save_json(PATHS.hw_f, hw)
+    return hw
+
+
+def best_torch_device(hw):
+    """(index, count) of the PyTorch device with the most memory; (0, 0) when PyTorch's view is not known yet."""
+    dev = [d for d in (hw.get("engine_devices") or {}).get("devices") or []
+           if isinstance(d, dict) and d.get("type") not in (None, "cpu")]
+    if not dev or any(d.get("type") != "cuda" for d in dev):
+        return 0, 0                 # --cuda-device (CUDA/HIP_VISIBLE_DEVICES) only steers CUDA and ROCm devices
+    best = max(range(len(dev)), key=lambda i: (dev[i].get("vram_total") or 0, -i))
+    return best, len(dev)
+
+
+def pick_gpu(hw):
+    """The card ComfyUI will use: PyTorch's own view when known (exact free memory), else the largest OS card."""
+    dev = (hw.get("engine_devices") or {}).get("devices") or []
+    gpus = hw.get("gpus") or []
+    best = max(gpus, key=lambda g: g.get("vram_mb") or 0) if gpus else None
+    if dev and isinstance(dev[0], dict) and dev[0].get("type") not in (None, "cpu"):
+        d = dev[best_torch_device(hw)[0]]
+        g = dict(best or {})
+        g.update({"name": d.get("name") or g.get("name", "GPU"),
+                  "vram_mb": int((d.get("vram_total") or 0) / 2**20) or g.get("vram_mb"),
+                  "torch": d.get("type")})
+        if not g.get("vendor") or g["vendor"] == "unknown":
+            g["vendor"] = _vendor_of(g["name"])
+        return g
+    return best
+
+
+def auto_backend(hw):
+    """Which PyTorch build fits this PC."""
+    if IS_MAC:
+        return "mps"
+    vendors = {g.get("vendor") for g in hw.get("gpus") or []}
+    if "nvidia" in vendors:
+        return "cuda"
+    if "amd" in vendors and not IS_WIN:
+        return "rocm"
+    if "intel" in vendors:
+        return "xpu"
+    return "cpu"
+
+
+def effective_backend(settings, hw):
+    b = settings.get("backend")
+    return auto_backend(hw) if b == "auto" else b
+
+
+# --------------------------------------------------------------------------
+# Model files: safetensors header reader, family detection, companion files
+# --------------------------------------------------------------------------
+ST_DTYPE_BYTES = {"F64": 8, "I64": 8, "U64": 8, "F32": 4, "I32": 4, "U32": 4, "F16": 2, "BF16": 2, "I16": 2, "U16": 2,
+                  "F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0": 1, "I8": 1, "U8": 1, "BOOL": 1, "F4": 1, "F6_E2M3": 1,
+                  "F6_E3M2": 1}
+MODEL_EXTS = (".safetensors", ".sft", ".ckpt", ".pt", ".pth", ".bin", ".gguf")
+MAX_HEADER = 200 * 2**20
+
+
+def read_safetensors_header(path):
+    """The JSON header of a .safetensors file: {tensor name: {dtype, shape, data_offsets}, '__metadata__': {...}}.
+    Reads only the first bytes, never the weights. Raises ValueError for a damaged or non-safetensors file."""
+    with open(path, "rb") as f:
+        head = f.read(8)
+        if len(head) != 8:
+            raise ValueError("file too short to be a safetensors model")
+        n = struct.unpack("<Q", head)[0]
+        if n < 2 or n > MAX_HEADER:
+            raise ValueError("not a safetensors file (header size %d)" % n)
+        raw = f.read(n)
+    if len(raw) != n:
+        raise ValueError("file is cut short (header incomplete): the download or copy did not finish")
+    try:
+        hdr = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ValueError("damaged safetensors header") from None
+    if not isinstance(hdr, dict):
+        raise ValueError("damaged safetensors header")
+    size = os.path.getsize(path)
+    end = max((v.get("data_offsets", [0, 0])[1] for k, v in hdr.items()
+               if k != "__metadata__" and isinstance(v, dict) and isinstance(v.get("data_offsets"), list)
+               and len(v["data_offsets"]) == 2 and isinstance(v["data_offsets"][1], int)), default=0)
+    if 8 + n + end > size:
+        raise ValueError("file is cut short (%s of %s): the download or copy did not finish"
+                         % (human_mb(size / 2**20), human_mb((8 + n + end) / 2**20)))
+    return hdr
+
+
+def _tensors(hdr):
+    return {k: v for k, v in hdr.items() if k != "__metadata__" and isinstance(v, dict)}
+
+
+def _shape(t, k):
+    s = (t.get(k) or {}).get("shape")
+    return s if isinstance(s, list) and all(isinstance(x, int) for x in s) else None
+
+
+def _prefix_of(keys):
+    for p in ("model.diffusion_model.", "diffusion_model.", "model."):
+        if any(k.startswith(p + "input_blocks.") or k.startswith(p + "double_blocks.") or k.startswith(p + "joint_blocks.")
+               or k.startswith(p + "transformer_blocks.") or k.startswith(p + "layers.") or k.startswith(p + "blocks.")
+               or k.startswith(p + "cap_embedder.") or k.startswith(p + "single_blocks.") for k in keys):
+            return p
+    return ""
+
+
+def _weights_dtype(t, prefix):
+    """The most common dtype of the big weight tensors of the diffusion part (by bytes)."""
+    by = {}
+    for k, v in t.items():
+        if prefix and not k.startswith(prefix):
+            continue
+        s, d = v.get("shape") or [], v.get("dtype", "?")
+        n = 1
+        for x in s if isinstance(s, list) else []:
+            n *= x if isinstance(x, int) else 1
+        if n >= 4096:
+            by[d] = by.get(d, 0) + n
+    return max(by, key=by.get) if by else "?"
+
+
+def _bytes_of(t, prefix=None, exclude=()):
+    total = 0
+    for k, v in t.items():
+        if prefix is not None and not k.startswith(prefix):
+            continue
+        if any(k.startswith(e) for e in exclude):
+            continue
+        off = v.get("data_offsets")
+        if isinstance(off, list) and len(off) == 2 and all(isinstance(x, int) for x in off):
+            total += max(0, off[1] - off[0])
+    return total
+
+
+# What Misa knows about each family: native size, default sampling, what a diffusion-only file needs.
+# needs: text encoder roles (see classify_component) and the VAE kind; loader: CLIP loader node + type.
+FAMILIES = {
+    "sd15": {"label": "Stable Diffusion 1.x", "res": 512, "steps": 25, "cfg": 7.0, "sampler": "dpmpp_2m",
+             "scheduler": "karras", "latent": "sd", "neg": True, "act_gb_mp": 1.6},
+    "sd2": {"label": "Stable Diffusion 2.x", "res": 768, "steps": 25, "cfg": 7.0, "sampler": "dpmpp_2m",
+            "scheduler": "karras", "latent": "sd", "neg": True, "act_gb_mp": 1.6},
+    "sdxl": {"label": "Stable Diffusion XL", "res": 1024, "steps": 30, "cfg": 6.0, "sampler": "dpmpp_2m",
+             "scheduler": "karras", "latent": "sd", "neg": True, "act_gb_mp": 1.4},
+    "sdxl_refiner": {"label": "SDXL Refiner", "res": 1024, "steps": 25, "cfg": 6.0, "sampler": "dpmpp_2m",
+                     "scheduler": "karras", "latent": "sd", "neg": True, "act_gb_mp": 1.4, "gui_only": "a refiner only polishes another model's image"},
+    "sd3": {"label": "Stable Diffusion 3.x", "res": 1024, "steps": 28, "cfg": 4.0, "sampler": "euler",
+            "scheduler": "sgm_uniform", "latent": "sd3", "neg": True, "act_gb_mp": 2.0,
+            "needs": ["clip_l", "clip_g", "t5xxl"], "vae": "vae16", "loader": ("TripleCLIPLoader", None)},
+    "flux_dev": {"label": "FLUX.1 [dev]", "res": 1024, "steps": 20, "cfg": 1.0, "guidance": 3.5, "sampler": "euler",
+                 "scheduler": "simple", "latent": "sd3", "neg": False, "act_gb_mp": 2.4,
+                 "needs": ["clip_l", "t5xxl"], "vae": "vae16", "loader": ("DualCLIPLoader", "flux")},
+    "flux_schnell": {"label": "FLUX.1 [schnell]", "res": 1024, "steps": 4, "cfg": 1.0, "sampler": "euler",
+                     "scheduler": "simple", "latent": "sd3", "neg": False, "act_gb_mp": 2.4,
+                     "needs": ["clip_l", "t5xxl"], "vae": "vae16", "loader": ("DualCLIPLoader", "flux")},
+    "chroma": {"label": "Chroma", "res": 1024, "steps": 26, "cfg": 3.5, "sampler": "euler", "scheduler": "beta",
+               "latent": "sd3", "neg": True, "act_gb_mp": 2.4, "needs": ["t5xxl"], "vae": "vae16",
+               "loader": ("CLIPLoader", "chroma")},
+    "flux2": {"label": "FLUX.2", "res": 1024, "steps": 20, "cfg": 1.0, "guidance": 4.0, "sampler": "euler",
+              "scheduler": "simple", "latent": "flux2", "neg": False, "act_gb_mp": 3.0,
+              "needs": ["llm_flux2"], "vae": "vae32", "loader": ("CLIPLoader", "flux2")},
+    "zimage": {"label": "Z-Image", "res": 1024, "steps": 8, "cfg": 1.0, "sampler": "res_multistep",
+               "scheduler": "simple", "latent": "sd3", "neg": False, "act_gb_mp": 2.2, "shift": 3.0,
+               "needs": ["qwen3_4b"], "vae": "vae16", "loader": ("CLIPLoader", "lumina2")},
+    "lumina2": {"label": "Lumina Image 2.0", "res": 1024, "steps": 25, "cfg": 4.0, "sampler": "res_multistep",
+                "scheduler": "simple", "latent": "sd3", "neg": True, "act_gb_mp": 2.2,
+                "needs": ["gemma2_2b"], "vae": "vae16", "loader": ("CLIPLoader", "lumina2")},
+    "qwen_image": {"label": "Qwen-Image", "res": 1328, "steps": 20, "cfg": 2.5, "sampler": "euler",
+                   "scheduler": "simple", "latent": "sd3", "neg": True, "act_gb_mp": 3.0, "shift": 3.1,
+                   "needs": ["qwen25vl_7b"], "vae": "vae_qwen", "loader": ("CLIPLoader", "qwen_image")},
+}
+FAMILY_GUI_ONLY = {   # recognised, but Misa's quick generate has no recipe for them: use the ComfyUI GUI (menu 2)
+    "flux3": "FLUX.3", "hidream": "HiDream", "wan": "Wan (video)", "hunyuan_video": "HunyuanVideo (video)",
+    "ltxv": "LTX-Video (video)", "cosmos": "Cosmos", "pixart": "PixArt", "auraflow": "AuraFlow",
+    "stable_cascade": "Stable Cascade", "hunyuan_dit": "Hunyuan-DiT", "kandinsky": "Kandinsky",
+    "sd15_inpaint": "SD 1.x inpainting", "sdxl_inpaint": "SDXL inpainting", "mochi": "Mochi (video)",
+}
+FAST_NAME = re.compile(r"(turbo|lightning|hyper|lcm|schnell|distill|[-_ ]dmd|4step|8step|4-step|8-step)", re.I)
+EDIT_NAME = re.compile(r"edit", re.I)
+EDIT_FAMILIES = ("qwen_image",)    # families whose edit models share the text-to-image header (told apart by name)
+REF_FAMILIES = ("qwen_image", "flux2")   # families build_graph can give reference pictures (refs=...)
+
+
+def detect_family(t):
+    """(family, prefix) from tensor names and shapes; family None when unknown."""
+    keys = list(t)
+    p = _prefix_of(keys)
+    has = lambda k: (p + k) in t                                           # noqa: E731
+    anyk = lambda frag: any(k.startswith(p + frag) for k in keys)          # noqa: E731
+    if has("input_blocks.0.0.weight"):
+        cin = (_shape(t, p + "input_blocks.0.0.weight") or [0, 4])[1]
+        adm = _shape(t, p + "label_emb.0.0.weight")
+        if adm:
+            fam = "sdxl_refiner" if adm[1] == 2560 else "sdxl"
+            return ("sdxl_inpaint" if cin == 9 else fam), p
+        ctx = _shape(t, p + "input_blocks.1.1.transformer_blocks.0.attn2.to_k.weight")
+        if cin == 9:
+            return "sd15_inpaint", p
+        if ctx and ctx[1] == 1024:
+            return "sd2", p
+        return "sd15", p
+    if anyk("joint_blocks.0.context_block"):
+        return "sd3", p
+    if anyk("content_mode_blocks.image.0"):
+        return "flux3", p
+    if anyk("double_blocks.0.img_attn.norm.key_norm"):
+        if has("double_stream_modulation_img.lin.weight"):
+            return "flux2", p
+        if anyk("distilled_guidance_layer"):
+            return "chroma", p
+        return ("flux_dev" if anyk("guidance_in.") else "flux_schnell"), p
+    if has("cap_embedder.1.weight") and anyk("noise_refiner.0.attention"):
+        dim = (_shape(t, p + "cap_embedder.1.weight") or [0])[0]
+        return ("zimage" if dim == 3840 else "lumina2"), p
+    if has("txt_norm.weight") and has("img_in.weight"):
+        return "qwen_image", p
+    if anyk("double_stream_blocks.0"):
+        return "hidream", p
+    if anyk("blocks.0.self_attn") and anyk("head.modulation"):
+        return "wan", p
+    if anyk("pos_embed_input") or anyk("mlpX"):
+        return "auraflow", p
+    if anyk("transformer_blocks.0.scale_shift_table") or has("t_block.1.weight"):
+        return "pixart", p
+    return None, p
+
+
+def classify_component(t):
+    """What a text-encoder or VAE file is, from its tensor shapes. Returns a role name or None."""
+    def emb(k):
+        s = _shape(t, k)
+        return s[1] if s and len(s) == 2 else None
+    for pre in ("", "text_model.", "model.", "transformer.", "text_encoders.qwen3_4b.transformer."):
+        h = emb(pre + "text_model.embeddings.token_embedding.weight") or emb(pre + "embeddings.token_embedding.weight")
+        if h == 768:
+            return "clip_l"
+        if h == 1280:
+            return "clip_g"
+    if "encoder.block.0.layer.0.SelfAttention.q.weight" in t or "shared.weight" in t and any(k.startswith("encoder.block.") for k in t):
+        return "t5xxl"
+    h = emb("model.embed_tokens.weight") or emb("model.language_model.embed_tokens.weight") or \
+        emb("embed_tokens.weight") or emb("language_model.model.embed_tokens.weight")
+    if h:
+        vocab = (_shape(t, "model.embed_tokens.weight") or _shape(t, "model.language_model.embed_tokens.weight")
+                 or _shape(t, "embed_tokens.weight") or _shape(t, "language_model.model.embed_tokens.weight") or [0])[0]
+        if h == 3584:
+            return "qwen25vl_7b"
+        if h == 2560 and vocab > 150000:
+            return "qwen3_4b"
+        if h == 4096 and vocab > 150000:
+            return "qwen3_8b"
+        if h == 5120 and vocab >= 131072:
+            return "llm_flux2"
+        if h == 2304:
+            return "gemma2_2b"
+        return "llm_%d" % h
+    dec = _shape(t, "decoder.conv_in.weight") or _shape(t, "first_stage_model.decoder.conv_in.weight")
+    if dec and len(dec) >= 2:
+        return {4: "vae4", 16: "vae16", 32: "vae32"}.get(dec[1], "vae%d" % dec[1])
+    if "decoder.conv1.weight" in t or "decoder.head.2.weight" in t:
+        return "vae_qwen"
+    return None
+
+
+def family_spec(mi):
+    """The FAMILIES entry for a model, with what this particular file changes (FLUX.2 dev vs klein, Qwen edit)."""
+    spec = dict(FAMILIES[mi["family"]], **(mi.get("spec") or {}))
+    if mi.get("edit") and mi["family"] == "qwen_image":
+        # Qwen-Image-Edit (2509/2511): ComfyUI's template samples 40 steps at CFG 3 (4 steps, CFG 1 with Lightning)
+        spec.update({"label": "Qwen-Image-Edit", "steps": 40, "cfg": 3.0})
+    return spec
+
+
+def is_edit_model(mi, override=None):
+    """True when a model file is an image-EDIT model. Qwen-Image-Edit has the same header as Qwen-Image, so the file
+    name decides ('edit' in it), unless the model's entry in config/profiles.json says otherwise ("edit": true/false)
+    or the caller passes `override` (a companion program's own per-model setting). Never raises."""
+    if override is not None:
+        return bool(override)
+    if not mi or mi.get("family") not in EDIT_FAMILIES:
+        return False
+    p = load_profiles().get(model_key(mi.get("name") or mi.get("path"))) or {}
+    if isinstance(p.get("edit"), bool):
+        return p["edit"]
+    return bool(EDIT_NAME.search(mi.get("name") or ""))
+
+
+def set_edit_flag(model, value):
+    """Say by hand whether a model is an edit model (None = decide by its name again). Saved per model."""
+    key = model_key(model)
+    if not key:
+        return
+    profiles = load_profiles()
+    p = profiles.get(key, {})
+    if value is None:
+        p.pop("edit", None)
+    else:
+        p["edit"] = bool(value)
+    profiles[key] = p
+    save_json(PATHS.profiles_f, profiles)
+
+
+def _flux2_spec(mi):
+    """FLUX.2 dev (32B, Mistral 3 encoder, guidance 4, 20 steps) vs klein 4B/9B (Qwen3 4B/8B encoder; the distilled
+    ones use 4 steps without guidance, the 'base' ones 20 steps with CFG 5), as in ComfyUI's official templates."""
+    params = mi.get("params") or 0
+    if params > 15e9:
+        return {"label": "FLUX.2 [dev]", "needs": ["llm_flux2"]}
+    enc = "qwen3_4b" if params < 6e9 else "qwen3_8b"
+    size = "4B" if enc == "qwen3_4b" else "9B"
+    if "base" in mi["name"].lower():
+        return {"label": f"FLUX.2 [klein] {size} base", "needs": [enc], "steps": 20, "cfg": 5.0, "guidance": None, "neg": True}
+    return {"label": f"FLUX.2 [klein] {size}", "needs": [enc], "steps": 4, "cfg": 1.0, "guidance": None}
+
+
+def _params(t, prefix):
+    n = 0
+    for k, v in t.items():
+        if prefix and not k.startswith(prefix):
+            continue
+        c_ = 1
+        for x in v.get("shape") or []:
+            c_ *= x if isinstance(x, int) else 1
+        n += c_
+    return n
+
+
+def model_info(path):
+    """Facts about a model file, cached by path+size+mtime. Never loads weights."""
+    try:
+        st = os.stat(path)
+    except OSError as e:
+        return {"path": path, "error": f"cannot read the file: {e.strerror or e}"}
+    ck = (path, st.st_size, int(st.st_mtime))
+    if ck in RT.model_cache:
+        mi = RT.model_cache[ck]
+        if mi.get("family") in EDIT_FAMILIES:
+            mi["edit"] = is_edit_model(mi)
+        return mi
+    name = os.path.basename(path)
+    mi = {"path": path, "name": name, "size_mb": st.st_size / 2**20, "format": os.path.splitext(name)[1].lower()}
+    if mi["format"] in (".safetensors", ".sft"):
+        try:
+            hdr = read_safetensors_header(path)
+        except (OSError, ValueError) as e:
+            mi["error"] = str(e)
+            RT.model_cache[ck] = mi
+            return mi
+        t = _tensors(hdr)
+        meta = hdr.get("__metadata__") if isinstance(hdr.get("__metadata__"), dict) else {}
+        fam, prefix = detect_family(t)
+        mi.update({"family": fam, "prefix": prefix, "tensors": len(t)})
+        if fam:
+            mi["all_in_one"] = prefix.startswith("model.diffusion_model") and (
+                any(k.startswith(("cond_stage_model.", "conditioner.", "text_encoders.")) for k in t))
+            mi["has_vae"] = any(k.startswith(("first_stage_model.", "vae.")) for k in t)
+            mi["dtype"] = _weights_dtype(t, prefix)
+            mi["weights_mb"] = _bytes_of(t, prefix if prefix else None) / 2**20
+            mi["te_mb"] = _bytes_of(t, None, ()) / 2**20 - mi["weights_mb"] if mi["all_in_one"] else 0
+            mi["params"] = _params(t, prefix)
+            if fam == "flux2":
+                mi["spec"] = _flux2_spec(mi)
+            if fam in EDIT_FAMILIES:
+                mi["edit"] = is_edit_model(mi)
+        else:
+            mi["role"] = classify_component(t)
+        title = " ".join(str(meta.get(k, "")) for k in ("modelspec.title", "modelspec.architecture", "ss_sd_model_name"))
+        mi["fast"] = bool(FAST_NAME.search(name) or FAST_NAME.search(title))
+        if any(k.startswith(("lora_unet_", "lora_te", "diffusion_model.")) and (".lora_" in k or "lora_down" in k or "lora_A" in k)
+               for k in list(t)[:400]):
+            mi["role"], mi["family"] = "lora", None
+    elif mi["format"] == ".gguf":
+        mi["error"] = ("GGUF diffusion models need a custom node; ComfyUI recommends its native formats instead "
+                       "(.safetensors, fp8 or int8)")
+    else:
+        mi["legacy"] = True       # .ckpt/.pt: a pickle; Misa cannot look inside without PyTorch
+        mi["family"] = "sd15" if st.st_size < 5.5 * 2**30 else "sdxl"
+        mi["guessed"] = True
+        mi["all_in_one"] = mi["has_vae"] = True
+        mi["weights_mb"] = mi["size_mb"] * 0.8
+        mi["te_mb"] = mi["size_mb"] * 0.2
+        mi["dtype"] = "?"
+        mi["fast"] = bool(FAST_NAME.search(name))
+    RT.model_cache[ck] = mi
+    return mi
+
+
+def _walk_models(sub):
+    base = os.path.join(PATHS.models, sub)
+    out = []
+    for root, dirs, files in os.walk(base, followlinks=True):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for f in files:
+            if f.lower().endswith(MODEL_EXTS) and not f.startswith("."):
+                out.append(os.path.join(root, f))
+    return sorted(out)
+
+
+def comfy_name(path):
+    """The name ComfyUI uses for a model file: its path below the models/<folder>/ it lives in, with '/'."""
+    rel = os.path.relpath(path, PATHS.models).replace("\\", "/")
+    return rel.split("/", 1)[1] if "/" in rel else rel
+
+
+def comfy_folder(path):
+    return os.path.relpath(path, PATHS.models).replace("\\", "/").split("/", 1)[0]
+
+
+def list_models():
+    """Image models the owner can pick: checkpoints and diffusion models (not text encoders, VAEs or LoRAs)."""
+    out = []
+    for sub in ("checkpoints", "diffusion_models", "unet"):
+        for p in _walk_models(sub):
+            mi = model_info(p)
+            if mi.get("role") in ("lora",) or (mi.get("role") and not mi.get("family")):
+                continue
+            out.append(p)
+    return out
+
+
+def list_components():
+    """{role: [paths]} for text encoders and VAEs found under models/."""
+    roles = {}
+    for sub in ("text_encoders", "clip", "vae", "checkpoints"):
+        for p in _walk_models(sub):
+            mi = model_info(p)
+            r = mi.get("role")
+            if r and r != "lora":
+                roles.setdefault(r, []).append(p)
+    return roles
+
+
+def _prefer(paths, ram_tight):
+    """Pick one file for a role: fp8/smaller when memory is tight, else the most precise."""
+    def key(p):
+        n = os.path.basename(p).lower()
+        small = any(x in n for x in ("fp8", "e4m3", "scaled", "q8", "int8", "fp4", "nvfp4"))
+        size = os.path.getsize(p) if os.path.exists(p) else 0
+        return (0 if small else 1, size) if ram_tight else (1 if small else 0, -size)
+    return sorted(paths, key=key)[0]
+
+
+def companions(mi, settings, hw=None):
+    """For a diffusion-only model: the text encoders and VAE it needs, found by what the files ARE (their header),
+    not their names. Returns (found {role: path, 'vae': path}, missing [role...])."""
+    fam = family_spec(mi) if mi.get("family") in FAMILIES else {}
+    if mi.get("all_in_one") or not fam.get("needs"):
+        return {}, []
+    found, missing = {}, []
+    over = [x.strip() for x in str(settings.get("text_encoders") or "").split(",") if x.strip()]
+    roles = list_components()
+    ram = ((hw or {}).get("ram") or {}).get("total_mb") or 32768
+    gpu = pick_gpu(hw or {}) or {}
+    tight = ram < 32768 or (gpu.get("vram_mb") or 0) < 16384
+    for i, role in enumerate(fam["needs"]):
+        if i < len(over):
+            p = abs_from_root(over[i]) if os.path.isabs(over[i]) or os.sep in over[i] else \
+                os.path.join(PATHS.models, "text_encoders", over[i])
+            if os.path.isfile(p):
+                found[role] = p
+                continue
+        cands = list(roles.get(role, []))
+        if cands:
+            found[role] = _prefer(cands, tight)
+        else:
+            missing.append(role)
+    vf = str(settings.get("vae_file") or "").strip()
+    if vf:
+        p = vf if os.path.isabs(vf) else os.path.join(PATHS.models, "vae", vf)
+        if os.path.isfile(p):
+            found["vae"] = p
+    if "vae" not in found:
+        vs = roles.get(fam["vae"], [])
+        vs = [v for v in vs if comfy_folder(v) == "vae"]
+        if vs:
+            found["vae"] = _prefer(vs, False)
+        else:
+            missing.append(fam["vae"])
+    return found, missing
+
+
+ROLE_HELP = {
+    "clip_l": "CLIP-L text encoder (clip_l.safetensors)",
+    "clip_g": "CLIP-G text encoder (clip_g.safetensors)",
+    "t5xxl": "T5-XXL text encoder (t5xxl_fp16.safetensors or t5xxl_fp8_e4m3fn.safetensors)",
+    "qwen3_4b": "Qwen3-4B text encoder (qwen_3_4b.safetensors)",
+    "qwen25vl_7b": "Qwen2.5-VL-7B text encoder (qwen_2.5_vl_7b_fp8_scaled.safetensors)",
+    "llm_flux2": "FLUX.2 dev text encoder (mistral_3_small_flux2_fp8.safetensors)",
+    "qwen3_8b": "Qwen3-8B text encoder (qwen_3_8b_fp8mixed.safetensors)",
+    "gemma2_2b": "Gemma-2-2B text encoder (gemma_2_2b_fp16.safetensors)",
+    "vae16": "16-channel VAE (ae.safetensors from FLUX.1)",
+    "vae32": "FLUX.2 VAE (flux2-vae.safetensors)",
+    "vae_qwen": "Qwen-Image VAE (qwen_image_vae.safetensors)",
+    "vae4": "SD VAE",
+}
+
+
+def role_help(role):
+    folder = "vae" if role.startswith("vae") else "text_encoders"
+    return f"{ROLE_HELP.get(role, role)} in models/{folder}/"
+
+
+def model_problem(mi):
+    """A plain sentence when the model cannot be used for quick generation, else None."""
+    if mi.get("error"):
+        return mi["error"]
+    fam = mi.get("family")
+    if mi.get("role") == "lora":
+        return "this is a LoRA, not a model: put it in models/loras/ and choose it under Manual Settings"
+    if not fam:
+        if mi.get("role"):
+            return f"this is a {mi['role']} component, not an image model"
+        return "Misa does not recognise this model type; open it in the ComfyUI GUI (menu 2)"
+    if fam in FAMILY_GUI_ONLY:
+        return f"{FAMILY_GUI_ONLY[fam]} models work in the ComfyUI GUI (menu 2); Misa's quick generate has no recipe for them"
+    if FAMILIES[fam].get("gui_only"):
+        return FAMILIES[fam]["gui_only"] + "; use the ComfyUI GUI (menu 2)"
+    if not mi.get("all_in_one") and not FAMILIES[fam].get("needs"):
+        return "this file has only the diffusion part and no text encoder; use an all-in-one checkpoint or the GUI"
+    return None
+
+
+def model_display(settings):
+    m = settings.get("model")
+    if not m:
+        return "(none)"
+    p = abs_from_root(m)
+    return os.path.basename(p) + ("" if os.path.isfile(p) else "  (missing!)")
+
+
+# --------------------------------------------------------------------------
+# Auto-tune (planner): how ComfyUI should run this model on this PC
+# --------------------------------------------------------------------------
+def fp8_compute(gpu):
+    """True for cards that compute in fp8 natively (NVIDIA Ada/Blackwell, compute capability 8.9+; AMD as ComfyUI's
+    SUPPORT_FP8_OPS list: RDNA4 gfx1200/1201, gfx950, gfx1170/1171)."""
+    if not gpu:
+        return False
+    cc = str(gpu.get("compute_cap") or "")
+    if gpu.get("vendor") == "nvidia" and re.fullmatch(r"\d+\.\d+", cc):
+        major, minor = (int(x) for x in cc.split("."))
+        return (major, minor) >= (8, 9)
+    if gpu.get("vendor") == "nvidia":
+        return bool(re.search(r"RTX\s*(40|50)\d\d", gpu.get("name", "")))
+    return gpu.get("vendor") == "amd" and gpu.get("gfx") in ("gfx1200", "gfx1201", "gfx950", "gfx1170", "gfx1171")
+
+
+def _round8(v):
+    return max(64, int(v) // 64 * 64)
+
+
+def compute_plan(settings, hw, mi):
+    """Pure function of settings + hardware + model facts -> plan dict:
+    launch (ComfyUI options), gen (workflow values), notes (why), need/free (memory estimate, MiB).
+    Hand-set values (anything not 'auto') always win; RT.overrides (command-line --steps/--size) win over both."""
+    if RT.overrides:
+        settings = dict(settings, **RT.overrides)
+    gpu = pick_gpu(hw)
+    backend = effective_backend(settings, hw)
+    fam_name = (mi or {}).get("family") or "sd15"
+    fam = family_spec(mi) if mi and fam_name in FAMILIES else FAMILIES.get(fam_name, FAMILIES["sd15"])
+    notes, launch = [], []
+    cpu_only = backend == "cpu" or not gpu
+    dev_i, n_dev = best_torch_device(hw)
+    if n_dev > 1 and not cpu_only:
+        # several cards (e.g. a Ryzen iGPU next to a Radeon): ComfyUI would take device 0, which may be the small one
+        launch += ["--cuda-device", str(dev_i)]
+        notes.append(f"{n_dev} graphics devices: ComfyUI uses device {dev_i} ({(gpu or {}).get('name')}), the one with "
+                     "the most memory")
+    vram = (gpu or {}).get("vram_mb") or 0
+    if gpu and not vram and not cpu_only:
+        # unknown size: a real NVIDIA/AMD card is usually 8 GB+, anything else is most likely integrated/shared
+        vram = 8192 if gpu.get("vendor") == "nvidia" or (gpu.get("vendor") == "amd" and gpu.get("gfx")) else 4096
+        notes.append(f"the graphics memory size is unknown here; Misa assumes {vram // 1024} GB (Tune measures the real limits)")
+    unified = bool((gpu or {}).get("unified"))
+    ram_total = ((hw.get("ram") or {}).get("total_mb")) or 16384
+    display = bool((gpu or {}).get("display"))
+
+    # memory the desktop keeps: ComfyUI reserves a little by itself; a card that also drives the screen gets more
+    reserve_gb = to_num(settings.get("reserve_vram_gb"), None)
+    if reserve_gb is None and display and not cpu_only and not unified:
+        reserve_gb = 0.8 if vram <= 12288 else 1.2
+        notes.append(f"this card also drives the screen: {reserve_gb:g} GB of graphics memory is left for the desktop")
+    free = max(0, vram - int((reserve_gb or 0.4) * 1024)) if not cpu_only else 0
+    if unified:
+        free = int(ram_total * 0.65)
+        if (gpu or {}).get("apu") and vram:
+            free = min(free, int(vram * 0.9))   # an APU may use its carve-out + GTT, not all of the RAM
+
+    w_mb = (mi or {}).get("weights_mb") or 2000
+    te_mb = (mi or {}).get("te_mb") or 0
+    dtype = (mi or {}).get("dtype") or "?"
+
+    # --- weight precision (diffusion-only models are loaded by UNETLoader, which can store weights in fp8)
+    weights = settings.get("weights")
+    dit = fam_name in ("flux_dev", "flux_schnell", "chroma", "flux2", "zimage", "lumina2", "qwen_image", "sd3")
+    if weights == "auto":
+        weights = "default"
+        if dit and not (mi or {}).get("all_in_one") and not cpu_only and dtype in ("BF16", "F16", "F32"):
+            if w_mb * 1.15 > free:
+                weights = "fp8_e4m3fn_fast" if fp8_compute(gpu) else "fp8_e4m3fn"
+                notes.append(f"the model ({human_mb(w_mb)}, {dtype}) is larger than the free graphics memory "
+                             f"({human_mb(free)}): its weights are stored in fp8 (half the size)")
+    eff_w = w_mb / 2 if weights.startswith("fp8") and dtype in ("BF16", "F16") else w_mb
+
+    # --- ComfyUI memory mode
+    vm = settings.get("vram_mode")
+    if vm == "auto":
+        if cpu_only:
+            vm = "cpu"
+            notes.append("no usable graphics card: everything runs on the CPU (slow; small sizes are chosen)"
+                         if backend == "cpu" else
+                         f"no graphics card found although ComfyUI's PyTorch is the {backend} build: everything runs "
+                         "on the CPU (slow). ./misa.sh --gpu-check shows why")
+        elif unified:
+            vm = "normal"
+        elif vram and vram < 3500:
+            vm = "no"
+            notes.append(f"very little graphics memory ({human_mb(vram)}): ComfyUI keeps the weights in RAM")
+        elif vram and vram < 6000 and eff_w > free * 0.8:
+            vm = "low"
+            notes.append("small graphics card: ComfyUI streams the model in parts (lowvram)")
+        else:
+            vm = "normal"
+    flag = {"high": "--highvram", "low": "--lowvram", "no": "--novram", "gpu_only": "--gpu-only", "cpu": "--cpu"}.get(vm)
+    if flag:
+        launch.append(flag)
+    if reserve_gb and not cpu_only:
+        launch += ["--reserve-vram", f"{reserve_gb:g}"]
+
+    att = settings.get("attention")
+    if att != "auto":
+        launch.append({"pytorch": "--use-pytorch-cross-attention", "split": "--use-split-cross-attention",
+                       "quad": "--use-quad-cross-attention", "sage": "--use-sage-attention",
+                       "flash": "--use-flash-attention"}[att])
+    vp = settings.get("vae_precision")
+    if vp != "auto":
+        launch.append({"fp16": "--fp16-vae", "bf16": "--bf16-vae", "fp32": "--fp32-vae"}[vp])
+    prev = settings.get("preview")
+    if prev == "auto":
+        prev = "none" if cpu_only else "latent2rgb"
+    launch += ["--preview-method", "none" if prev == "none" else prev]
+
+    # --- picture size: the family's native size, smaller when memory says so
+    cap = fam["res"]
+    act_mb_per_mp = fam["act_gb_mp"] * 1024
+    if cpu_only:
+        cap = min(cap, 512 if fam_name in ("sd15", "sd2") else 768)
+    elif not unified:
+        # weights that do not fit are streamed by ComfyUI, so at least 40% of the card stays for the picture itself
+        left = free - min(eff_w, free * 0.6) if vm in ("normal", "high", "gpu_only") else free * 0.6
+        while cap > 512 and (cap * cap / 1e6) * act_mb_per_mp > max(left, 0) + 64:
+            cap -= 128
+        if cap < fam["res"]:
+            notes.append(f"picture size {cap}x{cap} instead of {fam['res']}x{fam['res']}: more would not fit "
+                         f"next to the model in graphics memory")
+    width = to_num(settings.get("width"), cap, int)
+    height = to_num(settings.get("height"), cap, int)
+    width, height = _round8(width), _round8(height)
+    mp = width * height / 1e6
+
+    # --- tiled VAE decoding: big pictures or a tight card
+    vt = settings.get("vae_tiled")
+    if vt == "auto":
+        decode_mb = mp * (2600 if fam["latent"] == "sd" else 3400)
+        tight = not cpu_only and not unified and decode_mb > max(free - eff_w * 0.3, 0)
+        vt = "on" if (mp > 2.2 or tight) else "off"
+        if vt == "on":
+            notes.append("the picture is decoded in tiles (saves graphics memory at the very end)")
+
+    fast = bool((mi or {}).get("fast"))
+    steps = to_num(settings.get("steps"), fam["steps"] if not fast or fam_name == "flux_schnell" else
+                   (8 if fam_name in ("sdxl", "sd15", "sd2") else min(fam["steps"], 8)), int)
+    cfg = to_num(settings.get("cfg"), fam["cfg"] if not fast else (1.5 if fam["neg"] and fam_name in ("sdxl", "sd15", "sd2") else fam["cfg"]))
+    sampler = settings.get("sampler") if settings.get("sampler") != "auto" else \
+        ("euler_ancestral" if fast and fam_name in ("sdxl", "sd15", "sd2") else fam["sampler"])
+    scheduler = settings.get("scheduler") if settings.get("scheduler") != "auto" else \
+        ("sgm_uniform" if fast and fam_name in ("sdxl", "sd15", "sd2") else fam["scheduler"])
+    if fast and fam_name in ("sdxl", "sd15", "sd2"):
+        notes.append("a fast (turbo/lightning/LCM-style) model: few steps and low guidance")
+
+    extra = shlex.split(settings.get("extra_comfy_args") or "") if settings.get("extra_comfy_args") else []
+    need = eff_w + (te_mb if vm == "gpu_only" else 0) + mp * act_mb_per_mp
+    return {
+        "family": fam_name, "backend": backend, "launch": launch + extra, "notes": notes,
+        "gen": {"width": width, "height": height, "steps": max(1, steps), "cfg": cfg, "sampler": sampler,
+                "scheduler": scheduler, "weights": weights, "vae_tiled": vt == "on", "batch": settings.get("batch"),
+                "guidance": fam.get("guidance"), "shift": fam.get("shift")},
+        "vram_mode": vm, "need_mb": int(need), "free_mb": int(free), "gpu": (gpu or {}).get("name"),
+    }
+
+
+def plan_summary(plan, mi=None):
+    g = plan["gen"]
+    fam = FAMILIES.get(plan["family"], {}).get("label", plan["family"])
+    lines = [f"Model type:    {fam}" + (f"  ({mi.get('dtype')}, {human_mb(mi.get('weights_mb'))})" if mi and mi.get("weights_mb") else ""),
+             f"Engine:        PyTorch {plan['backend']}, memory mode {plan['vram_mode']}"
+             + (f", weights {g['weights']}" if g["weights"] != "default" else ""),
+             f"Picture:       {g['width']}x{g['height']}, {g['steps']} steps, cfg {g['cfg']:g}"
+             + (f", guidance {g['guidance']:g}" if g.get("guidance") else "")
+             + f", {g['sampler']}/{g['scheduler']}" + (", tiled decode" if g["vae_tiled"] else ""),
+             f"Memory:        about {human_mb(plan['need_mb'])} needed, {human_mb(plan['free_mb'])} free on the card"
+             if plan["free_mb"] else "Memory:        CPU / shared memory"]
+    if plan["launch"]:
+        lines.append("ComfyUI flags: " + " ".join(plan["launch"]))
+    return lines
+
+
+# --------------------------------------------------------------------------
+# Network (the ONLY place Misa opens a URL)
+# --------------------------------------------------------------------------
+def _https(url):
+    if urllib.parse.urlparse(url).scheme != "https":
+        raise RuntimeError(f"refusing non-https URL: {url[:80]}")
+    return url
+
+
+def http_open(target, timeout, local=False, headers=None):
+    """Remote addresses must be https; local=True is for Misa's own ComfyUI on this PC (plain http expected).
+    Anything else (file:, ftp:, ...) is refused. Use as a context manager, like urlopen."""
+    req = target if isinstance(target, urllib.request.Request) else urllib.request.Request(
+        target, headers=dict({"User-Agent": f"Misa/{MISA_VERSION}"}, **(headers or {})))
+    url = req.full_url
+    if local:
+        if urllib.parse.urlparse(url).scheme not in ("http", "https"):
+            raise RuntimeError(f"refusing URL: {url[:80]}")
+        # never send requests for our own server through a proxy
+        return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout)
+    _https(url)
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if token and urllib.parse.urlparse(url).hostname == "huggingface.co":
+        # gated models (FLUX.1 dev, SD3...) need the token; "unredirected" so it is never sent on to the file CDN
+        req.add_unredirected_header("Authorization", "Bearer " + token.strip())
+    return urllib.request.urlopen(req, timeout=timeout)  # nosec B310 - scheme checked just above
+
+
+def fetch_text(url, limit=4_000_000):
+    with http_open(url, 30) as r:
+        return r.read(limit).decode("utf-8", errors="replace")
+
+
+class DownloadCut(RuntimeError):
+    """The connection broke; the .part file is kept and the next try continues from where it stopped."""
+
+
+def download(url, dest, digest=None, limit=MAX_DOWNLOAD, ask_unverified=True, quiet=False, progress=None):
+    """Download url to dest with a progress bar; verify SHA256 when a 'sha256:<hex>' digest is given.
+    A mismatch always aborts; a missing digest asks before keeping the file. A cut download keeps dest.part and
+    the next call continues it (HTTP Range) instead of starting again."""
+    h = hashlib.sha256()
+    part = dest + ".part"
+    have = os.path.getsize(part) if os.path.isfile(part) else 0
+    try:
+        r = http_open(url, 60, headers={"Range": f"bytes={have}-"} if have else None)
+    except urllib.error.HTTPError as e:
+        if e.code != 416 or not have:
+            raise
+        r = http_open(url, 60)          # the old part no longer matches the file: start again
+        have = 0
+    with r:
+        length = int(r.headers.get("Content-Length") or 0)
+        m = re.match(r"bytes (\d+)-", r.headers.get("Content-Range") or "")
+        resumed = have and getattr(r, "status", 200) == 206 and m and int(m.group(1)) == have
+        if not resumed:
+            have = 0
+        total = (have + length) if length else 0
+        if total > limit:
+            raise RuntimeError(f"download refused: {human_mb(total / 2**20)} is larger than the "
+                               f"{human_mb(limit / 2**20)} limit.")
+        free = shutil.disk_usage(os.path.dirname(os.path.abspath(dest)) or ".").free
+        if length and free < length * 1.2 + 2**30:
+            raise RuntimeError(f"not enough free disk space: need about {human_mb(length * 1.2 / 2**20)}, "
+                               f"have {human_mb(free / 2**20)}.")
+        if resumed and not quiet:
+            info(f"Continuing the earlier download from {human_mb(have / 2**20)} ...")
+            with open(part, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+        done = have
+        try:
+            with open(part, "ab" if resumed else "wb") as f:
+                while True:
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    if done + len(chunk) > limit:
+                        raise RuntimeError("download refused: larger than announced and above the size limit.")
+                    f.write(chunk)
+                    h.update(chunk)
+                    done += len(chunk)
+                    if progress is not None:
+                        progress[dest] = (done, total)
+                    if total and sys.stdout.isatty() and not quiet:
+                        pct = done * 100 // total
+                        print(f"\r  [{'#' * (pct // 4):<25}] {pct:3d}%  {human_mb(done / 2**20)}", end="", flush=True)
+            if total and sys.stdout.isatty() and not quiet:
+                print()
+            if total and done < total:
+                raise DownloadCut("the download was cut off before the end; run it again to continue.")
+            if total and done > total:
+                raise RuntimeError("the server sent more data than it announced; the download was discarded.")
+        except (DownloadCut, OSError, http.client.HTTPException, KeyboardInterrupt) as e:
+            if total and sys.stdout.isatty() and not quiet:
+                print()
+            if isinstance(e, OSError) and getattr(e, "errno", None) == errno.ENOSPC:
+                with contextlib.suppress(OSError):
+                    os.remove(part)     # a full disk breaks everything else too: give the space back at once
+                free = shutil.disk_usage(os.path.dirname(os.path.abspath(dest)) or ".").free
+                raise RuntimeError(f"the disk is full ({human_mb(free / 2**20)} free after removing the unfinished "
+                                   "file). Free some space (Manual Settings -> Free disk space, or delete models "
+                                   "you do not use in menu 5) and try again.") from e
+            if done:                    # keep what arrived; the next try continues it
+                if isinstance(e, (KeyboardInterrupt, DownloadCut)):
+                    raise
+                raise DownloadCut(f"the download stopped at {human_mb(done / 2**20)}"
+                                  + (f" of {human_mb(total / 2**20)}" if total else "")
+                                  + f" ({e}); run it again to continue from there.") from e
+            raise
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.remove(part)
+            raise
+    want = (digest or "").split(":", 1)[-1].lower()
+    if want:
+        if h.hexdigest() != want:
+            os.remove(part)
+            raise RuntimeError("SHA256 mismatch - download discarded (corrupt or tampered).")
+        if not quiet:
+            ok("SHA256 verified.")
+    elif ask_unverified:
+        warn("No checksum is published for this file, so it cannot be verified.")
+        if not yes("Keep the unverified file anyway?", False):
+            os.remove(part)
+            raise RuntimeError("download refused: no checksum to verify it against.")
+    os.replace(part, dest)
+    return h.hexdigest()
+
+
+def safe_extract(archive, dest):
+    """Extract a zip/tar archive, refusing paths, links or devices that would escape the destination."""
+    dest = os.path.abspath(dest)
+    if archive.lower().endswith(".zip"):
+        with zipfile.ZipFile(archive) as z:
+            for n in z.namelist():
+                t = os.path.abspath(os.path.join(dest, n))
+                if os.path.commonpath([t, dest]) != dest:
+                    raise RuntimeError(f"unsafe path in archive: {n}")
+            z.extractall(dest)  # nosec B202 - checked above
+        return
+    with tarfile.open(archive) as t:
+        for m in t.getmembers():
+            tp = os.path.abspath(os.path.join(dest, m.name))
+            bad = os.path.commonpath([tp, dest]) != dest or m.isdev()
+            if m.issym():
+                lt = os.path.abspath(os.path.join(os.path.dirname(tp), m.linkname))
+                bad = bad or os.path.isabs(m.linkname) or os.path.commonpath([lt, dest]) != dest
+            elif m.islnk():
+                lt = os.path.abspath(os.path.join(dest, m.linkname))
+                bad = bad or os.path.commonpath([lt, dest]) != dest
+            if bad:
+                raise RuntimeError(f"unsafe path in archive: {m.name}")
+        if hasattr(tarfile, "data_filter"):
+            t.extractall(dest, filter="data")  # nosec B202 - checked above, plus Python's own filter
+        else:
+            t.extractall(dest)  # nosec B202 - members checked above
+
+
+def git_cmd(*args, cwd=None, timeout=600):
+    """Run git without ever asking for a password (a private or wrong URL fails instead of hanging)."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="true")
+    return subprocess.run(["git"] + list(args), cwd=cwd, capture_output=True, text=True, timeout=timeout,
+                          env=env, errors="replace")
+
+
+def _semver(tag):
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", tag.strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def latest_comfy_release():
+    """(tag, commit) of the newest ComfyUI release (vX.Y.Z), read with `git ls-remote` (no GitHub API, no rate
+    limit). The commit pins the update: what is installed must be exactly this commit."""
+    r = git_cmd("ls-remote", "--tags", COMFY_GIT, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError("cannot reach GitHub to look for ComfyUI updates" +
+                           (": " + r.stderr.strip().splitlines()[-1][:160] if r.stderr.strip() else ""))
+    sha = {}
+    for ln in r.stdout.splitlines():
+        if "\trefs/tags/" not in ln:
+            continue
+        h, ref = ln.split("\t", 1)
+        name = ref.rsplit("/", 1)[-1]
+        if name.endswith("^{}"):                 # an annotated tag: the line with ^{} names the commit itself
+            sha[name[:-3]] = h
+        else:
+            sha.setdefault(name, h)
+    good = sorted((t for t in sha if _semver(t)), key=_semver)
+    if not good:
+        raise RuntimeError("no ComfyUI release tags found")
+    return good[-1], sha[good[-1]]
+
+
+def latest_comfy_tag():
+    return latest_comfy_release()[0]
+
+
+# --------------------------------------------------------------------------
+# Engine: ComfyUI + its own Python + PyTorch
+# --------------------------------------------------------------------------
+TORCH_INDEXES = {   # newest first; the first one pip accepts is used
+    # cu130 is PyTorch's stable CUDA build (also what plain PyPI ships on Linux), so PyPI is the fallback when
+    # download.pytorch.org is blocked
+    "cuda": ["https://download.pytorch.org/whl/cu130", None],
+    # PyTorch 2.15 ships ROCm 10.0 and 7.14 wheels (built on AMD's TheRock; the ROCm libraries come as a pip
+    # dependency, so only the amdgpu kernel driver is needed from the system). Older indexes stay as a last resort
+    # (they serve older PyTorch releases). Checked 2026-12-06 against the 2.15 release notes.
+    "rocm": ["https://download.pytorch.org/whl/rocm10.0", "https://download.pytorch.org/whl/rocm7.14",
+             "https://download.pytorch.org/whl/rocm7.2", "https://download.pytorch.org/whl/rocm6.4"],
+    "xpu": ["https://download.pytorch.org/whl/xpu"],
+    "cpu": ["https://download.pytorch.org/whl/cpu", None],     # PyPI's build is bigger but runs on the CPU too
+    "mps": [None],          # macOS: the normal PyPI wheels include Metal (MPS)
+}
+
+
+# CUDA 13 builds need a driver for CUDA 13 (>= 580) and a Turing or newer card; PyTorch 2.14 is the last release with
+# CUDA 12.6 wheels, which still run on Maxwell/Pascal/Volta and on any driver for CUDA 12.x (minor-version compatibility)
+TORCH_LEGACY_CUDA = ("https://download.pytorch.org/whl/cu126", "torch<2.15")
+
+
+def _cc(gpu):
+    m = re.fullmatch(r"(\d+)\.(\d+)", str((gpu or {}).get("compute_cap") or ""))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def torch_choice(backend, gpu=None, drv=None):
+    """(index list, torch requirement, why) for this card and driver. Pure: unit-tested over a hardware matrix."""
+    if backend != "cuda":
+        return None, "torch", ""
+    cc = _cc(gpu)
+    dcuda = _ver_tuple((drv or {}).get("driver_cuda")) if (drv or {}).get("driver_cuda") else None
+    if cc and cc < (7, 5):
+        return [TORCH_LEGACY_CUDA[0]], TORCH_LEGACY_CUDA[1], (
+            f"this card (compute {cc[0]}.{cc[1]}) is older than the newest PyTorch supports: PyTorch 2.14 with CUDA 12.6")
+    if dcuda and dcuda < (12, 0):
+        return None, "torch", (f"the NVIDIA driver only runs CUDA {drv.get('driver_cuda')}; PyTorch needs at least "
+                               "CUDA 12 (driver 525 or newer). Update the driver, then Manual Settings -> Repair engine")
+    if dcuda and dcuda < (13, 0):
+        if cc and cc >= (10, 0):
+            return None, "torch", (f"an RTX 50-series / Blackwell card needs a driver for CUDA 13 (580 or newer); this "
+                                   f"one runs CUDA {drv.get('driver_cuda')}. Update the driver, then Repair engine")
+        return [TORCH_LEGACY_CUDA[0]], TORCH_LEGACY_CUDA[1], (
+            f"the NVIDIA driver runs CUDA up to {drv.get('driver_cuda')}: PyTorch 2.14 with CUDA 12.6 "
+            "(a driver update to 580+ allows the newest PyTorch)")
+    return None, "torch", ""
+
+
+def torch_indexes(backend, channel="stable"):
+    over = os.environ.get("MISA_TORCH_INDEX")
+    if over:
+        return [None if over == "pypi" else over]
+    idx = TORCH_INDEXES.get(backend, TORCH_INDEXES["cpu"])
+    if channel == "nightly":
+        return [u.replace("/whl/", "/whl/nightly/") if u else None for u in idx[:1]]
+    return idx
+
+
+def _py_in(prefix):
+    for rel in (("bin", "python3"), ("bin", "python"), ("python.exe",), ("Scripts", "python.exe")):
+        p = os.path.join(prefix, *rel)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def engine_python():
+    """The Python that runs ComfyUI: Misa's portable one (packages installed into it) or the venv."""
+    return _py_in(PATHS.py_portable) or _py_in(PATHS.venv)
+
+
+def py_version(py, patient=False):
+    """(major, minor, micro) of a Python, or None when it does not start. patient=True tries twice with a long wait
+    (a cold drive or a virus scanner can make the first start slow) before calling it broken."""
+    for wait in ((30, 120) if patient else (30,)):
+        out = run_quiet([py, "-c", "import sys; print('%d.%d.%d' % sys.version_info[:3])"], timeout=wait).strip()
+        m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", out.splitlines()[-1] if out else "")
+        if m:
+            return tuple(int(x) for x in m.groups())
+    return None
+
+
+def system_python():
+    """A system Python ComfyUI can use (3.10 or newer, with venv + ensurepip), or None."""
+    cands = []
+    for name in ("python3.12", "python3.13", "python3.11", "python3.14", "python3.10", "python3"):
+        p = shutil.which(name)
+        if p and os.path.realpath(p) not in [os.path.realpath(x) for x in cands]:
+            cands.append(p)
+    for p in cands:
+        v = py_version(p)
+        if v and v >= MIN_ENGINE_PY:
+            if "ok" in run_quiet([p, "-c", "import venv, ensurepip; print('ok')"], timeout=30):
+                return p
+    return None
+
+
+def portable_triple():
+    m = platform.machine().lower()
+    arch = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(m)
+    if not arch:
+        return None
+    if IS_MAC:
+        return f"{arch}-apple-darwin"
+    if sys.platform.startswith("linux"):
+        return f"{arch}-unknown-linux-gnu"
+    return None
+
+
+def install_portable_python():
+    """Fetch python-build-standalone (relocatable CPython) into runtime/python, SHA256-verified from the
+    release's SHA256SUMS file. Returns the python path."""
+    triple = portable_triple()
+    if not triple:
+        raise RuntimeError("no portable Python is published for this system")
+    base = f"https://github.com/{PY_STANDALONE_REPO}/releases/latest/download/"
+    sums = fetch_text(base + "SHA256SUMS")
+    pat = re.compile(r"^([0-9a-f]{64})\s+(cpython-" + re.escape(ENGINE_PY) + r"\.\d+\+\d+-" + re.escape(triple)
+                     + r"-install_only\.tar\.gz)$", re.M)
+    found = pat.findall(sums)
+    if not found:
+        raise RuntimeError("the portable Python release has no build for " + triple)
+    digest, name = sorted(found, key=lambda x: int(re.search(r"3\.\d+\.(\d+)", x[1]).group(1)))[-1]
+    tmp = tempfile.mkdtemp(prefix="misa-py-", dir=PATHS.bin)
+    try:
+        arch = os.path.join(tmp, name)
+        info(f"Downloading portable Python ({name.split('-install')[0]})...")
+        download(base + name, arch, "sha256:" + digest)
+        safe_extract(arch, tmp)
+        src = os.path.join(tmp, "python")
+        if not _py_in(src):
+            raise RuntimeError("the portable Python archive did not contain python/bin/python3")
+        os.makedirs(PATHS.runtime, exist_ok=True)
+        if os.path.exists(PATHS.py_portable):
+            shutil.rmtree(PATHS.py_portable)
+        os.replace(src, PATHS.py_portable)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    py = _py_in(PATHS.py_portable)
+    ok(f"Portable Python {'.'.join(map(str, py_version(py) or ()))} installed in runtime/python.")
+    return py
+
+
+def ensure_engine_python(settings):
+    """Make sure a Python for ComfyUI exists; returns its path. Picks portable or system per the setting."""
+    py = engine_python()
+    if py and py_version(py, patient=True):
+        for old in glob.glob(PATHS.py_portable + ".broken-*"):       # a working Python again: old copies can go
+            shutil.rmtree(old, ignore_errors=True)
+        return py
+    if py:
+        warn("The Python environment for ComfyUI does not start on this PC (it was made on another system).")
+        if _py_in(PATHS.venv) == py:
+            shutil.rmtree(PATHS.venv, ignore_errors=True)
+        elif _py_in(PATHS.py_portable) == py:
+            try:
+                os.replace(PATHS.py_portable, f"{PATHS.py_portable}.broken-{time.strftime('%Y%m%d-%H%M%S')}")
+            except OSError as e:
+                raise RuntimeError(f"cannot move the broken runtime/python aside ({e.strerror or e}); "
+                                   "delete runtime/python by hand and start Misa again") from None
+    choice = settings.get("python")
+    sysp = system_python() if choice != "portable" else None
+    if choice == "system" and not sysp:
+        raise RuntimeError("no suitable system Python (3.10+ with venv) was found; set Python to 'auto' or 'portable'")
+    if sysp and choice in ("auto", "system"):
+        info(f"Creating a Python environment for ComfyUI from {sysp} ...")
+        r = subprocess.run([sysp, "-m", "venv", PATHS.venv], capture_output=True, text=True, errors="replace")
+        if r.returncode != 0 or not _py_in(PATHS.venv):
+            raise RuntimeError("could not create the Python environment: " + (r.stderr.strip()[-300:] or "unknown error"))
+        return _py_in(PATHS.venv)
+    return install_portable_python()
+
+
+def engine_env(settings=None, hw=None):
+    """Environment for the ComfyUI process and for pip: offline-first, no telemetry, own caches."""
+    env = os.environ.copy()
+    for k in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
+        env.pop(k, None)
+    env.update({"PYTHONNOUSERSITE": "1", "PYTHONUNBUFFERED": "1", "PYTHONUTF8": "1", "DO_NOT_TRACK": "1",
+                "HF_HUB_DISABLE_TELEMETRY": "1", "COMFYUI_DISABLE_PRODUCT_TIPS": "1",
+                "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_CACHE_DIR": PATHS.pip_cache,
+                "HF_HOME": os.path.join(PATHS.data, "hf-home"), "TORCH_HOME": os.path.join(PATHS.data, "torch-home")})
+    if settings is None or settings.get("offline"):
+        env.update({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"})
+    if hw:
+        g = pick_gpu(hw) or {}
+        ov = hsa_override(g)
+        if ov and "HSA_OVERRIDE_GFX_VERSION" not in env:
+            env["HSA_OVERRIDE_GFX_VERSION"] = ov
+    return env
+
+
+def _log_line(text):
+    with contextlib.suppress(OSError):
+        os.makedirs(PATHS.logs, exist_ok=True)
+        with open(PATHS.install_log, "a", encoding="utf-8") as f:
+            f.write(text if text.endswith("\n") else text + "\n")
+
+
+def run_logged(cmd, env=None, cwd=None, timeout=7200, label=""):
+    """Run a long command (pip, git), keep its whole output in logs/install.log and show one live status line."""
+    _log_line(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {label}: {' '.join(shlex.quote(str(x)) for x in cmd)}")
+    tail_ = []
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=cwd, text=True,
+                             errors="replace", bufsize=1, start_new_session=not IS_WIN)
+    except OSError as e:
+        _log_line(f"could not start: {e}")
+        return 127, str(e)
+
+    def kill_all():
+        # the whole process group: git-remote-https under git, build steps under pip keep the pipe open otherwise
+        try:
+            os.killpg(p.pid, signal.SIGKILL) if not IS_WIN else p.kill()
+        except OSError:
+            with contextlib.suppress(OSError):
+                p.kill()
+    tty = sys.stdout.isatty()
+    watchdog = threading.Timer(timeout, kill_all)    # a command that hangs without printing anything is stopped too
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        with p.stdout:
+            for line in p.stdout:
+                _log_line(line.rstrip("\n"))
+                tail_ = (tail_ + [line.rstrip()])[-40:]
+                if tty and line.strip():
+                    print("\r  " + c(clean_text(line.strip())[:max(20, shutil.get_terminal_size((100, 20)).columns - 4)],
+                                     "dim") + "\033[K", end="", flush=True)
+        rc = p.wait()
+    except KeyboardInterrupt:
+        kill_all()                  # its own session does not get the terminal's Ctrl+C, so stop it here
+        raise
+    finally:
+        watchdog.cancel()
+    if tty:
+        print("\r\033[K", end="")
+    _log_line(f"=== exit {rc}")
+    return rc, "\n".join(tail_)
+
+
+def log_gist(tail, keep=4):
+    """The lines of a pip/git log that say what went wrong (ERROR/fatal), not the pages of retries before them.
+    The whole output stays in logs/install.log."""
+    lines = [ln.strip() for ln in (tail or "").splitlines() if ln.strip()]
+    errs = [ln for ln in lines if re.match(r"(ERROR|error|fatal|FATAL)\b", ln)]
+    pick = errs or [ln for ln in lines if not ln.startswith(("WARNING", "Retrying", "  "))] or lines
+    net = next((ln for ln in lines if any(h in ln.lower() for h in NET_FAIL_HINTS)), None)
+    out = [net[-240:]] if net and net not in pick else []     # keeps the "you are offline" advice possible
+    for ln in pick:
+        if ln not in out:
+            out.append(ln[:240])
+    return "\n".join("    " + ln for ln in out[-keep:]) + "\n    (the whole output is in logs/install.log)"
+
+
+def pip_install(py, args, settings=None, label="pip"):
+    cmd = [py, "-m", "pip", "install", "--disable-pip-version-check", "--cache-dir", PATHS.pip_cache] + args
+    return run_logged(cmd, env=engine_env(settings), label=label)
+
+
+TORCH_PROBE = r"""
+import json, sys
+out = {"python": "%d.%d.%d" % sys.version_info[:3]}
+try:
+    import torch
+    out["torch"] = torch.__version__
+    out["hip"] = getattr(torch.version, "hip", None)
+    out["cuda"] = getattr(torch.version, "cuda", None)
+    if out["hip"]:
+        try:
+            out["arch_list"] = list(torch.cuda.get_arch_list())    # the gfx targets this ROCm build has code for
+        except Exception:
+            pass
+    devs = []
+    if torch.cuda.is_available():
+        for i in range(torch.cuda.device_count()):
+            p = torch.cuda.get_device_properties(i)
+            free, total = torch.cuda.mem_get_info(i)
+            devs.append({"type": "cuda", "name": p.name, "vram_total": total, "vram_free": free,
+                         "cc": "%d.%d" % (p.major, p.minor), "arch": getattr(p, "gcnArchName", "")})
+    elif hasattr(torch, "xpu") and torch.xpu.is_available():
+        for i in range(torch.xpu.device_count()):
+            p = torch.xpu.get_device_properties(i)
+            devs.append({"type": "xpu", "name": p.name, "vram_total": p.total_memory, "vram_free": p.total_memory})
+    elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        devs.append({"type": "mps", "name": "Apple GPU", "vram_total": 0, "vram_free": 0})
+    out["devices"] = devs
+    for mod in ("xformers", "sageattention", "flash_attn"):
+        try:
+            __import__(mod)
+            out.setdefault("extras", []).append(mod)
+        except Exception:
+            pass
+except Exception as e:
+    out["error"] = "%s: %s" % (type(e).__name__, e)
+print("MISA_PROBE " + json.dumps(out))
+"""
+
+
+def probe_torch(py, settings=None, hw=None):
+    """Ask the engine's PyTorch what it sees. Returns a dict (with 'error' when PyTorch is missing or broken)."""
+    out = run_quiet([py, "-I", "-c", TORCH_PROBE], timeout=180, env=engine_env(settings, hw))
+    m = re.search(r"^MISA_PROBE (\{.*\})$", out, re.M)
+    if not m:
+        return {"error": (out.strip().splitlines() or ["no answer"])[-1][:300]}
+    try:
+        return json.loads(m.group(1))
+    except ValueError:
+        return {"error": "unreadable probe answer"}
+
+
+def comfy_version():
+    m = re.search(r'__version__\s*=\s*"([^"]+)"', read_small(os.path.join(PATHS.comfy, "comfyui_version.py")))
+    return m.group(1) if m else None
+
+
+def comfy_at_least(version, have=None):
+    """True when the installed ComfyUI (or `have`) is this version or newer ('0.48.0'). Unknown counts as no."""
+    have = comfy_version() if have is None else have
+    a, b = _semver("v" + str(have or "").lstrip("v")), _semver("v" + str(version).lstrip("v"))
+    return bool(a and b) and a >= b
+
+
+def background_removal_problem(have=None):
+    """None when this ComfyUI has native background removal (BiRefNet), else what to do in plain words."""
+    if comfy_at_least(MIN_COMFY_BIREFNET, have):
+        return None
+    return (f"background removal (BiRefNet) needs ComfyUI {MIN_COMFY_BIREFNET} or newer; this one is "
+            f"{have or comfy_version() or 'unknown'}. Menu 7 (Update) moves ComfyUI to the newest release.")
+
+
+def engine_installed():
+    """ComfyUI and its Python are there and the first install finished (a cut install is not 'installed')."""
+    return (os.path.isfile(os.path.join(PATHS.comfy, "main.py")) and bool(engine_python())
+            and not os.path.exists(PATHS.install_mark))
+
+
+def engine_help(settings=None):
+    """Which options this ComfyUI understands (read from its own argument table, no Python start needed)."""
+    if RT.engine_help is None:
+        RT.engine_help = read_small(os.path.join(PATHS.comfy, "comfy", "cli_args.py"))
+    return RT.engine_help
+
+
+def comfy_has_flag(flag):
+    return ('"%s"' % flag) in engine_help() or ("'%s'" % flag) in engine_help()
+
+
+def _expected_torch_kind(backend):
+    return {"cuda": "cuda", "rocm": "hip", "xpu": "xpu", "mps": "mps", "cpu": "cpu"}.get(backend, "cpu")
+
+
+def torch_matches(probe, backend):
+    """True when the installed PyTorch is the build for this backend (a CUDA build on an AMD card is not)."""
+    if not probe or probe.get("error") or not probe.get("torch"):
+        return False
+    kind = _expected_torch_kind(backend)
+    if kind == "hip":
+        return bool(probe.get("hip"))
+    if kind == "cuda":
+        return bool(probe.get("cuda")) and not probe.get("hip")
+    if kind == "xpu":
+        return "xpu" in str(probe.get("torch"))
+    if kind == "cpu":
+        return True
+    return True
+
+
+def install_torch(py, backend, settings, hw=None):
+    """Install the PyTorch build for this backend (and, on NVIDIA, for this card and driver), newest index first."""
+    last = ""
+    idxs, req = torch_indexes(backend, settings.get("torch_channel")), "torch"
+    if hw and not os.environ.get("MISA_TORCH_INDEX"):
+        chosen, req, why = torch_choice(backend, pick_gpu(hw), driver_info(hw))
+        if why and not chosen:
+            warn("PyTorch would not be able to use this card: " + why + ".")
+        elif why:
+            info("PyTorch choice: " + why + ".")
+        idxs = chosen or idxs
+    for idx in idxs:
+        args = ["--upgrade", req, "torchvision", "torchaudio"]
+        if settings.get("torch_channel") == "nightly":
+            args.insert(0, "--pre")
+        if idx:
+            args += ["--index-url", idx] if backend != "cuda" else ["--extra-index-url", idx]
+        if last and not idx:
+            info("PyTorch's own download server did not work; trying the standard Python package index (PyPI).")
+        info(f"Installing PyTorch for {backend}" + (f" from {idx.rsplit('/', 1)[-1]}" if idx else " from PyPI") +
+             " (a large download the first time; kept in bin/pip-cache) ...")
+        rc, tail_ = pip_install(py, args, settings, label=f"torch {backend}")
+        if rc == 0:
+            return True
+        last = tail_
+    raise RuntimeError("PyTorch could not be installed:\n" + log_gist(last))
+
+
+def fetch_comfy_tag(tag, expect=None):
+    """Fetch a release tag into the existing ComfyUI clone (nothing changes in the working files yet).
+    Returns (commit, commit_time). Refuses when the tag points to another commit than ls-remote announced."""
+    r = git_cmd("fetch", "--depth", "1", "origin", "tag", tag, "--no-tags", cwd=PATHS.comfy)
+    if r.returncode != 0:
+        raise RuntimeError("git fetch failed: " + (r.stderr.strip().splitlines() or ["?"])[-1][:200])
+    got = git_cmd("rev-parse", f"{tag}^{{commit}}", cwd=PATHS.comfy).stdout.strip()
+    if expect and got != expect:
+        raise RuntimeError(f"ComfyUI {tag} changed between the check and the download ({expect[:10]} -> {got[:10]}); "
+                           "not installed. Try again later.")
+    when = git_cmd("log", "-1", "--format=%ct", got, cwd=PATHS.comfy).stdout.strip()
+    return got, int(when) if is_uint(when) else 0
+
+
+def checkout_comfy(tag, expect=None):
+    """Get ComfyUI at a release tag: a fresh shallow clone, or a fetch + checkout in the existing one
+    (custom_nodes/ and other untracked files stay). `expect` pins the commit. Returns the commit that was checked
+    out before (or None)."""
+    if not shutil.which("git"):
+        raise RuntimeError("git is needed to download ComfyUI (CachyOS/Arch: sudo pacman -S git; Debian/Ubuntu: sudo apt install git)")
+    if os.path.isdir(os.path.join(PATHS.comfy, ".git")):
+        clear_stale_git_lock(PATHS.comfy)
+        prev = git_cmd("rev-parse", "HEAD", cwd=PATHS.comfy).stdout.strip() or None
+        fetch_comfy_tag(tag, expect)
+        r = git_cmd("checkout", "-q", "--force", tag, cwd=PATHS.comfy)
+        if r.returncode != 0:
+            raise RuntimeError("git checkout failed: " + (r.stderr.strip().splitlines() or ["?"])[-1][:200])
+        return prev
+    if os.path.exists(PATHS.comfy) and os.listdir(PATHS.comfy):
+        if os.path.isfile(os.path.join(PATHS.comfy, "main.py")):
+            raise RuntimeError("bin/ComfyUI is a ComfyUI copy without git; Misa cannot update it in place. "
+                               "Move it away (keep custom_nodes/) and run the update again.")
+        raise RuntimeError("bin/ComfyUI exists but is not a ComfyUI folder; move it away first")
+    tmp = PATHS.comfy + ".new"
+    shutil.rmtree(tmp, ignore_errors=True)
+    rc, tail_ = run_logged(["git", "-c", "advice.detachedHead=false", "clone", "--depth", "1", "--branch", tag,
+                            COMFY_GIT, tmp], env=dict(os.environ, GIT_TERMINAL_PROMPT="0"), label="git clone")
+    if rc != 0:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise RuntimeError("downloading ComfyUI failed:\n" + log_gist(tail_))
+    got = git_cmd("rev-parse", "HEAD", cwd=tmp).stdout.strip()
+    if expect and got != expect:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise RuntimeError(f"ComfyUI {tag} is not the commit that was announced ({expect[:10]} vs {got[:10]}); not installed.")
+    if os.path.isdir(PATHS.comfy):
+        os.rmdir(PATHS.comfy)
+    os.replace(tmp, PATHS.comfy)
+    return None
+
+
+def pip_freeze(py, settings=None):
+    out = subprocess.run([py, "-m", "pip", "freeze", "--exclude-editable"], capture_output=True, text=True,
+                         env=engine_env(settings), errors="replace", timeout=300)
+    return out.stdout if out.returncode == 0 else ""
+
+
+TORCH_PACKAGES = ("torch", "torchvision", "torchaudio")
+
+
+def torch_constraints(py, settings):
+    """A pip constraints file that holds PyTorch at the build installed for this card, so a requirements.txt
+    (ComfyUI's or a custom node's) can never swap it for a different build (e.g. a CUDA build on an AMD card)."""
+    pins = [ln.strip() for ln in pip_freeze(py, settings).splitlines()
+            if ln.split("==")[0].strip().lower() in TORCH_PACKAGES and "==" in ln]
+    if not pins:
+        return []
+    path = os.path.join(PATHS.data, "torch-constraints.txt")
+    os.makedirs(PATHS.data, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(pins) + "\n")
+    return ["-c", path]
+
+
+def install_requirements(py, settings):
+    req = os.path.join(PATHS.comfy, "requirements.txt")
+    info("Installing ComfyUI's Python packages ...")
+    rc, tail_ = pip_install(py, ["-r", req] + torch_constraints(py, settings), settings, label="requirements")
+    if rc != 0:
+        if re.search(r"\btorch(vision|audio)?\b.*(conflict|Cannot install|ResolutionImpossible)|"
+                     r"(conflict|ResolutionImpossible).*\btorch", tail_, re.I | re.S):
+            # Misa keeps the PyTorch built for the card; this ComfyUI asks for another one
+            raise RuntimeError("this ComfyUI needs a newer PyTorch than the one installed for your card. Use menu 7 -> "
+                               "'ComfyUI and PyTorch' (it installs the matching PyTorch build first).\n" + log_gist(tail_))
+        raise RuntimeError("ComfyUI's packages could not be installed:\n" + log_gist(tail_))
+    if settings.get("manager") and os.path.isfile(os.path.join(PATHS.comfy, "manager_requirements.txt")):
+        pip_install(py, ["-r", os.path.join(PATHS.comfy, "manager_requirements.txt")], settings, label="manager")
+
+
+def node_requirements(py, settings):
+    """Install requirements.txt of each enabled custom node (the owner put them there; ComfyUI needs them)."""
+    if not os.path.isdir(PATHS.custom_nodes):
+        return
+    reqs = [(d, os.path.join(PATHS.custom_nodes, d, "requirements.txt")) for d in sorted(os.listdir(PATHS.custom_nodes))]
+    reqs = [(d, r) for d, r in reqs if os.path.isfile(r)]
+    cons = torch_constraints(py, settings) if reqs else []
+    for d, req in reqs:
+        info(f"Packages for custom node {d} ...")
+        rc, tail_ = pip_install(py, ["-r", req] + cons, settings, label=f"node {d}")
+        if rc != 0:
+            torch_clash = re.search(r"\btorch(vision|audio)?\b.*(conflict|Cannot install|ResolutionImpossible)|"
+                                    r"(conflict|ResolutionImpossible).*\btorch", tail_, re.I | re.S)
+            warn(f"The packages of custom node {d} did not install"
+                 + (": it asks for a different PyTorch than the one built for your card, which Misa keeps. The node "
+                    "may not work; switch it off in menu 6 if ComfyUI complains." if torch_clash else
+                    " (see logs/install.log)."))
+
+
+def record_engine(settings, hw, py, tag=None, probe=None):
+    st = load_state()
+    eng = st.setdefault("engine", {})
+    if tag:
+        eng["tag"] = tag
+    eng["version"] = comfy_version()
+    eng["python"] = rel_to_root(py)
+    eng["installed"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    if probe:
+        st["torch"] = {k: probe.get(k) for k in ("torch", "hip", "cuda", "python", "extras", "arch_list")}
+        st["torch"]["backend"] = effective_backend(settings, hw)
+    save_state(st)
+    if probe and probe.get("devices") is not None:
+        hwc = load_hw_cache()
+        hwc["engine_devices"] = {"devices": probe["devices"], "torch": probe.get("torch")}
+        save_json(PATHS.hw_f, hwc)
+        hw["engine_devices"] = hwc["engine_devices"]
+
+
+# rough room a first install needs (ComfyUI + Python + PyTorch wheel, its unpacked copy and the pip cache)
+INSTALL_NEED_GB = {"cuda": 12, "rocm": 25, "cpu": 4, "mps": 4, "xpu": 12}
+
+
+def install_preflight(backend):
+    """Problems that would only show up halfway through a long install: no room, or a drive that cannot run programs."""
+    root = PATHS.root
+    if os.name == "posix" and hasattr(os, "ST_NOEXEC"):
+        with contextlib.suppress(OSError):
+            if os.statvfs(root).f_flag & os.ST_NOEXEC:
+                raise RuntimeError(f"the drive holding {root} is mounted 'noexec', so the engine's Python cannot run "
+                                   "there. Move the Misa folder to your home folder (or remount without noexec).")
+    if engine_installed():
+        return
+    need = INSTALL_NEED_GB.get(backend, 12) * 2**30
+    with contextlib.suppress(OSError):
+        free = shutil.disk_usage(root).free
+        if free < need:
+            raise RuntimeError(f"not enough free disk space for the engine: about {human_mb(need / 2**20)} needed "
+                               f"({backend} PyTorch), {human_mb(free / 2**20)} free on {root}'s drive.")
+
+
+def install_engine(settings, hw, tag=None):
+    """First install (or repair): ComfyUI at the newest release, a Python for it, the right PyTorch, packages,
+    then a real start test. Returns True on success."""
+    backend = effective_backend(settings, hw)
+    try:
+        install_preflight(backend)
+        if not engine_installed():
+            os.makedirs(PATHS.bin, exist_ok=True)
+            with open(PATHS.install_mark, "w", encoding="utf-8") as f:      # removed only when the install finishes
+                f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
+        sha = None
+        if not tag:
+            tag, sha = latest_comfy_release()
+        if not os.path.isfile(os.path.join(PATHS.comfy, "main.py")):
+            info(f"Downloading ComfyUI {tag} ...")
+            checkout_comfy(tag, sha)
+        restore_kept_nodes()
+        RT.engine_help = None
+        py = ensure_engine_python(settings)
+        probe = probe_torch(py, settings, hw)
+        if not torch_matches(probe, backend):
+            install_torch(py, backend, settings, hw)
+            probe = probe_torch(py, settings, hw)
+            if probe.get("error"):
+                raise RuntimeError("PyTorch was installed but does not start: " + probe["error"])
+        install_requirements(py, settings)
+        node_requirements(py, settings)
+        record_engine(settings, hw, py, tag, probe)
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(PATHS.install_mark)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+        err(str(e))
+        dbg("install_engine", e)
+        print("  " + install_failure_advice(str(e)))
+        return False
+    _report_devices(probe, backend)
+    ok(f"ComfyUI {comfy_version() or tag} is installed.")
+    return True
+
+
+NET_FAIL_HINTS = ("connection refused", "could not resolve", "unable to access", "failed to connect", "name resolution",
+                  "network is unreachable", "timed out", "connection reset", "connection broken", "no route to host",
+                  "cannot reach", "proxy", "ssl", "temporary failure", "max retries exceeded")
+
+
+def install_failure_advice(msg):
+    """What to do after a failed install, in one line: an internet problem gets 'run again when online'."""
+    if "no space left" in msg.lower() or "disk is full" in msg.lower():
+        return ("The disk is full. Free some space (at least 15 GB for the first install), then run ./misa.sh again; "
+                "the install continues where it stopped.")
+    if any(h in msg.lower() for h in NET_FAIL_HINTS):
+        return ("The internet connection failed (or a proxy/firewall blocks GitHub or PyPI). Nothing is lost: run "
+                "./misa.sh again when you are online and the install continues where it stopped.")
+    return ("Run ./misa.sh --yes 7 again (it continues where it stopped). If it fails the same way, send "
+            "logs/install.log (see docs/TROUBLESHOOTING.md).")
+
+
+def restore_kept_nodes():
+    """Custom nodes that --uninstall moved to custom_nodes-kept/ go back on the next install (their packages are
+    installed by node_requirements right after, with the same PyTorch protection as any other node)."""
+    kept = os.path.join(PATHS.root, "custom_nodes-kept")
+    if not os.path.isdir(kept) or not os.path.isdir(PATHS.custom_nodes):
+        return
+    back = []
+    for n in sorted(os.listdir(kept)):
+        target = os.path.join(PATHS.custom_nodes, n)
+        if not os.path.exists(target):
+            with contextlib.suppress(OSError):
+                shutil.move(os.path.join(kept, n), target)
+                back.append(n)
+    with contextlib.suppress(OSError):
+        os.rmdir(kept)              # only when everything went back
+    if back:
+        info(f"Custom nodes kept from the uninstall are back: {', '.join(back)}.")
+
+
+def _report_devices(probe, backend):
+    devs = probe.get("devices") or []
+    if devs:
+        d = devs[0]
+        ok(f"PyTorch {probe.get('torch')} sees {d.get('name')}"
+           + (f" ({human_mb(d['vram_total'] / 2**20)})" if d.get("vram_total") else ""))
+    elif backend != "cpu":
+        warn(f"PyTorch {probe.get('torch')} does not see a graphics card; ComfyUI will run on the CPU (slow). "
+             "Check the graphics driver (ROCm/CUDA), then Manual Settings -> Repair engine.")
+
+
+def ensure_engine(settings, hw):
+    """Before anything that needs ComfyUI: offer the install when it is missing."""
+    if engine_installed():
+        return True
+    warn("ComfyUI is not installed yet.")
+    print("  Misa downloads ComfyUI (from GitHub), a Python for it if needed and PyTorch for your graphics card\n"
+          "  (several GB the first time). After that everything works offline.")
+    if not yes("Install it now?", True):
+        return False
+    return install_engine(settings, hw)
+
+
+# --------------------------------------------------------------------------
+# ComfyUI server management
+# --------------------------------------------------------------------------
+def server_url(settings, port=None):
+    host = settings.get("host")
+    if host in ("0.0.0.0", "::", ""):
+        host = "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{port or active_port(settings)}"
+
+
+def active_port(settings):
+    """The port our server really uses (it may have moved off a busy port this session)."""
+    srv = load_state().get("server") or {}
+    if srv.get("pid") and _is_our_server(srv.get("pid"), srv.get("port")):
+        return srv.get("port")
+    return settings.get("port")
+
+
+def extra_model_paths_yaml():
+    """config/extra_model_paths.yaml: tells an older ComfyUI (without --models-directory) where models/ is."""
+    lines = ["misa:", f"    base_path: {json.dumps(PATHS.models)}"]
+    for sub in MODEL_DIRS:
+        if sub in ("unet", "clip"):
+            continue
+        alias = {"diffusion_models": "|\n        diffusion_models\n        unet",
+                 "text_encoders": "|\n        text_encoders\n        clip"}.get(sub, sub)
+        lines.append(f"    {sub}: {alias}")
+    p = os.path.join(PATHS.conf, "extra_model_paths.yaml")
+    text = "\n".join(lines) + "\n"
+    if read_small(p) != text:
+        os.makedirs(PATHS.conf, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+    return p
+
+
+def build_server_cmd(settings, plan, port=None):
+    py = engine_python()
+    main = os.path.join(PATHS.comfy, "main.py")
+    for d in (PATHS.user_dir, PATHS.temp_dir, PATHS.outputs, PATHS.inputs):
+        os.makedirs(d, exist_ok=True)
+    cmd = [py, "-s", main, "--listen", settings.get("host"), "--port", str(port or settings.get("port")),
+           "--disable-auto-launch", "--output-directory", PATHS.outputs, "--input-directory", PATHS.inputs,
+           "--temp-directory", PATHS.temp_dir]
+    if comfy_has_flag("--user-directory"):
+        cmd += ["--user-directory", PATHS.user_dir]
+    if comfy_has_flag("--models-directory"):
+        cmd += ["--models-directory", PATHS.models]
+    else:
+        cmd += ["--extra-model-paths-config", extra_model_paths_yaml()]
+    if settings.get("offline") and comfy_has_flag("--offline"):
+        cmd.append("--offline")
+    if not settings.get("custom_nodes"):
+        cmd.append("--disable-all-custom-nodes")
+    if settings.get("manager") and comfy_has_flag("--enable-manager"):
+        cmd.append("--enable-manager")
+    if comfy_has_flag("--disable-product-tips"):
+        cmd.append("--disable-product-tips")
+    skip = False
+    for i, tok in enumerate(plan["launch"]):        # options this ComfyUI does not know are left out
+        if skip:
+            skip = False
+            continue
+        if tok.startswith("--") and not comfy_has_flag(tok):
+            warn(f"This ComfyUI does not know {tok}; leaving it out.")
+            skip = i + 1 < len(plan["launch"]) and not plan["launch"][i + 1].startswith("--")
+            continue
+        cmd.append(tok)
+    return cmd
+
+
+def _cmdline(pid):
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            return [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+    except (OSError, ValueError):
+        if IS_WIN or not shutil.which("ps"):
+            return []
+        out = run_quiet(["ps", "-o", "args=", "-p", str(int(pid))], timeout=5).strip()
+        return shlex.split(out) if out else []
+
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _is_our_server(pid, port=None):
+    """Ours = a live process running THIS folder's ComfyUI main.py (on the recorded port). /proc can be empty right
+    after a start, so it is read a few times before saying no."""
+    if not pid or not pid_alive(pid):
+        return False
+    main = os.path.join(PATHS.comfy, "main.py")
+    for _ in range(5):
+        argv = _cmdline(pid)
+        if argv:
+            if main not in argv:
+                return False
+            return port is None or str(port) in argv
+        time.sleep(0.05)
+    return False
+
+
+def server_health(settings, port=None, timeout=1.5):
+    """The /system_stats answer of whatever ComfyUI listens on the port, or None."""
+    try:
+        with http_open(server_url(settings, port) + "/system_stats", timeout, local=True) as r:
+            data = json.load(r)
+            return data if isinstance(data, dict) and "system" in data else None
+    except NET_ERRORS:
+        return None
+
+
+def port_busy(host, port):
+    import socket
+    h = "127.0.0.1" if host in ("0.0.0.0", "", "::") else host
+    try:
+        with socket.create_connection((h, int(port)), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def server_status(settings):
+    """'ours' (running, Misa started it), 'starting', 'foreign' (something else on the port) or 'stopped'."""
+    srv = load_state().get("server") or {}
+    if srv.get("pid") and _is_our_server(srv["pid"], srv.get("port")):
+        return "ours" if server_health(settings, srv.get("port")) else "starting"
+    if port_busy(settings.get("host"), settings.get("port")):
+        return "foreign"
+    return "stopped"
+
+
+def server_env(settings, hw):
+    env = engine_env(settings, hw)
+    env["MISA_OWNER"] = PATHS.root
+    return env
+
+
+def start_server_background(settings, hw, plan, port=None):
+    port = port or settings.get("port")
+    cmd = build_server_cmd(settings, plan, port)
+    os.makedirs(PATHS.logs, exist_ok=True)
+    if os.path.exists(PATHS.server_log) and os.path.getsize(PATHS.server_log) > 5 * 2**20:
+        os.replace(PATHS.server_log, PATHS.server_log + ".1")
+    logf = open(PATHS.server_log, "a", encoding="utf-8", errors="replace")
+    logf.write(f"\n===== Misa {MISA_VERSION} starting ComfyUI {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+               f"===== {' '.join(shlex.quote(x) for x in cmd)}\n")
+    logf.flush()
+    kw = {"start_new_session": True} if not IS_WIN else {}
+    try:
+        p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             cwd=PATHS.comfy, env=server_env(settings, hw), **kw)
+    finally:
+        logf.close()
+    RT.server_proc = p
+    st = load_state()
+    st["server"] = {"pid": p.pid, "port": port, "started": time.time(), "sig": server_sig(settings, plan),
+                    "log_offset": os.path.getsize(PATHS.server_log)}
+    save_state(st)
+    return p
+
+
+def server_sig(settings, plan):
+    """What the server was started with: a different signature means a restart is needed."""
+    return hashlib.sha256(json.dumps([plan["launch"], settings.get("offline"), settings.get("custom_nodes"),
+                                      settings.get("manager"), settings.get("host"), comfy_version()]).encode()).hexdigest()[:16]
+
+
+def log_since_start():
+    srv = load_state().get("server") or {}
+    off = srv.get("log_offset", 0)
+    try:
+        with open(PATHS.server_log, "rb") as f:
+            size = f.seek(0, 2)
+            f.seek(max(off - 400, 0, size - 400_000) if off <= size else max(0, size - 400_000))
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def wait_for_server(settings, port, timeout=600):
+    """Wait until ComfyUI answers. Returns (True, '') or (False, log text since the start)."""
+    t0 = time.time()
+    srv = load_state().get("server") or {}
+    shown = False
+    while time.time() - t0 < timeout:
+        if server_health(settings, port):
+            if shown:
+                print("\r\033[K", end="")
+            return True, ""
+        pid = srv.get("pid")
+        if pid and not pid_alive(pid) or (RT.server_proc and RT.server_proc.poll() is not None):
+            return False, log_since_start()
+        if sys.stdout.isatty():
+            shown = True
+            print(f"\r  {c('Starting ComfyUI', 'dim')} {int(time.time() - t0)}s", end="", flush=True)
+        time.sleep(0.5)
+    return False, log_since_start() + "\n(ComfyUI did not answer within %d s)" % timeout
+
+
+def stop_server(settings, quiet=False):
+    """Stop the ComfyUI that THIS Misa folder started. A ComfyUI started by hand is never touched."""
+    st = load_state()
+    srv = st.get("server") or {}
+    pid = srv.get("pid")
+    if not pid or not _is_our_server(pid, srv.get("port")):
+        st.pop("server", None)
+        save_state(st)
+        if not quiet:
+            info("Misa's ComfyUI is not running.")
+        return False
+    import signal
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGTERM)
+    for _ in range(150):
+        if not pid_alive(pid) or (RT.server_proc and RT.server_proc.poll() is not None):
+            break
+        time.sleep(0.1)
+    else:
+        with contextlib.suppress(OSError):
+            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+    if RT.server_proc:
+        with contextlib.suppress(subprocess.SubprocessError, OSError):
+            RT.server_proc.wait(timeout=5)
+        RT.server_proc = None
+    st = load_state()
+    st.pop("server", None)
+    save_state(st)
+    if not quiet:
+        ok("ComfyUI stopped.")
+    return True
+
+
+def own_server_alive():
+    srv = load_state().get("server") or {}
+    return bool(srv.get("pid") and _is_our_server(srv["pid"], srv.get("port")))
+
+
+def _stop_own_server_at_exit():
+    if RT.lock is None or RT.keep_server_on_exit or RT.read_only:
+        return
+    if RT.server_proc is not None and RT.server_proc.poll() is None:
+        with contextlib.suppress(Exception):
+            stop_server(load_settings(), quiet=True)
+
+
+def install_exit_hooks():
+    atexit.register(_stop_own_server_at_exit)
+    if not IS_WIN:
+        import signal
+
+        def _term(signum, frame):
+            raise SystemExit(128 + signum)
+        with contextlib.suppress(ValueError, OSError):
+            signal.signal(signal.SIGTERM, _term)
+            signal.signal(signal.SIGHUP, _term)
+
+
+FAILURES = (   # (kind, pattern, plain message)
+    ("memory", r"out of memory|OutOfMemoryError|HIP out of memory|CUDA out of memory|Allocation on device|"
+               r"hipErrorOutOfMemory|MPS backend out of memory|DefaultCPUAllocator: can't allocate",
+     "the graphics card (or RAM) ran out of memory"),
+    ("gpu_fault", r"Memory access fault by GPU|HW Exception by GPU node|hipErrorLaunchFailure|unspecified launch failure|"
+                  r"GPU Hang|hipErrorIllegalAddress|illegal memory access",
+     "the graphics card stopped with a fault (on AMD often a wrong HSA override or a too-old kernel/firmware)"),
+    ("port", r"address already in use|Errno 98|Errno 48|only one usage of each socket address",
+     "the port is already used by another program"),
+    ("module", r"ModuleNotFoundError: No module named|ImportError: cannot import name|"
+               r"Please install the missing dependencies|not installed properly|requirements are missing",
+     "a Python package ComfyUI needs is missing or too old"),
+    ("gfx", r"invalid device function|hipErrorNoBinaryForGpu|HSA_STATUS_ERROR|no kernel image is available",
+     "this PyTorch build has no code for this graphics card"),
+    ("device", r"Torch not compiled with CUDA enabled|No HIP GPUs are available|Found no NVIDIA driver|"
+               r"no CUDA-capable device|CUDA driver version is insufficient",
+     "PyTorch cannot use the graphics card (driver or wrong PyTorch build)"),
+    ("flag", r"unrecognized arguments:|error: argument", "ComfyUI does not understand one of its start options"),
+    ("model", r"SafetensorError|HeaderTooLarge|Error while deserializing header|invalid load key|"
+              r"PytorchStreamReader failed|could not detect model type|ERROR: Could not detect model type",
+     "the model file is damaged or of a type ComfyUI cannot load"),
+    ("exec", r"Permission denied|Exec format error", "a program could not be started (noexec drive or permissions)"),
+)
+
+
+GPU_FAULT_HELP = ("    Next: ./misa.sh --gpu-check (it tests the card's maths and memory and writes one log). If you set\n"
+                  "    HSA_OVERRIDE_GFX_VERSION yourself, remove it (Misa sets the right value). Update the kernel and\n"
+                  "    linux-firmware, then reboot. If it only happens with big pictures, Tune (menu 11) finds safe limits.")
+
+
+def classify_failure(text):
+    """(kind, plain message, detail line) for the last known failure in a ComfyUI log or error text."""
+    text = text or ""
+    best = None
+    for kind, pat, msg in FAILURES:
+        for m in re.finditer(pat, text):
+            if best is None or m.start() > best[3]:
+                line = text[text.rfind("\n", 0, m.start()) + 1: text.find("\n", m.end()) if text.find("\n", m.end()) > 0 else None]
+                best = (kind, msg, line.strip()[:240], m.start())
+    if best:
+        return best[:3]
+    tail_ = [ln for ln in text.strip().splitlines() if ln.strip()]
+    return "unknown", "ComfyUI stopped", (tail_[-1][:240] if tail_ else "")
+
+
+def _free_port(host, start):
+    for p in range(start + 1, start + 50):
+        if not port_busy(host, p):
+            return p
+    return None
+
+
+def ensure_server(settings, hw, plan=None, quiet=False):
+    """Make sure OUR ComfyUI runs with the current plan. Restarts it when the plan changed. Returns the port or None."""
+    if not ensure_engine(settings, hw):
+        return None
+    mi = current_model_info(settings)
+    plan = plan or compute_plan(settings, hw, mi)
+    srv = load_state().get("server") or {}
+    if srv.get("pid") and _is_our_server(srv["pid"], srv.get("port")):
+        if srv.get("sig") == server_sig(settings, plan):
+            ok_, _ = wait_for_server(settings, srv.get("port"), timeout=600)
+            if ok_:
+                return srv.get("port")
+        if not quiet:
+            info("Restarting ComfyUI with the new settings ...")
+        stop_server(settings, quiet=True)
+    return start_with_recovery(settings, hw, plan, quiet=quiet)
+
+
+def start_with_recovery(settings, hw, plan, quiet=False):
+    """Start ComfyUI; on a known failure fix what can be fixed automatically and try again (at most 3 times)."""
+    port = settings.get("port")
+    plan = dict(plan, launch=list(plan["launch"]))
+    tried_repair = False
+    for attempt in range(4):
+        if port_busy(settings.get("host"), port):
+            alt = _free_port(settings.get("host"), port)
+            if not alt:
+                err(f"Port {port} is in use and no free port was found nearby. Close the program using it, or choose "
+                    "another port in Manual Settings -> Port (advanced).")
+                return None
+            warn(f"Port {port} is used by another program (not Misa's ComfyUI); using port {alt} this time.")
+            port = alt
+        if not quiet:
+            info(f"Starting ComfyUI on {server_url(settings, port)} ...")
+        start_server_background(settings, hw, plan, port)
+        good, log = wait_for_server(settings, port)
+        if good:
+            if not quiet:
+                ok(f"ComfyUI is ready: {server_url(settings, port)}")
+            return port
+        stop_server(settings, quiet=True)
+        kind, msg, line = classify_failure(log)
+        err(f"ComfyUI did not start: {msg}." + (f"\n    {line}" if line else ""))
+        if kind == "port":
+            port = _free_port(settings.get("host"), port) or port
+            continue
+        if kind == "flag":
+            m = re.search(r"unrecognized arguments: (.+)", log)
+            bad = set(m.group(1).split()) if m else set()
+            if bad:
+                plan["launch"] = [t for t in plan["launch"] if t not in bad]
+                warn("Leaving out: " + " ".join(sorted(bad)))
+                continue
+        if kind == "memory" and plan.get("vram_mode") not in ("low", "no", "cpu"):
+            warn("Retrying with ComfyUI's low-memory mode.")
+            plan["launch"] = [t for t in plan["launch"] if t not in ("--highvram", "--gpu-only", "--normalvram")]
+            plan["launch"].append("--lowvram")
+            plan["vram_mode"] = "low"
+            continue
+        if kind == "module" and not tried_repair:
+            tried_repair = True
+            warn("Repairing ComfyUI's Python packages, then trying again.")
+            try:
+                install_requirements(engine_python(), settings)
+                node_requirements(engine_python(), settings)
+                continue
+            except RuntimeError as e:
+                err(str(e))
+        if kind == "gfx":
+            g = pick_gpu(hw) or {}
+            print(f"    This card ({g.get('gfx') or g.get('name')}) is not in this PyTorch build. Run ./misa.sh --gpu-check:\n"
+                  "    it names the reason and the fix (see docs/TROUBLESHOOTING.md).")
+        if kind == "device":
+            print("    Manual Settings -> Repair engine reinstalls the PyTorch build for your card.")
+        if kind == "gpu_fault":
+            print(GPU_FAULT_HELP)
+        print(f"    The full log is {rel_to_root(PATHS.server_log)}.")
+        return None
+    return None
+
+
+def current_model_info(settings):
+    m = settings.get("model")
+    return model_info(abs_from_root(m)) if m and os.path.isfile(abs_from_root(m)) else None
+
+
+# --------------------------------------------------------------------------
+# ComfyUI API client
+# --------------------------------------------------------------------------
+def api(settings, path, body=None, timeout=30, port=None, raw=False):
+    url = server_url(settings, port) + path
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json",
+                                                          "User-Agent": f"Misa/{MISA_VERSION}"},
+                                 method="POST" if body is not None else "GET")
+    try:
+        with http_open(req, timeout, local=True) as r:
+            payload = r.read()
+    except urllib.error.HTTPError as e:
+        payload = e.read()
+        try:
+            j = json.loads(payload.decode("utf-8", "replace"))
+        except ValueError:
+            j = {"error": {"message": payload.decode("utf-8", "replace")[:500]}}
+        raise ComfyError(e.code, j) from None
+    if raw:
+        return payload
+    return json.loads(payload.decode("utf-8", "replace")) if payload else {}
+
+
+class ComfyError(Exception):
+    def __init__(self, code, body):
+        self.code, self.body = code, body if isinstance(body, dict) else {}
+        super().__init__(explain_comfy_error(self.body) or f"HTTP {code}")
+
+
+def explain_comfy_error(body):
+    """Turn ComfyUI's validation answer into one or two plain lines."""
+    lines = []
+    e = body.get("error")
+    if isinstance(e, dict) and e.get("message"):
+        lines.append(str(e["message"]))
+    for nid, ne in (body.get("node_errors") or {}).items():
+        if not isinstance(ne, dict):
+            continue
+        for er in ne.get("errors") or []:
+            det = (er.get("details") or er.get("message") or "")
+            lines.append(f"{ne.get('class_type', 'node ' + str(nid))}: {det}"[:300])
+    return "\n    ".join(dict.fromkeys(lines))
+
+
+def object_info(settings, node, port=None):
+    """Input definition of a node type, or None when this ComfyUI does not have it."""
+    try:
+        data = api(settings, "/object_info/" + urllib.parse.quote(node), port=port, timeout=60)
+        return data.get(node)
+    except (ComfyError,) + NET_ERRORS:
+        return None
+
+
+def node_choices(settings, node, field, port=None):
+    oi = object_info(settings, node, port) or {}
+    for section in ("required", "optional"):
+        spec = (oi.get("input") or {}).get(section, {}).get(field)
+        if isinstance(spec, list) and spec and isinstance(spec[0], list):
+            return spec[0]
+        if isinstance(spec, list) and len(spec) > 1 and isinstance(spec[1], dict) and isinstance(spec[1].get("options"), list):
+            return spec[1]["options"]
+    return None
+
+
+def queue_prompt(settings, graph, port=None):
+    body = {"prompt": graph, "client_id": "misa-" + uuid.uuid4().hex[:12]}
+    ans = api(settings, "/prompt", body, timeout=60, port=port)
+    pid = ans.get("prompt_id")
+    if not pid:
+        raise ComfyError(400, ans)
+    return pid
+
+
+def _log_after(since, limit=6000):
+    try:
+        with open(PATHS.server_log, "rb") as f:
+            size = f.seek(0, 2)
+            f.seek(max(since if since <= size else 0, size - limit))
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def progress_from_log(since=0):
+    """(done, total) of the sampler, read from ComfyUI's progress bar in its log (only text after `since`)."""
+    tailtxt = _log_after(since)
+    if tailtxt is None:
+        return None
+    m = None
+    for m in re.finditer(r"(\d+)/(\d+) \[", tailtxt):
+        pass
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+class ProgressLine:
+    """What a running job is doing, in words: loading the model, step n/N with time left, decoding."""
+    def __init__(self, since):
+        self.since, self.t0, self.first = since, time.time(), None
+
+    def text(self):
+        el = int(time.time() - self.t0)
+        pr = progress_from_log(self.since)
+        if pr and pr[0] > 0:
+            done, total = pr
+            if self.first is None or done < self.first[0]:
+                self.first = (done, time.time())
+            left = ""
+            if done > self.first[0]:
+                per = (time.time() - self.first[1]) / (done - self.first[0])
+                left = f", about {int(per * (total - done)) + 1} s left" if done < total else ""
+            if done >= total:
+                return f"  decoding the picture  {el}s"
+            return f"  step {done}/{total}{left}  {el}s"
+        log = _log_after(self.since) or ""
+        if re.search(r"Requested to load|loading in lowvram|Loading model|model weight dtype", log) and not pr:
+            return f"  loading the model (the first picture after a start takes longer)  {el}s"
+        return f"  working {el}s"
+
+
+def log_size():
+    try:
+        return os.path.getsize(PATHS.server_log)
+    except OSError:
+        return 0
+
+
+def wait_result(settings, prompt_id, port=None, timeout=3600, show=True, since=None):
+    """Wait for a queued prompt. Returns the history entry; raises RuntimeError with ComfyUI's error.
+    `since` = size of the ComfyUI log before the job was queued (progress is read from there on)."""
+    t0 = time.time()
+    last = ""
+    since = log_size() if since is None else since
+    pl = ProgressLine(since)
+    while time.time() - t0 < timeout:
+        try:
+            h = api(settings, "/history/" + prompt_id, port=port, timeout=30)
+        except NET_ERRORS as e:
+            if not server_health(settings, port):
+                raise RuntimeError("ComfyUI stopped while working: " + " ".join(classify_failure(log_since_start())[1:]))
+            dbg("history poll", e)
+            h = {}
+        entry = h.get(prompt_id) if isinstance(h, dict) else None
+        if entry:
+            stat = entry.get("status") or {}
+            if stat.get("status_str") == "error" or (stat.get("completed") is False and stat.get("messages") and
+                                                     any(m[0] == "execution_error" for m in stat["messages"] if isinstance(m, list) and m)):
+                msg = next((m[1] for m in stat.get("messages", []) if isinstance(m, list) and m and m[0] == "execution_error"), {})
+                text = f"{msg.get('node_type', '')}: {msg.get('exception_message', 'failed')}".strip(": ")
+                raise RuntimeError(text.strip())
+            if stat.get("completed", True) and entry.get("outputs") is not None:
+                if show and last:
+                    print("\r\033[K", end="")
+                return entry
+        if show and sys.stdout.isatty():
+            line = pl.text()
+            if line != last:
+                print("\r" + c(line, "dim") + "\033[K", end="", flush=True)
+                last = line
+        time.sleep(0.4)
+    raise RuntimeError(f"no result after {timeout} s")
+
+
+def output_files(entry):
+    """Paths of the images a finished prompt saved (they are in Misa's outputs/ folder)."""
+    out = []
+    for node in (entry.get("outputs") or {}).values():
+        for im in node.get("images") or []:
+            if im.get("type", "output") != "output":
+                continue
+            p = os.path.join(PATHS.outputs, im.get("subfolder") or "", im.get("filename") or "")
+            p = os.path.abspath(p)
+            if os.path.commonpath([p, os.path.abspath(PATHS.outputs)]) == os.path.abspath(PATHS.outputs):
+                out.append(p)
+    return out
+
+
+class MemSampler:
+    """Polls ComfyUI's /system_stats while a job runs and keeps the lowest free graphics memory seen."""
+    def __init__(self, settings, port=None, every=0.3):
+        self.settings, self.port, self.every = settings, port, every
+        self.min_free = None
+        self.total = None
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        while not self._stop.is_set():
+            h = server_health(self.settings, self.port, timeout=1.0)
+            dev = ((h or {}).get("devices") or [{}])[0]
+            if dev.get("vram_total") and dev.get("type") != "cpu":
+                f = dev.get("vram_free", 0) / 2**20
+                self.total = dev["vram_total"] / 2**20
+                self.min_free = f if self.min_free is None else min(self.min_free, f)
+            self._stop.wait(self.every)
+
+    def __enter__(self):
+        self._t.start()
+        return self
+
+    def __exit__(self, *a):
+        self._stop.set()
+        self._t.join(timeout=3)
+
+    @property
+    def peak_used(self):
+        return None if self.min_free is None or self.total is None else self.total - self.min_free
+
+
+# --------------------------------------------------------------------------
+# Workflows (ComfyUI API format, built from what the model file is)
+# --------------------------------------------------------------------------
+LATENT_NODE = {"sd": "EmptyLatentImage", "sd3": "EmptySD3LatentImage", "flux2": "EmptyFlux2LatentImage"}
+
+
+MAX_LORAS = 4                 # LoRAs chained in one graph (node ids below)
+LORA_IDS = ("10", "16", "17", "18")
+MAX_REFS = {"qwen_image": 3, "flux2": 4}   # reference pictures per edit (TextEncodeQwenImageEditPlus has image1..3)
+REF_METHODS = ("offset", "index", "uxo/uno", "index_timestep_zero")
+
+
+def lora_list(settings, loras=None):
+    """[(file name under models/loras, strength)] for a graph: `loras` when given (names or (name, strength) pairs),
+    else the one LoRA chosen in the settings."""
+    if loras is None:
+        name = (settings or {}).get("lora") if settings else ""
+        return [(name, to_num((settings or {}).get("lora_strength"), 1.0))] if name else []
+    out = []
+    for item in loras:
+        name, st = (item, 1.0) if isinstance(item, str) else (item[0], item[1])
+        if name:
+            out.append((str(name), float(st)))
+    if len(out) > MAX_LORAS:
+        raise ValueError(f"at most {MAX_LORAS} LoRAs per picture")
+    return out
+
+
+def build_graph(mi, plan, prompt, negative="", seed=0, settings=None, comps=None, prefix="Misa", init=None, denoise=1.0,
+                upscale=None, refs=None, loras=None, ref_method="index_timestep_zero"):
+    """The ComfyUI graph for one picture with this model. Pure function (testable without ComfyUI).
+    refs: names of pictures in inputs/ (stage_init_image) for a reference edit: Qwen-Image-Edit (1-3, through
+    TextEncodeQwenImageEditPlus) or FLUX.2 (1-4, through ReferenceLatent). The picture keeps the first reference's
+    proportions at about one megapixel, as in ComfyUI's own edit templates. loras: see lora_list."""
+    fam = family_spec(mi)
+    g = plan["gen"]
+    nodes = {}
+    refs = list(refs or [])
+    edit_qwen = bool(refs) and mi.get("family") == "qwen_image"
+    if refs:
+        if mi.get("family") not in REF_FAMILIES:
+            raise ValueError(f"{fam['label']} cannot take reference pictures (Qwen-Image-Edit and FLUX.2 can)")
+        if edit_qwen and not mi.get("edit"):
+            raise ValueError(f"{mi.get('name')} is Qwen-Image, not Qwen-Image-Edit: reference pictures need the edit "
+                             "model (a file name with 'edit' in it, or \"edit\": true for it in config/profiles.json)")
+        if len(refs) > MAX_REFS[mi["family"]]:
+            raise ValueError(f"{fam['label']} takes 1 to {MAX_REFS[mi['family']]} reference pictures")
+        if init:
+            raise ValueError("a reference edit and picture-to-picture cannot be combined")
+        if ref_method not in REF_METHODS:
+            raise ValueError("ref_method must be one of " + ", ".join(REF_METHODS))
+    if mi.get("all_in_one"):
+        nodes["1"] = {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": comfy_name(mi["path"])}}
+        model, clip, vae = ["1", 0], ["1", 1], ["1", 2]
+    else:
+        nodes["1"] = {"class_type": "UNETLoader", "inputs": {"unet_name": comfy_name(mi["path"]),
+                                                             "weight_dtype": g["weights"]}}
+        model = ["1", 0]
+        loader, typ = fam["loader"]
+        files = [comfy_name(comps[r]) for r in fam["needs"]]
+        if loader == "TripleCLIPLoader":
+            nodes["11"] = {"class_type": loader, "inputs": {"clip_name1": files[0], "clip_name2": files[1],
+                                                            "clip_name3": files[2]}}
+        elif loader == "DualCLIPLoader":
+            nodes["11"] = {"class_type": loader, "inputs": {"clip_name1": files[0], "clip_name2": files[1], "type": typ}}
+        else:
+            nodes["11"] = {"class_type": loader, "inputs": {"clip_name": files[0], "type": typ}}
+        clip = ["11", 0]
+        vae = None
+    if comps and comps.get("vae"):
+        nodes["12"] = {"class_type": "VAELoader", "inputs": {"vae_name": comfy_name(comps["vae"])}}
+        vae = ["12", 0]
+    for i, (name, st) in enumerate(lora_list(settings, loras)):
+        nid = LORA_IDS[i]
+        nodes[nid] = {"class_type": "LoraLoader", "inputs": {"model": model, "clip": clip, "lora_name": name,
+                                                             "strength_model": st, "strength_clip": st}}
+        model, clip = [nid, 0], [nid, 1]
+    if g.get("shift"):
+        nodes["13"] = {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": model, "shift": g["shift"]}}
+        model = ["13", 0]
+    for i, name in enumerate(refs):
+        nodes[str(50 + i)] = {"class_type": "LoadImage", "inputs": {"image": name}}
+    if edit_qwen:
+        # Qwen-Image-Edit 2511 as in ComfyUI's template: CFGNorm, the edit text encoder sees the references,
+        # and the reference method is set explicitly (needed for repackaged files, harmless for Comfy's own)
+        nodes["58"] = {"class_type": "CFGNorm", "inputs": {"model": model, "strength": 1.0}}
+        model = ["58", 0]
+        imgs = {f"image{i + 1}": [str(50 + i), 0] for i in range(len(refs))}
+        nodes["2"] = {"class_type": "TextEncodeQwenImageEditPlus", "inputs": dict({"clip": clip, "prompt": prompt,
+                                                                                    "vae": vae}, **imgs)}
+        nodes["56"] = {"class_type": "FluxKontextMultiReferenceLatentMethod",
+                       "inputs": {"conditioning": ["2", 0], "reference_latents_method": ref_method}}
+        positive = ["56", 0]
+    else:
+        nodes["2"] = {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": clip}}
+        positive = ["2", 0]
+    if g.get("guidance"):
+        nodes["8"] = {"class_type": "FluxGuidance", "inputs": {"conditioning": positive, "guidance": g["guidance"]}}
+        positive = ["8", 0]
+    if fam["neg"] and g["cfg"] > 1.0 and edit_qwen:
+        nodes["3"] = {"class_type": "TextEncodeQwenImageEditPlus", "inputs": dict({"clip": clip, "prompt": negative or "",
+                                                                                    "vae": vae}, **imgs)}
+        nodes["57"] = {"class_type": "FluxKontextMultiReferenceLatentMethod",
+                       "inputs": {"conditioning": ["3", 0], "reference_latents_method": ref_method}}
+        neg = ["57", 0]
+    elif fam["neg"] and g["cfg"] > 1.0:
+        nodes["3"] = {"class_type": "CLIPTextEncode", "inputs": {"text": negative or "", "clip": clip}}
+        neg = ["3", 0]
+    else:
+        nodes["3"] = {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["2", 0]}}
+        neg = ["3", 0]
+    nodes["4"] = {"class_type": LATENT_NODE[fam["latent"]],
+                  "inputs": {"width": g["width"], "height": g["height"], "batch_size": int(g.get("batch") or 1)}}
+    size = (g["width"], g["height"])
+    if edit_qwen:
+        # the picture is drawn over the first reference, scaled to a size the model was trained on
+        nodes["55"] = {"class_type": "FluxKontextImageScale", "inputs": {"image": ["50", 0]}}
+        nodes["4"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["55", 0], "vae": vae}}
+    elif refs:
+        # FLUX.2: each reference is scaled to ~1 MP, encoded and attached to both conditionings (ReferenceLatent);
+        # the picture takes the first reference's size, as in ComfyUI's klein edit templates
+        for i in range(len(refs)):
+            nodes[str(60 + i)] = {"class_type": "ImageScaleToTotalPixels", "inputs": {
+                "image": [str(50 + i), 0], "upscale_method": "nearest-exact", "megapixels": 1.0, "resolution_steps": 1}}
+            nodes[str(70 + i)] = {"class_type": "VAEEncode", "inputs": {"pixels": [str(60 + i), 0], "vae": vae}}
+            nodes[str(80 + i)] = {"class_type": "ReferenceLatent", "inputs": {"conditioning": positive,
+                                                                               "latent": [str(70 + i), 0]}}
+            positive = [str(80 + i), 0]
+            if g["cfg"] > 1.0:     # klein base: the negative side sees the same references
+                nodes[str(90 + i)] = {"class_type": "ReferenceLatent", "inputs": {"conditioning": neg,
+                                                                                   "latent": [str(70 + i), 0]}}
+                neg = [str(90 + i), 0]
+        nodes["65"] = {"class_type": "GetImageSize", "inputs": {"image": ["60", 0]}}
+        size = (["65", 0], ["65", 1])
+        nodes["4"]["inputs"].update({"width": size[0], "height": size[1]})
+    if init:
+        # picture to picture: the start picture (in inputs/), fitted to the planned size, encoded instead of noise
+        nodes["30"] = {"class_type": "LoadImage", "inputs": {"image": init}}
+        nodes["31"] = {"class_type": "ImageScale", "inputs": {"image": ["30", 0], "upscale_method": "lanczos",
+                                                              "width": g["width"], "height": g["height"], "crop": "center"}}
+        nodes["4"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["31", 0], "vae": vae}}
+    if mi["family"] == "flux2" and not init:
+        # FLUX.2 samples with its own resolution-aware schedule (Flux2Scheduler), as in ComfyUI's templates
+        nodes["20"] = {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}}
+        nodes["21"] = {"class_type": "KSamplerSelect", "inputs": {"sampler_name": g["sampler"]}}
+        nodes["22"] = {"class_type": "Flux2Scheduler", "inputs": {"steps": int(g["steps"]), "width": size[0],
+                                                                  "height": size[1]}}
+        if g["cfg"] > 1.0:
+            nodes["23"] = {"class_type": "CFGGuider", "inputs": {"model": model, "positive": positive,
+                                                                 "negative": neg, "cfg": float(g["cfg"])}}
+        else:
+            nodes["23"] = {"class_type": "BasicGuider", "inputs": {"model": model, "conditioning": positive}}
+        nodes["5"] = {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["20", 0], "guider": ["23", 0], "sampler": ["21", 0], "sigmas": ["22", 0], "latent_image": ["4", 0]}}
+    else:
+        nodes["5"] = {"class_type": "KSampler", "inputs": {
+            "model": model, "seed": int(seed), "steps": int(g["steps"]), "cfg": float(g["cfg"]),
+            "sampler_name": g["sampler"], "scheduler": g["scheduler"], "positive": positive, "negative": neg,
+            "latent_image": ["4", 0], "denoise": float(denoise) if init else 1.0}}
+    if g["vae_tiled"]:
+        nodes["6"] = {"class_type": "VAEDecodeTiled", "inputs": {"samples": ["5", 0], "vae": vae, "tile_size": 512,
+                                                                 "overlap": 64, "temporal_size": 64, "temporal_overlap": 8}}
+    else:
+        nodes["6"] = {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": vae}}
+    image = ["6", 0]
+    if upscale:
+        # 2x larger: an upscale model (4x ESRGAN-type, then halved = sharper than plain resizing), else lanczos
+        if upscale != "lanczos":
+            nodes["40"] = {"class_type": "UpscaleModelLoader", "inputs": {"model_name": upscale}}
+            nodes["41"] = {"class_type": "ImageUpscaleWithModel", "inputs": {"upscale_model": ["40", 0], "image": image}}
+            nodes["42"] = {"class_type": "ImageScaleBy", "inputs": {"image": ["41", 0], "upscale_method": "lanczos",
+                                                                    "scale_by": 0.5}}
+        else:
+            nodes["42"] = {"class_type": "ImageScaleBy", "inputs": {"image": image, "upscale_method": "lanczos",
+                                                                    "scale_by": 2.0}}
+        image = ["42", 0]
+    nodes["7"] = {"class_type": "SaveImage", "inputs": {"images": image, "filename_prefix": prefix}}
+    return nodes
+
+
+def upscaler_name():
+    """The upscale model to use (the first in models/upscale_models), or 'lanczos' when there is none."""
+    found = _walk_models("upscale_models")
+    return comfy_name(found[0]) if found else "lanczos"
+
+
+def graph_problems(graph):
+    """Links that point at missing nodes or None inputs (a broken graph is caught before ComfyUI sees it)."""
+    out = []
+    for nid, n in graph.items():
+        for k, v in (n.get("inputs") or {}).items():
+            if v is None:
+                out.append(f"{nid}.{k} is empty")
+            elif isinstance(v, list) and len(v) == 2 and isinstance(v[0], str) and v[0] not in graph:
+                out.append(f"{nid}.{k} -> missing node {v[0]}")
+    return out
+
+
+def load_user_workflow(path):
+    """An API-format workflow from workflows/. Raises ValueError with a plain reason."""
+    data = load_json(path, None) if os.path.isfile(path) else None
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON workflow file")
+    if "nodes" in data and "links" in data:
+        raise ValueError("this is the GUI format; in ComfyUI use Workflow -> Export (API) and save that file instead")
+    if "prompt" in data and isinstance(data["prompt"], dict):
+        data = data["prompt"]
+    if not data or not all(isinstance(v, dict) and "class_type" in v for v in data.values()):
+        raise ValueError("not an API-format ComfyUI workflow")
+    return data
+
+
+TEXT_ENCODERS = ("CLIPTextEncode", "TextEncodeQwenImageEditPlus", "TextEncodeQwenImageEdit")
+
+
+def _text_key(node):
+    """The input that holds a text encoder's prompt ('text', or 'prompt' for the Qwen edit encoders), else None."""
+    ins = node.get("inputs") or {}
+    if isinstance(ins.get("text"), str):
+        return "text"
+    if node.get("class_type") in TEXT_ENCODERS and isinstance(ins.get("prompt"), str):
+        return "prompt"
+    return None
+
+
+def _node_order(nid):
+    return (0, int(nid), "") if str(nid).isdigit() else (1, 0, str(nid))
+
+
+def fill_workflow(graph, prompt=None, negative=None, seed=None, width=None, height=None, prefix="Misa", images=None,
+                  lora_strengths=None):
+    """Put the prompt, seed and size into a user's workflow: the text encoder feeding a sampler's 'positive' gets
+    the prompt, the one feeding 'negative' the negative prompt; every seed input gets the seed.
+    images: picture names in inputs/ for the LoadImage nodes, a list (in node-id order) or {node id: name}.
+    lora_strengths: one number for every LoRA loader, or {lora file name or node id: number}."""
+    g = json.loads(json.dumps(graph))
+    if images is not None:
+        loads = sorted((nid for nid, n in g.items() if n.get("class_type") == "LoadImage"), key=_node_order)
+        pairs = images.items() if isinstance(images, dict) else zip(loads, images)
+        for nid, name in pairs:
+            nid = str(nid)
+            if nid not in g or g[nid].get("class_type") != "LoadImage":
+                raise ValueError(f"node {nid} is not a LoadImage node")
+            g[nid].setdefault("inputs", {})["image"] = str(name)
+        if not isinstance(images, dict) and len(images) > len(loads):
+            raise ValueError(f"{len(images)} pictures given but the workflow has {len(loads)} LoadImage node(s)")
+    if lora_strengths is not None:
+        for nid, n in g.items():
+            ins = n.get("inputs") or {}
+            if not str(n.get("class_type", "")).startswith("LoraLoader") or "lora_name" not in ins:
+                continue
+            if isinstance(lora_strengths, dict):
+                st = lora_strengths.get(nid, lora_strengths.get(ins.get("lora_name")))
+            else:
+                st = lora_strengths
+            if st is None:
+                continue
+            for k in ("strength_model", "strength_clip"):
+                if k in ins:
+                    ins[k] = float(st)
+    pos_ids, neg_ids = set(), set()
+
+    def trace(nid, seen=()):
+        """Follow conditioning back to the CLIPTextEncode-like node that has a 'text' (or, for the Qwen edit
+        encoder, 'prompt') input."""
+        n = g.get(nid)
+        if not n or nid in seen:
+            return None
+        if _text_key(n):
+            return nid
+        for k in ("conditioning", "conditioning_1", "positive", "cond"):
+            v = (n.get("inputs") or {}).get(k)
+            if isinstance(v, list) and len(v) == 2:
+                r = trace(str(v[0]), seen + (nid,))
+                if r:
+                    return r
+        return None
+    for nid, n in g.items():
+        ins = n.get("inputs") or {}
+        for key, bucket in (("positive", pos_ids), ("negative", neg_ids)):
+            v = ins.get(key)
+            if isinstance(v, list) and len(v) == 2:
+                t = trace(str(v[0]))
+                if t:
+                    bucket.add(t)
+        for sk in ("seed", "noise_seed"):
+            if seed is not None and isinstance(ins.get(sk), int):
+                ins[sk] = int(seed)
+        if (width or height) and "width" in ins and "height" in ins and n.get("class_type", "").startswith("Empty"):
+            ins["width"], ins["height"] = int(width or ins["width"]), int(height or ins["height"])
+        if n.get("class_type") == "SaveImage":
+            ins["filename_prefix"] = prefix
+    if prompt is not None:
+        targets = pos_ids or {nid for nid, n in g.items() if n.get("class_type") in TEXT_ENCODERS
+                              and nid not in neg_ids}
+        for nid in list(targets)[:4]:
+            g[nid]["inputs"][_text_key(g[nid])] = prompt
+    if negative is not None:
+        for nid in neg_ids - pos_ids:
+            g[nid]["inputs"][_text_key(g[nid])] = negative
+    return g, bool(pos_ids or prompt is None)
+
+
+# --------------------------------------------------------------------------
+# PNG (read finished pictures to check them; write them in tests)
+# --------------------------------------------------------------------------
+def png_write(path, width, height, pixels):
+    """8-bit RGB PNG from a bytes-like of width*height*3."""
+    raw = b"".join(b"\x00" + bytes(pixels[y * width * 3:(y + 1) * width * 3]) for y in range(height))
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    data = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) + \
+        chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def png_read(path, max_bytes=200 * 2**20):
+    """(width, height, channels, bytearray of pixels) for an 8-bit non-interlaced PNG (what ComfyUI saves)."""
+    with open(path, "rb") as f:
+        data = f.read(max_bytes)
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    pos, idat, w = 8, [], None
+    while pos + 8 <= len(data):
+        n, t = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + n]
+        if t == b"IHDR":
+            w, h, depth, ctype, _, _, inter = struct.unpack(">IIBBBBB", body)
+            if depth != 8 or inter or ctype not in (0, 2, 4, 6):
+                raise ValueError("unsupported PNG kind")
+            ch = {0: 1, 2: 3, 4: 2, 6: 4}[ctype]
+        elif t == b"IDAT":
+            idat.append(body)
+        elif t == b"IEND":
+            break
+        pos += 12 + n
+    if w is None:
+        raise ValueError("PNG without header")
+    raw = zlib.decompress(b"".join(idat))
+    stride = w * ch
+    out = bytearray(h * stride)
+    prev = bytearray(stride)
+    p = 0
+    for y in range(h):
+        ft = raw[p]
+        line = bytearray(raw[p + 1:p + 1 + stride])
+        p += 1 + stride
+        if ft == 1:
+            for i in range(ch, stride):
+                line[i] = (line[i] + line[i - ch]) & 255
+        elif ft == 2:
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 255
+        elif ft == 3:
+            for i in range(stride):
+                left = line[i - ch] if i >= ch else 0
+                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 255
+        elif ft == 4:
+            for i in range(stride):
+                a = line[i - ch] if i >= ch else 0
+                b_ = prev[i]
+                c_ = prev[i - ch] if i >= ch else 0
+                pa, pb, pc = abs(b_ - c_), abs(a - c_), abs(a + b_ - 2 * c_)
+                pr = a if pa <= pb and pa <= pc else (b_ if pb <= pc else c_)
+                line[i] = (line[i] + pr) & 255
+        out[y * stride:(y + 1) * stride] = line
+        prev = line
+    return w, h, ch, out
+
+
+def image_stats(path, step=7):
+    """Mean and spread of brightness (sampled): tells a black or flat (failed) picture from a real one."""
+    w, h, ch, px = png_read(path)
+    vals = [sum(px[i:i + min(ch, 3)]) / min(ch, 3) for i in range(0, len(px), ch * step)]
+    n = len(vals) or 1
+    mean = sum(vals) / n
+    sd = (sum((v - mean) ** 2 for v in vals) / n) ** 0.5
+    return {"w": w, "h": h, "mean": mean, "sd": sd}
+
+
+def image_is_blank(path):
+    """A failed picture (NaN on the card comes out as exact 0 or 255 everywhere). Deliberately strict: a night scene
+    or a nearly black background still has some spread and is NOT called blank."""
+    s = image_stats(path)
+    return s["sd"] < 0.5 and (s["mean"] < 1.0 or s["mean"] > 254.0)
+
+
+def psnr(path_a, path_b, step=3):
+    """Similarity of two same-size pictures in dB (higher = closer; above ~30 dB is hard to tell apart)."""
+    import math
+    wa, ha, ca, a = png_read(path_a)
+    wb, hb, cb, b = png_read(path_b)
+    if (wa, ha) != (wb, hb):
+        return 0.0
+    se = n = 0
+    for i in range(0, wa * ha, step):
+        for k in range(3 if min(ca, cb) >= 3 else 1):
+            d = a[i * ca + k] - b[i * cb + k]
+            se += d * d
+            n += 1
+    if not se:
+        return 99.0
+    return 10 * math.log10(255 * 255 / (se / n))
+
+
+def open_file(path):
+    if RT.noninteractive:
+        return
+    opener = "open" if IS_MAC else ("xdg-open" if shutil.which("xdg-open") else None)
+    if opener:
+        with contextlib.suppress(OSError):
+            subprocess.Popen([opener, path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+# --------------------------------------------------------------------------
+# Generating pictures (with self-adjustment on failure)
+# --------------------------------------------------------------------------
+def history_add(rec):
+    if RT.read_only:
+        return
+    with contextlib.suppress(OSError):
+        os.makedirs(PATHS.data, exist_ok=True)
+        with open(PATHS.history_f, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+
+
+def perf_add(rec):
+    data = load_json(PATHS.perf_f, [])
+    data.append(rec)
+    save_json(PATHS.perf_f, data[-200:])
+
+
+def perf_last(model=None, kind=None):
+    for r in reversed(load_json(PATHS.perf_f, [])):
+        if isinstance(r, dict) and (model is None or r.get("model") == model) and (kind is None or r.get("kind") == kind):
+            return r
+    return None
+
+
+def prepare_model(settings, hw, mi=None, quiet=False):
+    """Check the chosen model and find its companion files. Returns (mi, comps) or (None, None) with a message."""
+    mi = mi or current_model_info(settings)
+    if not mi:
+        err("No model is chosen. Put a model in models/checkpoints (or models/diffusion_models) and pick it "
+            "(Manual Settings -> Model, or menu 5).")
+        return None, None
+    why = model_problem(mi)
+    if why:
+        err(f"{mi['name']}: {why}.")
+        return None, None
+    folder = comfy_folder(mi["path"])
+    if mi.get("all_in_one") and folder not in ("checkpoints",):
+        err(f"{mi['name']} is a full checkpoint: move it to models/checkpoints/.")
+        return None, None
+    if not mi.get("all_in_one") and folder not in ("diffusion_models", "unet"):
+        err(f"{mi['name']} contains only the diffusion model: move it to models/diffusion_models/.")
+        return None, None
+    comps, missing = companions(mi, settings, hw)
+    if missing:
+        err(f"{mi['name']} ({family_spec(mi)['label']}) also needs:")
+        for r in missing:
+            print("     - " + role_help(r))
+        print("    Menu 5 (Models) can download the usual files.")
+        return None, None
+    return mi, comps
+
+
+def remember_fix(settings, key, value, why):
+    """A setting Misa changed by itself after a failure: saved for this model and said once, plainly."""
+    settings[key] = value
+    save_settings(settings)
+    remember_profile(settings, fix=(key, value, why))
+    warn(f"Adjusted for this model: {key} = {value} ({why}). Manual Settings can change it back.")
+
+
+def active_fixes(settings):
+    """Automatic changes still in force for the current model (a fix the user changed back no longer counts)."""
+    p = load_profiles().get(model_key(settings.get("model"))) or {}
+    out = []
+    for k, f in (p.get("auto_fixes") or {}).items():
+        if isinstance(f, dict) and k in DEFAULT_SETTINGS and settings.get(k) == f.get("value"):
+            out.append((k, f.get("value"), f.get("why", ""), f.get("time", "")))
+    return out
+
+
+def generate_once(settings, hw, prompt, negative="", seed=None, count=1, graph=None, quiet=False, plan=None,
+                  mi=None, comps=None, prefix="Misa", check=True, init=None, denoise=0.6, upscale=False):
+    """Make `count` pictures. Self-adjusts once per failure kind (memory, black image) and remembers the fix.
+    Returns a list of saved file paths (empty on failure)."""
+    tried = set()
+    blank_was = None
+    if prefix == "Misa" and settings.get("date_folders"):
+        prefix = time.strftime("%Y-%m-%d") + "/Misa"
+    seed = random.randint(0, 2**31 - 1) if seed is None else int(seed)
+    if upscale and graph is not None:
+        warn("--upscale works with Misa's own pictures, not with a saved workflow (add an upscale node to the workflow).")
+        upscale = False
+    up = upscaler_name() if upscale else None
+    if up == "lanczos" and not quiet:
+        info("No upscale model in models/upscale_models, so the picture is enlarged by plain resizing "
+             "(menu 5 -> Download a starter model -> upscaler for a sharper result).")
+    files = []
+    first = 0                                    # pictures before this one are done (a retry does not repeat them)
+    while True:
+        if graph is None:
+            mi, comps = (mi, comps) if mi else prepare_model(settings, hw, quiet=quiet)
+            if not mi:
+                return []
+        plan_now = plan or compute_plan(settings, hw, mi)
+        port = ensure_server(settings, hw, plan_now, quiet=quiet)
+        if not port:
+            return []
+        try:
+            for i in range(first, count):
+                s = seed + i
+                g = graph if graph is not None else build_graph(mi, plan_now, prompt, negative, s, settings, comps, prefix,
+                                                                init=init, denoise=denoise, upscale=up)
+                if graph is not None:
+                    g, _ = fill_workflow(graph, prompt, negative or None, s, prefix=prefix)
+                if not quiet:
+                    info(f"Picture {i + 1}/{count}, seed {s} ...")
+                t0 = time.time()
+                before = log_size()
+                pid = queue_prompt(settings, g, port)
+                entry = wait_result(settings, pid, port, show=not quiet, since=before)
+                dt = time.time() - t0
+                new = output_files(entry)
+                blank = check and new and graph is None and image_is_blank(new[0])
+                if blank and "blank" not in tried and settings.get("vae_precision") != "fp32":
+                    tried.add("blank")
+                    blank_was = settings.get("vae_precision")
+                    warn("The picture came out black (a known half-precision VAE problem on some cards).")
+                    remember_fix(settings, "vae_precision", "fp32", "black pictures with the default VAE precision")
+                    plan = None
+                    raise _Retry()
+                if blank and "blank" in tried and blank_was is not None:
+                    settings["vae_precision"] = blank_was          # fp32 did not help: the fix was wrong, undo it
+                    save_settings(settings)
+                    remember_profile(settings)
+                    warn("Still blank with a full-precision VAE, so that was not the cause (setting restored). "
+                         "Check the model file and the prompt; menu 10 shows other problems.")
+                    blank_was = None
+                elif not blank and "blank" in tried and blank_was is not None:
+                    blank_was = None                               # the fix worked: keep it
+                files += new
+                for p in new:
+                    if not quiet:
+                        ok(f"Saved {rel_to_root(p)}  ({dt:.1f} s)")
+                history_add({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "prompt": prompt, "negative": negative,
+                             "seed": s, "model": model_key(mi["name"]) if mi else "workflow", "files": [rel_to_root(p) for p in new],
+                             "seconds": round(dt, 2), "gen": plan_now["gen"] if graph is None else None})
+                if graph is None:
+                    perf_add({"kind": "generate", "model": model_key(mi["name"]), "gpu": plan_now.get("gpu"),
+                              "seconds": round(dt, 2), "steps": plan_now["gen"]["steps"],
+                              "size": f"{plan_now['gen']['width']}x{plan_now['gen']['height']}",
+                              "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+                first = i + 1
+            return files
+        except _Retry:
+            continue
+        except ComfyError as e:
+            err("ComfyUI refused the job: " + str(e))
+            print("    " + ("Open the workflow in the ComfyUI GUI (menu 2): the node marked red is the problem." if graph is not None
+                            else "Menu 10 (Status) lists missing model files; Manual Settings -> Diagnostic report "
+                                 "makes a file to send."))
+            return files
+        except RuntimeError as e:
+            kind, msg, _ = classify_failure(str(e) + "\n" + log_since_start()[-3000:])
+            if kind == "memory" and graph is None:
+                fix = memory_fallback(settings, plan_now, tried)
+                if fix:
+                    key, value, why = fix
+                    with contextlib.suppress(ComfyError, *NET_ERRORS):
+                        api(settings, "/free", {"unload_models": True, "free_memory": True}, port=port)
+                    remember_fix(settings, key, value, why)
+                    plan = None
+                    continue
+            err(f"The picture failed: {e}")
+            if kind != "unknown":
+                print(f"    ({msg})")
+            if kind == "gpu_fault":
+                print(GPU_FAULT_HELP)
+            if kind == "memory" and "width" in RT.overrides:
+                print("    The size given with --size is too big for this card; try a smaller one.")
+            elif kind == "memory" and graph is None:
+                print("    Misa already tried everything it can change for this model" + (f" ({', '.join(sorted(tried))})" if tried else "")
+                      + ".\n    Next: close other programs that use the graphics card, pick a smaller or fp8 model (menu 5),\n"
+                      "    or set a smaller picture size in Manual Settings.")
+            return files
+
+
+class _Retry(Exception):
+    pass
+
+
+def memory_fallback(settings, plan, tried):
+    """Next thing to try after running out of graphics memory, cheapest loss first."""
+    g = plan["gen"]
+    steps = []
+    if not g["vae_tiled"]:
+        steps.append(("vae_tiled", "on", "ran out of memory; decode in tiles"))
+    if g["weights"] == "default" and plan["family"] in ("flux_dev", "flux_schnell", "chroma", "flux2", "zimage",
+                                                         "qwen_image", "lumina2") and settings.get("weights") == "auto":
+        steps.append(("weights", "fp8_e4m3fn", "ran out of memory; store the weights in fp8"))
+    if plan["vram_mode"] in ("normal", "high", "gpu_only"):
+        steps.append(("vram_mode", "low", "ran out of memory; ComfyUI low-memory mode"))
+    if max(g["width"], g["height"]) > 640 and "width" not in RT.overrides:
+        steps.append(("width", str(_round8(g["width"] * 0.75)), "ran out of memory; smaller picture"))
+    for key, value, why in steps:
+        if key not in tried:
+            tried.add(key)
+            if key == "width":
+                settings["height"] = str(_round8(g["height"] * 0.75))
+            return key, value, why
+    return None
+
+
+# --------------------------------------------------------------------------
+# Menu actions: generate, GUI, server, workflows
+# --------------------------------------------------------------------------
+def choose(prompt, options, default=1):
+    """Numbered list -> index (0-based) or None for 'back'."""
+    for i, o in enumerate(options, 1):
+        print(f"   {c(str(i) + '.-', 'cyn')} {o}")
+    print(f"   {c('0.-', 'cyn')} Back")
+    while True:
+        v = ask(prompt, default)
+        if v in ("0", "", "q") and not (v == "" and default):
+            return None
+        if is_uint(v) and 1 <= int(v) <= len(options):
+            return int(v) - 1
+        if RT.noninteractive:
+            return None
+        warn("Type one of the numbers.")
+
+
+def act_generate(settings, hw):
+    mi, comps = prepare_model(settings, hw)
+    if not mi:
+        if not settings.get("model") and list_models() and not RT.noninteractive:
+            select_model(settings, hw)
+            mi, comps = prepare_model(settings, hw)
+        if not mi:
+            return pause()
+    plan = compute_plan(settings, hw, mi)
+    print(c(f"  {mi['name']}", "b") + c(f"  ({family_spec(mi)['label']})", "dim"))
+    for ln in plan_summary(plan, mi)[2:3]:
+        print("  " + c(ln, "dim"))
+    say_lossy_choices(plan)
+    lm = lora_mismatch(settings)
+    if lm:
+        warn(lm)
+    last = (load_state().get("last_prompt") or "").strip()
+    print(c("  Type a prompt and press Enter. Empty line = back to the menu. Options at the end of the line:\n"
+            "  --seed N  --count N  --neg \"text\"  --upscale (2x larger)  --init picture.png --denoise 0.6 (change a picture).\n"
+            "  + = the last prompt again (new seed)", "dim"))
+    if last:
+        print(c(f"  last: {last[:100]}", "dim"))
+    while True:
+        line = ask("Prompt", "")
+        if not line:
+            return
+        again = line.strip() == "+" or line.strip().startswith("+ ")
+        if again:
+            if not last:
+                warn("There is no earlier prompt yet.")
+                continue
+            extra = line.strip()[1:]
+            line = last + extra
+        else:
+            last = line.strip()
+        prompt, opts = parse_prompt_options(line)
+        if again and "--seed" not in extra:
+            opts.pop("seed", None)              # "+" promises a new seed, even when the last line fixed one
+        if not prompt:
+            warn("The prompt is empty.")
+            continue
+        init = None
+        if opts.get("init"):
+            try:
+                init = stage_init_image(opts["init"])
+            except (ValueError, OSError) as e:
+                err(str(e))
+                continue
+        files = generate_once(settings, hw, prompt, opts.get("neg", settings.get("negative")),
+                              seed=opts.get("seed"), count=opts.get("count", 1), plan=None,
+                              init=init, denoise=opts.get("denoise", 0.6), upscale=opts.get("upscale", False))
+        if files:
+            st = load_state()
+            st["last_prompt"] = last[:4000]
+            save_state(st)
+        if files and settings.get("open_images"):
+            open_file(files[-1])
+        if RT.noninteractive:
+            return
+
+
+def stage_init_image(path):
+    """Copy a start picture into inputs/ (ComfyUI only reads from there) and return the name ComfyUI knows it by."""
+    path = os.path.expanduser(path)
+    if not os.path.isfile(path):
+        raise ValueError(f"start picture not found: {path}")
+    if os.path.splitext(path)[1].lower() not in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+        raise ValueError("the start picture must be a .png, .jpg, .webp or .bmp file")
+    with open(path, "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()[:10]
+    name = f"misa-init-{digest}{os.path.splitext(path)[1].lower()}"
+    os.makedirs(PATHS.inputs, exist_ok=True)
+    dest = os.path.join(PATHS.inputs, name)
+    if not os.path.isfile(dest):
+        shutil.copy2(path, dest)
+    return name
+
+
+def say_lossy_choices(plan):
+    """The planner's choices that cost quality are always said out loud (never a silent downgrade)."""
+    for n in plan.get("notes") or []:
+        if "fp8" in n or n.startswith("picture size") or n.startswith("no graphics card found although"):
+            print("  " + c("note: " + n, "yel"))
+
+
+def parse_prompt_options(line):
+    """'a cat --seed 5 --count 2 --neg "blurry"' -> ('a cat', {...}). Unknown --words stay in the prompt."""
+    opts = {}
+    try:
+        toks = shlex.split(line)
+    except ValueError:
+        return line.strip(), opts
+    rest, i = [], 0
+    while i < len(toks):
+        t = toks[i]
+        if t == "--upscale":
+            opts["upscale"] = True
+            i += 1
+            continue
+        if t in ("--seed", "--count", "--neg", "--init", "--denoise") and i + 1 < len(toks):
+            v = toks[i + 1]
+            if t in ("--neg", "--init"):
+                opts[t[2:]] = v
+            elif t == "--denoise":
+                with contextlib.suppress(ValueError):
+                    opts["denoise"] = min(1.0, max(0.05, float(v)))
+            elif is_uint(v):
+                opts[t[2:]] = max(1, min(int(v), 64)) if t == "--count" else int(v)
+            i += 2
+            continue
+        rest.append(t)
+        i += 1
+    return " ".join(rest).strip(), opts
+
+
+def act_gui(settings, hw):
+    """ComfyUI's own web interface: start (or reuse) Misa's server, open the browser, keep it until Enter."""
+    was = own_server_alive()
+    port = ensure_server(settings, hw)
+    if not port:
+        return pause()
+    url = server_url(settings, port)
+    info(f"ComfyUI GUI: {url}")
+    if settings.get("host") in ("0.0.0.0", "::"):
+        warn("ComfyUI listens on every network address and has no password: anyone on your network can use it.")
+    if not RT.noninteractive:
+        with contextlib.suppress(webbrowser.Error):
+            webbrowser.open(url)
+        print(c("  Your models are in models/, pictures go to outputs/. Press Enter here when you are done.", "dim"))
+        with contextlib.suppress(EOFError):
+            input()
+        keep = settings.get("keep_server")
+        if keep == "stop" or (keep == "auto" and not was):
+            stop_server(settings)
+        else:
+            info("ComfyUI keeps running in the background (menu 3 stops it).")
+
+
+def act_server(settings, hw):
+    st = server_status(settings)
+    if st in ("ours", "starting"):
+        port = active_port(settings)
+        print(f"  Misa's ComfyUI is running at {server_url(settings, port)} (API: POST /prompt, GET /history/<id>).")
+        i = choose("What now", ["Stop it", "Restart it", "Show the last lines of its log", "Open the GUI"])
+        if i == 0:
+            stop_server(settings)
+        elif i == 1:
+            stop_server(settings, quiet=True)
+            ensure_server(settings, hw)
+        elif i == 2:
+            print(c(tail(PATHS.server_log, 30), "dim"))
+        elif i == 3:
+            with contextlib.suppress(webbrowser.Error):
+                webbrowser.open(server_url(settings, port))
+        return pause()
+    if st == "foreign":
+        warn(f"Another program (a ComfyUI you started yourself?) uses port {settings.get('port')}. Misa leaves it alone "
+             "and would start its own on the next free port.")
+    port = ensure_server(settings, hw)
+    if port:
+        RT.keep_server_on_exit = True
+        st = load_state()
+        if st.get("server"):
+            st["server"]["keep"] = True
+            save_state(st)
+        print(f"  API: {server_url(settings, port)}  (it keeps running after Misa closes; choose 3 again to stop it)")
+    pause()
+
+
+def tail(path, n=20, max_bytes=262144):
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, f.seek(0, 2) - max_bytes))
+            return clean_text("\n".join(f.read().decode("utf-8", "replace").splitlines()[-n:]))
+    except OSError:
+        return "(no log yet)"
+
+
+def list_workflows():
+    return sorted(glob.glob(os.path.join(PATHS.workflows, "*.json")))
+
+
+def act_workflows(settings, hw):
+    wfs = list_workflows()
+    if not wfs:
+        info("No workflows yet. In the ComfyUI GUI build one, then Workflow -> Export (API) and save the file in "
+             f"{rel_to_root(PATHS.workflows)}/. Misa then fills in your prompt and seed and runs it here.")
+        return pause()
+    i = choose("Workflow", [os.path.basename(p) for p in wfs])
+    if i is None:
+        return
+    try:
+        graph = load_user_workflow(wfs[i])
+    except ValueError as e:
+        err(f"{os.path.basename(wfs[i])}: {e}.")
+        return pause()
+    while True:
+        line = ask("Prompt (empty = keep the workflow's own text, 'q' = back)", "")
+        if line == "q":
+            return
+        prompt, opts = parse_prompt_options(line) if line else (None, {})
+        files = generate_once(settings, hw, prompt, opts.get("neg"), seed=opts.get("seed"),
+                              count=opts.get("count", 1), graph=graph)
+        if files and settings.get("open_images"):
+            open_file(files[-1])
+        if RT.noninteractive or not line:
+            return pause()
+
+
+# --------------------------------------------------------------------------
+# Models: choose, check, download the usual files
+# --------------------------------------------------------------------------
+# Well-known files (Hugging Face, ungated). The SHA256 comes from Hugging Face's own file list at download time.
+STARTER = [
+    {"id": "sd15", "label": "Stable Diffusion 1.5 (2 GB, any card with 4 GB+)", "min_vram": 3000,
+     "files": [("Comfy-Org/stable-diffusion-v1-5-archive", "v1-5-pruned-emaonly-fp16.safetensors", "checkpoints")]},
+    {"id": "sdxl", "label": "Stable Diffusion XL base (7 GB, 8 GB+ card)", "min_vram": 7000,
+     "files": [("stabilityai/stable-diffusion-xl-base-1.0", "sd_xl_base_1.0.safetensors", "checkpoints")]},
+    {"id": "zimage", "label": "Z-Image Turbo (20 GB with text encoder, fast, 12 GB+ card)", "min_vram": 11000,
+     "files": [("Comfy-Org/z_image_turbo", "split_files/diffusion_models/z_image_turbo_bf16.safetensors", "diffusion_models"),
+               ("Comfy-Org/z_image_turbo", "split_files/text_encoders/qwen_3_4b.safetensors", "text_encoders"),
+               ("Comfy-Org/z_image_turbo", "split_files/vae/ae.safetensors", "vae")]},
+    {"id": "flux2_klein", "label": "FLUX.2 [klein] 4B (16 GB with text encoder, 4 steps, 8 GB+ card)", "min_vram": 7500,
+     "files": [("Comfy-Org/flux2-klein", "split_files/diffusion_models/flux-2-klein-4b.safetensors", "diffusion_models"),
+               ("Comfy-Org/flux2-klein", "split_files/text_encoders/qwen_3_4b.safetensors", "text_encoders"),
+               ("Comfy-Org/flux2-dev", "split_files/vae/flux2-vae.safetensors", "vae")]},
+    {"id": "flux_schnell", "label": "FLUX.1 schnell fp8 all-in-one (17 GB, 12 GB+ card)", "min_vram": 11000,
+     "files": [("Comfy-Org/flux1-schnell", "flux1-schnell-fp8.safetensors", "checkpoints")]},
+    {"id": "qwen_image", "label": "Qwen-Image fp8 (29 GB, 24 GB card)", "min_vram": 22000,
+     "files": [("Comfy-Org/Qwen-Image_ComfyUI", "split_files/diffusion_models/qwen_image_fp8_e4m3fn.safetensors", "diffusion_models"),
+               ("Comfy-Org/Qwen-Image_ComfyUI", "split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors", "text_encoders"),
+               ("Comfy-Org/Qwen-Image_ComfyUI", "split_files/vae/qwen_image_vae.safetensors", "vae")]},
+    {"id": "qwen_edit", "label": "Qwen-Image-Edit 2511 fp8 (29 GB with text encoder, picture editing, 24 GB card)",
+     "min_vram": 22000,
+     "files": [("Comfy-Org/Qwen-Image-Edit_ComfyUI", "split_files/diffusion_models/qwen_image_edit_2511_fp8mixed.safetensors", "diffusion_models"),
+               ("Comfy-Org/Qwen-Image_ComfyUI", "split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors", "text_encoders"),
+               ("Comfy-Org/Qwen-Image_ComfyUI", "split_files/vae/qwen_image_vae.safetensors", "vae")]},
+    {"id": "qwen_edit_lightning", "label": "Qwen-Image-Edit 2511 Lightning LoRA (4 steps instead of 40)", "min_vram": 0,
+     "files": [("lightx2v/Qwen-Image-Edit-2511-Lightning", "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors", "loras")]},
+    {"id": "qwen_edit_angles", "label": "Qwen-Image-Edit 2511 Multiple Angles LoRA (turn the camera around a subject)",
+     "min_vram": 0,
+     "files": [("fal/Qwen-Image-Edit-2511-Multiple-Angles-LoRA", "qwen-image-edit-2511-multiple-angles-lora.safetensors", "loras")]},
+    {"id": "birefnet_v2", "label": "BiRefNet v2 background removal (needs ComfyUI 0.48+)", "min_vram": 0,
+     "files": [("Comfy-Org/BiRefNet-v2", "background_removal/birefnet_v2_dis5k_bf16.safetensors", "background_removal")]},
+    {"id": "upscaler", "label": "Real-ESRGAN x4 upscaler (64 MB, for --upscale: sharper 2x pictures)", "min_vram": 0,
+     "files": [("Comfy-Org/Real-ESRGAN_repackaged", "RealESRGAN_x4plus.safetensors", "upscale_models")]},
+    {"id": "flux_te", "label": "FLUX.1 text encoders + VAE (for a FLUX.1 diffusion model you already have)", "min_vram": 0,
+     "files": [("comfyanonymous/flux_text_encoders", "clip_l.safetensors", "text_encoders"),
+               ("comfyanonymous/flux_text_encoders", "t5xxl_fp8_e4m3fn.safetensors", "text_encoders"),
+               ("Comfy-Org/z_image_turbo", "split_files/vae/ae.safetensors", "vae")]},
+]
+
+
+STARTER_NOT_A_MODEL = ("flux_te", "upscaler", "qwen_edit_lightning", "qwen_edit_angles", "birefnet_v2")   # helpers, not picture models
+
+
+def hf_file_info(repo, path):
+    """(size, sha256) of a Hugging Face file from the repository's file list."""
+    folder = path.rsplit("/", 1)[0] if "/" in path else ""
+    url = f"https://huggingface.co/api/models/{repo}/tree/main" + (f"/{urllib.parse.quote(folder)}" if folder else "")
+    with http_open(url, 30) as r:
+        items = json.load(r)
+    for it in items if isinstance(items, list) else []:
+        if it.get("path") == path:
+            lfs = it.get("lfs") or {}
+            return int(lfs.get("size") or it.get("size") or 0), lfs.get("oid") or lfs.get("sha256")
+    raise RuntimeError(f"{path} is not (or no longer) in {repo}")
+
+
+def download_model_file(repo, path, folder, quiet=False, progress=None):
+    name = os.path.basename(path)
+    dest = os.path.join(PATHS.models, folder, name)
+    if os.path.isfile(dest):
+        if not quiet:
+            ok(f"{folder}/{name} is already there.")
+        return dest
+    size, sha = hf_file_info(repo, path)
+    if not sha and quiet:
+        raise RuntimeError(f"{name} has no published checksum; download it from menu 5 to decide")
+    if not quiet:
+        info(f"Downloading {name} ({human_mb(size / 2**20)}) from Hugging Face ({repo}) ...")
+    download(f"https://huggingface.co/{repo}/resolve/main/{urllib.parse.quote(path)}", dest,
+             ("sha256:" + sha) if sha else None, limit=MAX_MODEL_DOWNLOAD, quiet=quiet, progress=progress)
+    return dest
+
+
+# LoRA metadata (kohya "ss_base_model_version", "modelspec.architecture") and key patterns -> the model family group
+_LORA_GROUPS = {"sd15": "sd1", "sd2": "sd2", "sdxl": "sdxl", "sdxl_refiner": "sdxl", "sd3": "sd3", "flux_dev": "flux1",
+                "flux_schnell": "flux1", "chroma": "flux1", "flux2": "flux2", "zimage": "zimage", "lumina2": "lumina2",
+                "qwen_image": "qwen_image"}
+
+
+def lora_group(path):
+    """Which model family a LoRA was trained for ('sd1', 'sdxl', 'flux1', ...) or None when it cannot be told."""
+    try:
+        hdr = read_safetensors_header(path)
+    except (OSError, ValueError):
+        return None
+    meta = hdr.get("__metadata__") if isinstance(hdr.get("__metadata__"), dict) else {}
+    text = " ".join(str(meta.get(k, "")) for k in ("ss_base_model_version", "modelspec.architecture",
+                                                   "ss_sd_model_name")).lower()
+    for words, grp in ((("flux.2", "flux-2", "flux2"), "flux2"), (("flux", "chroma"), "flux1"), (("sdxl", "xl-v1", "xl_v1",
+                        "pony", "illustrious"), "sdxl"), (("sd3", "stable-diffusion-3"), "sd3"),
+                       (("sd_v2", "v2-", "stable-diffusion-v2"), "sd2"), (("sd_v1", "v1-", "stable-diffusion-v1"), "sd1"),
+                       (("z-image", "z_image", "zimage"), "zimage"), (("qwen",), "qwen_image")):
+        if any(w in text for w in words):
+            return grp
+    keys = [k for k in hdr if k != "__metadata__"]
+    joined = " ".join(keys[:4000])
+    if "lora_te2_" in joined:
+        return "sdxl"
+    if re.search(r"double_blocks|single_blocks|single_transformer_blocks", joined):
+        return "flux"             # FLUX.1 or FLUX.2: the key names alone do not tell them apart
+    if "joint_blocks" in joined:
+        return "sd3"
+    for k in keys:            # SD 1.x / 2.x / XL by the cross-attention width of a key projection's input
+        if re.search(r"attn2[._]to_k.*lora[._](down|A)", k):
+            shape = (hdr[k] or {}).get("shape") or [0, 0]
+            return {768: "sd1", 1024: "sd2", 2048: "sdxl"}.get(shape[-1])
+    return None
+
+
+def lora_mismatches(settings, loras=None, mi=None):
+    """A plain warning for each LoRA (the settings' one, or `loras` as for build_graph) made for another kind of
+    model than the chosen one."""
+    mi = mi or current_model_info(settings)
+    if not mi or not mi.get("family"):
+        return []
+    want = _LORA_GROUPS.get(mi["family"])
+    out = []
+    for name, _st in lora_list(settings, loras):
+        path = os.path.join(PATHS.models, "loras", name)
+        grp = lora_group(path) if os.path.isfile(path) else None
+        if grp == "flux" and want in ("flux1", "flux2"):
+            continue
+        if grp and want and grp != want:
+            out.append(f"The LoRA {os.path.basename(name)} was made for {grp.upper().replace('SD1', 'SD 1.x')} models, but "
+                       f"the model is {family_spec(mi)['label']}: it will do nothing or spoil the picture "
+                       "(Manual Settings -> LoRA).")
+    return out
+
+
+def lora_mismatch(settings):
+    """A plain warning when the chosen LoRA was made for another kind of model than the chosen model."""
+    found = lora_mismatches(settings)
+    return found[0] if found else None
+
+
+def recommended_starter(hw):
+    """The starter model that fits this PC best (quality per minute on this card)."""
+    g = pick_gpu(hw) or {}
+    vram = g.get("vram_mb") or 0
+    want = "zimage" if vram >= 11000 else "flux2_klein" if vram >= 7500 else "sd15"
+    return next(s for s in STARTER if s["id"] == want)
+
+
+class BackgroundDownload:
+    """A starter model downloading while the engine installs (no progress bar: the install owns the screen)."""
+    def __init__(self, pick):
+        self.pick, self.files, self.error, self.progress = pick, [], None, {}
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            for repo, path, folder in self.pick["files"]:
+                self.files.append(download_model_file(repo, path, folder, quiet=True, progress=self.progress))
+        except (RuntimeError,) + NET_ERRORS as e:
+            self.error = e
+
+    def status(self):
+        done = sum(d for d, _ in self.progress.values())
+        total = sum(t for _, t in self.progress.values())
+        return f"{human_mb(done / 2**20)}" + (f" of at least {human_mb(total / 2**20)}" if total else "")
+
+    def wait(self):
+        while self.thread.is_alive():
+            print(f"\r  Model download: {self.status()} ...\033[K", end="", flush=True)
+            self.thread.join(2)
+        print("\r\033[K", end="")
+        return self.files if not self.error else None
+
+
+def act_models(settings, hw):
+    gpu = pick_gpu(hw) or {}
+    while True:
+        print(c("  Models", "b") + c(f"  (folder: {rel_to_root(PATHS.models)}/)", "dim"))
+        print(f"   current: {model_display(settings)}")
+        i = choose("Choose", ["Pick the model to use", "Check every model file (damaged, incomplete, what is missing)",
+                              "Download a starter model", "Open the models folder"])
+        if i is None:
+            return
+        if i == 0:
+            select_model(settings, hw)
+        elif i == 1:
+            check_models(settings, hw)
+            pause()
+        elif i == 2:
+            vram = gpu.get("vram_mb") or 0
+            opts = [s for s in STARTER]
+            labels = [s["label"] + ("" if vram >= s["min_vram"] or s["min_vram"] == 0 else c("  (likely too big for this card)", "yel"))
+                      for s in opts]
+            j = choose("Which", labels)
+            if j is None:
+                continue
+            pick = opts[j]
+            if not yes(f"Download {pick['label'].split(' (')[0]} from Hugging Face into models/?", True):
+                continue
+            got = []
+            for repo, path, folder in pick["files"]:
+                try:
+                    got.append(download_model_file(repo, path, folder))
+                except (RuntimeError,) + NET_ERRORS as e:
+                    err(f"{os.path.basename(path)}: {e}")
+                    if getattr(e, "code", None) in (401, 403):
+                        info("This file needs a Hugging Face account: accept the model's licence on its page, make a "
+                             "read token (huggingface.co -> Settings -> Access Tokens) and start Misa with HF_TOKEN=<token>.")
+                    break
+            else:
+                main = got[0]
+                if pick["id"] == "birefnet_v2" and background_removal_problem():
+                    warn("Downloaded, but " + background_removal_problem())
+                if pick["id"] not in STARTER_NOT_A_MODEL and yes(f"Use {os.path.basename(main)} now?", True):
+                    switch_model(settings, rel_to_root(main))
+                    save_settings(settings)
+            pause()
+        elif i == 3:
+            open_file(PATHS.models)
+            print(f"  {PATHS.models}")
+            pause()
+
+
+def select_model(settings, hw):
+    models = list_models()
+    if not models:
+        warn("No image models found. Put a .safetensors model into models/checkpoints/ (a full checkpoint) or "
+             "models/diffusion_models/ (diffusion model only), or download one (menu 5).")
+        return pause()
+    labels = []
+    for p in models:
+        mi = model_info(p)
+        fam = FAMILIES.get(mi.get("family") or "", {}).get("label") or FAMILY_GUI_ONLY.get(mi.get("family") or "", "?")
+        why = model_problem(mi)
+        labels.append(f"{comfy_folder(p)}/{comfy_name(p)}  " + c(f"{fam}, {human_mb(mi['size_mb'])}", "dim")
+                      + (c("  GUI only" if "GUI" in (why or "") else "  problem", "yel") if why else ""))
+    i = choose("Model", labels)
+    if i is None:
+        return
+    changed = switch_model(settings, rel_to_root(models[i]))
+    save_settings(settings)
+    ok(f"Model: {os.path.basename(models[i])}")
+    if changed:
+        info("Settings of the previous model were kept for it; this model uses its own (" + ", ".join(changed) + ").")
+    mi = model_info(models[i])
+    why = model_problem(mi)
+    if why:
+        warn(why)
+    else:
+        _, missing = companions(mi, settings, hw)
+        for r in missing:
+            warn("It also needs " + role_help(r))
+
+
+def check_models(settings, hw):
+    files = []
+    for sub in MODEL_DIRS:
+        files += _walk_models(sub)
+    if not files:
+        info("models/ is empty.")
+        return []
+    bad = []
+    for p in files:
+        mi = model_info(p)
+        label = f"{comfy_folder(p)}/{comfy_name(p)}"
+        if mi.get("error"):
+            err(f"{label}: {mi['error']}")
+            bad.append(p)
+        elif mi.get("family"):
+            why = model_problem(mi)
+            fam = FAMILIES.get(mi["family"], {}).get("label") or FAMILY_GUI_ONLY.get(mi["family"], mi["family"])
+            line = f"{label}: {fam}, {mi.get('dtype', '?')}, {human_mb(mi['size_mb'])}" + (" (guessed: old .ckpt format)" if mi.get("guessed") else "")
+            if why:
+                warn(line + f" - {why}")
+            else:
+                _, missing = companions(mi, settings, hw)
+                (warn if missing else ok)(line + (" - needs " + ", ".join(missing) if missing else ""))
+        elif mi.get("role"):
+            ok(f"{label}: {mi['role']}")
+        else:
+            warn(f"{label}: unknown file")
+    return bad
+
+
+# --------------------------------------------------------------------------
+# Custom nodes
+# --------------------------------------------------------------------------
+def list_nodes():
+    on = sorted(d for d in os.listdir(PATHS.custom_nodes) if os.path.isdir(os.path.join(PATHS.custom_nodes, d))
+                and not d.startswith((".", "__"))) if os.path.isdir(PATHS.custom_nodes) else []
+    off = sorted(d for d in os.listdir(PATHS.nodes_off)) if os.path.isdir(PATHS.nodes_off) else []
+    return on, off
+
+
+def act_nodes(settings, hw):
+    if not engine_installed():
+        warn("ComfyUI is not installed yet (menu 7 or menu 1 installs it).")
+        return pause()
+    while True:
+        on, off = list_nodes()
+        print(c("  Custom nodes", "b") + c("  (extra node packs; each one is code that runs inside ComfyUI)", "dim"))
+        for d in on:
+            print("   " + c("on ", "grn") + d)
+        for d in off:
+            print("   " + c("off", "dim") + " " + d)
+        if not settings.get("custom_nodes"):
+            warn("Loading custom nodes is switched off in Manual Settings.")
+        i = choose("Choose", ["Switch one off / on", "Install one from a git address", "Update all (git pull)",
+                              "Install their Python packages again"])
+        if i is None:
+            return
+        if i == 0:
+            names = [("on", d) for d in on] + [("off", d) for d in off]
+            if not names:
+                continue
+            j = choose("Which", [f"{s}  {d}" for s, d in names])
+            if j is None:
+                continue
+            s, d = names[j]
+            os.makedirs(PATHS.nodes_off, exist_ok=True)
+            src, dst = ((os.path.join(PATHS.custom_nodes, d), os.path.join(PATHS.nodes_off, d)) if s == "on" else
+                        (os.path.join(PATHS.nodes_off, d), os.path.join(PATHS.custom_nodes, d)))
+            shutil.move(src, dst)
+            ok(f"{d} is now {'off' if s == 'on' else 'on'} (takes effect when ComfyUI restarts).")
+            if own_server_alive():
+                stop_server(settings, quiet=True)
+        elif i == 1:
+            url = ask("git address (https://...)", "")
+            if not url:
+                continue
+            if not re.fullmatch(r"https://[A-Za-z0-9.\-]+/[A-Za-z0-9._\-/]+?(\.git)?/?", url):
+                err("Only plain https git addresses are accepted.")
+                continue
+            warn("A custom node is a program: it can read and change anything your user can. Install only what you trust.")
+            if not yes(f"Install {url}?", False):
+                continue
+            name = url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git") if hasattr(str, "removesuffix") else \
+                re.sub(r"\.git$", "", url.rstrip("/").rsplit("/", 1)[-1])
+            dest = os.path.join(PATHS.custom_nodes, name)
+            if os.path.exists(dest):
+                err(f"{name} is already there.")
+                continue
+            rc, tail_ = run_logged(["git", "clone", "--depth", "1", url, dest], env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
+                                   label="node clone")
+            if rc != 0:
+                err("git clone failed (check the address and the network):\n" + tail_[-400:])
+                continue
+            node_requirements(engine_python(), settings)
+            ok(f"Installed {name}. ComfyUI loads it at its next start.")
+            if own_server_alive():
+                stop_server(settings, quiet=True)
+        elif i == 2:
+            update_nodes(settings)
+        elif i == 3:
+            node_requirements(engine_python(), settings)
+        pause()
+
+
+def update_nodes(settings):
+    on, _ = list_nodes()
+    for d in on:
+        path = os.path.join(PATHS.custom_nodes, d)
+        if os.path.isdir(os.path.join(path, ".git")):
+            r = git_cmd("pull", "--ff-only", cwd=path, timeout=300)
+            (ok if r.returncode == 0 else warn)(f"{d}: " + ((r.stdout.strip().splitlines() or ["?"])[-1] if r.returncode == 0
+                                                         else (r.stderr.strip().splitlines() or ["update failed"])[-1])[:160])
+    node_requirements(engine_python(), settings)
+
+
+# --------------------------------------------------------------------------
+# Updates: ComfyUI (tested, rolled back on failure) and Misa itself
+# --------------------------------------------------------------------------
+def current_comfy_tag():
+    st = load_state().get("engine") or {}
+    if os.path.isdir(os.path.join(PATHS.comfy, ".git")):
+        r = git_cmd("describe", "--tags", "--exact-match", cwd=PATHS.comfy, timeout=30)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    return st.get("tag") or ("v" + comfy_version() if comfy_version() else None)
+
+
+def engine_check(settings, hw, quick=False):
+    """Real start test of the installed engine: PyTorch loads, ComfyUI answers, the needed nodes exist and (when
+    a usable model is chosen and quick is False) one small picture comes out. Returns (passed, [lines])."""
+    lines = []
+    py = engine_python()
+    probe = probe_torch(py, settings, hw) if py else {"error": "no engine Python"}
+    if probe.get("error"):
+        return False, [f"PyTorch does not start: {probe['error']}"]
+    lines.append(f"PyTorch {probe.get('torch')} loads" + (f", sees {probe['devices'][0]['name']}" if probe.get("devices") else ", CPU only"))
+    record_engine(settings, hw, py, probe=probe)
+    mi = current_model_info(settings)
+    plan = compute_plan(settings, hw, mi)
+    port = ensure_server(settings, hw, plan, quiet=True)
+    if not port:
+        return False, lines + ["ComfyUI does not start: " + " - ".join(classify_failure(log_since_start())[1:])]
+    lines.append(f"ComfyUI {comfy_version()} answers on port {port}")
+    for node in ("KSampler", "CheckpointLoaderSimple", "UNETLoader", "VAEDecodeTiled", "SaveImage"):
+        if not object_info(settings, node, port):
+            return False, lines + [f"ComfyUI has no {node} node"]
+    lines.append("core nodes present")
+    if quick or not mi:
+        return True, lines
+    mi2, comps = prepare_model(settings, hw, mi, quiet=True)
+    if not mi2:
+        return True, lines + ["(no usable model chosen: picture test skipped)"]
+    p = dict(plan, gen=dict(plan["gen"], steps=min(plan["gen"]["steps"], TUNE_STEPS), batch=1))
+    t0 = time.time()
+    try:
+        pid = queue_prompt(settings, build_graph(mi2, p, "a lighthouse on a cliff at sunset, detailed", "", 42, settings,
+                                                 comps, "misa-check/check"), port)
+        files = output_files(wait_result(settings, pid, port, show=False, timeout=1800))
+    except (ComfyError, RuntimeError) as e:
+        return False, lines + [f"the test picture failed: {e}"]
+    dt = time.time() - t0
+    if not files:
+        return False, lines + ["the test picture produced no file"]
+    blank = image_is_blank(files[0])
+    shutil.rmtree(os.path.join(PATHS.outputs, "misa-check"), ignore_errors=True)
+    if blank:
+        lines.append("warning: the test picture is blank (black or flat)")
+    lines.append(f"test picture made in {dt:.1f} s ({p['gen']['width']}x{p['gen']['height']}, {p['gen']['steps']} steps)")
+    return True, lines
+
+
+def speed_check(settings, hw):
+    """Seconds for the Tune benchmark picture now, compared with what Tune measured. Returns (ratio or None, text)."""
+    mi = current_model_info(settings)
+    base = perf_last(model_key((mi or {}).get("name")), "tune")
+    if not mi or not base or not base.get("seconds"):
+        return None, ""
+    r = tune_measure(settings, hw, {}, label="speed check")
+    if not r.get("ok"):
+        return 0.0, "the benchmark picture failed: " + r.get("why", "?")
+    ratio = base["seconds"] / r["seconds"] if r["seconds"] else 1.0
+    return ratio, f"{r['seconds']:.1f} s now vs {base['seconds']:.1f} s when Tune measured ({ratio * 100:.0f}% speed)"
+
+
+def update_engine(settings, hw, auto=False, torch_too=False):
+    """Update ComfyUI to the newest release. Every update is tested for real; a failed test rolls ComfyUI and its
+    Python packages back to exactly what ran before. Returns 'updated', 'current', 'rolled-back' or 'failed'."""
+    if not engine_installed():
+        return "installed" if install_engine(settings, hw) else "failed"
+    try:
+        new, new_sha = latest_comfy_release()
+    except RuntimeError as e:
+        err(str(e))
+        return "failed"
+    cur = current_comfy_tag()
+    if cur == new and not torch_too:
+        ok(f"ComfyUI {cur} is the newest release.")
+        return "current"
+    if auto:
+        # automatic installs wait until a release is UPDATE_COOL_OFF_H old: broken releases usually get a quick fix
+        # the age counts from when Misa first saw the release (a tag can point at an older commit)
+        st = load_state()
+        seen = st.setdefault("updates", {}).setdefault("seen", {})
+        if new not in seen:
+            seen[new] = time.time()
+            save_state(st)
+        age_h = (time.time() - float(seen.get(new) or time.time())) / 3600
+        if age_h < UPDATE_COOL_OFF_H:
+            info(f"ComfyUI {new} came out {age_h:.0f} h ago (as far as Misa knows); the automatic update waits "
+                 f"{UPDATE_COOL_OFF_H} h (menu 7 installs it now).")
+            return "waiting"
+    py = engine_python()
+    info(f"Updating ComfyUI {cur or '?'} -> {new} ...")
+    os.makedirs(PATHS.data, exist_ok=True)
+    freeze_f = os.path.join(PATHS.data, "pip-freeze-before-update.txt")
+    with open(freeze_f, "w", encoding="utf-8") as f:
+        f.write(pip_freeze(py, settings))
+    was_running = own_server_alive()
+    stop_server(settings, quiet=True)
+    prev_commit = git_cmd("rev-parse", "HEAD", cwd=PATHS.comfy).stdout.strip() or None
+    # written BEFORE anything changes: if the PC loses power halfway, the next start puts the old version back
+    st = load_state()
+    st.setdefault("updates", {})["pending"] = {"from_commit": prev_commit, "from": cur, "to": new, "freeze": freeze_f,
+                                               "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+    save_state(st)
+    try:
+        checkout_comfy(new, new_sha)
+        RT.engine_help = None
+        if torch_too:
+            install_torch(py, effective_backend(settings, hw), settings, hw)
+        install_requirements(py, settings)
+        node_requirements(py, settings)
+        passed, lines = engine_check(settings, hw)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+        passed, lines = False, [str(e)]
+    for ln in lines:
+        (ok if passed else info)(ln)
+    ratio, text = (None, "")
+    if passed:
+        ratio, text = speed_check(settings, hw)
+        if text:
+            (warn if ratio is not None and ratio < BUILD_CHECK_MIN_RATIO else ok)("Speed: " + text)
+        if ratio is not None and ratio < BUILD_CHECK_MIN_RATIO:
+            if auto or not yes("The new ComfyUI is clearly slower here. Keep it anyway?", False):
+                passed = False
+                lines.append("slower than before")
+    st = load_state()
+    log = st.setdefault("updates", {}).setdefault("log", [])
+    if passed:
+        st["updates"].pop("pending", None)
+        log.append({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "from": cur, "to": new, "result": "ok", "speed": text,
+                    "commit": new_sha})
+        st["updates"]["log"] = log[-20:]
+        save_state(st)
+        record_engine(settings, hw, py, new)
+        ok(f"ComfyUI {new} is installed and tested.")
+        if not was_running:
+            stop_server(settings, quiet=True)
+        return "updated"
+    err("The update did not pass its test: " + (lines[-1] if lines else "?"))
+    rollback_engine(settings, prev_commit, freeze_f)
+    st["updates"].pop("pending", None)
+    log.append({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "from": cur, "to": new, "result": "rolled back",
+                "why": (lines[-1] if lines else "?")[:200]})
+    st["updates"]["log"] = log[-20:]
+    st["updates"]["skip_tag"] = new          # do not offer the same broken release again automatically
+    save_state(st)
+    return "rolled-back"
+
+
+UPDATE_COOL_OFF_H = 48
+
+
+def finish_interrupted_update(settings):
+    """A ComfyUI update that never finished (power loss, killed terminal): put back what ran before."""
+    st = load_state()
+    pend = (st.get("updates") or {}).get("pending")
+    if not isinstance(pend, dict) or not engine_installed():
+        return False
+    warn(f"The ComfyUI update {pend.get('from') or '?'} -> {pend.get('to') or '?'} started {pend.get('time', '?')} "
+         "did not finish. Putting the version that ran before back ...")
+    # Misa holds the folder's lock, so the run that wrote the journal is gone: any git lock it left is stale
+    clear_stale_git_lock(PATHS.comfy, age_s=0)
+    if not rollback_engine(settings, pend.get("from_commit"), pend.get("freeze") or ""):
+        err("The rollback did not finish; Misa tries again on the next start. If it keeps failing, Manual Settings "
+            "-> Repair engine reinstalls ComfyUI (models and pictures are kept).")
+        return False                                  # the journal stays, so nothing is forgotten
+    st = load_state()
+    st["updates"].pop("pending", None)
+    st["updates"].setdefault("log", []).append({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "from": pend.get("from"),
+                                                "to": pend.get("to"), "result": "interrupted, rolled back"})
+    save_state(st)
+    return True
+
+
+def rollback_engine(settings, prev_commit, freeze_f):
+    """Put ComfyUI and its packages back. Returns False when ComfyUI's own files could not be put back."""
+    stop_server(settings, quiet=True)
+    done = True
+    if prev_commit:
+        r = git_cmd("checkout", "-q", "--force", prev_commit, cwd=PATHS.comfy)
+        done = r.returncode == 0
+        (ok if done else err)("ComfyUI is back to the version that ran before." if done
+                              else "Could not go back: " + r.stderr.strip()[-200:])
+    RT.engine_help = None
+    if os.path.isfile(freeze_f) and os.path.getsize(freeze_f):
+        info("Restoring the Python packages that ran before ...")
+        rc, _ = pip_install(engine_python(), ["-r", freeze_f], settings, label="restore packages")
+        (ok if rc == 0 else warn)("Packages restored." if rc == 0 else "Some packages could not be restored (see logs/install.log).")
+    return done
+
+
+def misa_git_ok():
+    return os.path.isdir(os.path.join(PATHS.root, ".git")) and bool(shutil.which("git"))
+
+
+def misa_update_available(timeout=30):
+    """(behind_count, branch) when Misa's own git origin has newer commits, else (0, branch). Raises RuntimeError."""
+    if not misa_git_ok():
+        raise RuntimeError("this Misa folder is not a git checkout, so Misa cannot update itself")
+    br = git_cmd("rev-parse", "--abbrev-ref", "HEAD", cwd=PATHS.root, timeout=10).stdout.strip() or "main"
+    r = git_cmd("fetch", "--quiet", "origin", br, cwd=PATHS.root, timeout=timeout)
+    if r.returncode != 0:
+        raise RuntimeError("cannot reach Misa's git origin: " + (r.stderr.strip().splitlines() or ["?"])[-1][:160])
+    n = git_cmd("rev-list", "--count", f"HEAD..origin/{br}", cwd=PATHS.root, timeout=10).stdout.strip()
+    return (int(n) if is_uint(n) else 0), br
+
+
+def gate_candidate(path, tests_dir=None):
+    """A new misa.py must compile, start (--version) and pass its own test suite before it replaces this one."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            compile(f.read(), path, "exec")
+    except (OSError, SyntaxError, ValueError) as e:
+        return False, f"does not compile: {e}"
+    out = run_quiet([sys.executable, "-I", path, "--version"], timeout=60)
+    if not out.startswith("Misa "):
+        return False, "does not start: " + out.strip()[-200:]
+    runner = os.path.join(tests_dir or "", "run_tests.py")
+    if tests_dir and os.path.isfile(runner):
+        r = subprocess.run([sys.executable, "-I", runner, path], capture_output=True, text=True, timeout=1800,
+                           errors="replace", env=dict(os.environ, MISA_NO_DEBUG_LOG="1"))
+        if r.returncode != 0:
+            return False, "its tests fail:\n" + (r.stdout + r.stderr)[-800:]
+    return True, out.strip()
+
+
+def update_misa(settings):
+    """Misa's own update from its git origin: test the new version first, keep the old one for rollback."""
+    try:
+        behind, br = misa_update_available()
+    except RuntimeError as e:
+        warn(str(e))
+        return "failed"
+    if not behind:
+        ok(f"Misa {MISA_VERSION} is up to date.")
+        return "current"
+    clear_stale_git_lock(PATHS.root)
+    dirty = git_cmd("status", "--porcelain", "--untracked-files=no", cwd=PATHS.root).stdout.strip()
+    rolled_back = dirty.split() == ["M", "misa.py"] and _is_saved_version(os.path.join(PATHS.root, "misa.py"))
+    if rolled_back:
+        info("Misa runs a version restored with --rollback; it is replaced only by a NEWER version that passes its tests.")
+        dirty = ""
+    if dirty:
+        warn("Misa's own files were changed by hand here, so Misa will not overwrite them:\n    " +
+             dirty.replace("\n", "\n    ")[:600])
+        return "failed"
+    tmp = tempfile.mkdtemp(prefix="misa-cand-")
+    try:
+        r = subprocess.run(["git", "archive", f"origin/{br}"], cwd=PATHS.root, capture_output=True, timeout=120)
+        if r.returncode != 0:
+            err("could not read the new version")
+            return "failed"
+        tarp = os.path.join(tmp, "new.tar")
+        with open(tarp, "wb") as f:
+            f.write(r.stdout)
+        safe_extract(tarp, os.path.join(tmp, "new"))
+        cand = os.path.join(tmp, "new", "misa.py")
+        info(f"Testing the new Misa ({behind} change(s)) before switching ...")
+        good, why = gate_candidate(cand, os.path.join(tmp, "new", "tests"))
+        if not good:
+            err("The new Misa was NOT installed: it " + why)
+            return "failed"
+        snapshot_self()
+        live = os.path.join(PATHS.root, "misa.py")
+        keep = None
+        if rolled_back:            # only now, with a tested newer version in hand, give up the restored copy
+            with open(live, "rb") as f:
+                keep = f.read()
+            git_cmd("checkout", "--", "misa.py", cwd=PATHS.root)
+        r = git_cmd("merge", "--ff-only", f"origin/{br}", cwd=PATHS.root, timeout=120)
+        if r.returncode != 0:
+            if keep is not None:   # never leave the bad version in place because the merge failed
+                with open(live + ".tmp", "wb") as f:
+                    f.write(keep)
+                os.replace(live + ".tmp", live)
+            err("git could not update the files: " + r.stderr.strip()[-200:] + " (Misa was not changed).")
+            return "failed"
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(PATHS.versions, "restored.txt"))
+        ok(f"Misa updated to {why.split()[-1]}. It starts with the new version next time "
+           "(./misa.sh --rollback brings the old one back).")
+        return "updated"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def clear_stale_git_lock(repo, age_s=600):
+    """A power cut during a git command leaves .git/index.lock behind and every later git command then fails. A lock
+    older than age_s with no git running is a leftover: remove it (git itself says to do this by hand)."""
+    lock = os.path.join(repo, ".git", "index.lock")
+    try:
+        old = time.time() - os.path.getmtime(lock) > age_s
+    except OSError:
+        return False
+    if not old or any(os.path.basename(p_) == "git" for p_ in _running_programs()):
+        return False
+    with contextlib.suppress(OSError):
+        os.remove(lock)
+        info("Removed a leftover git lock (from an update that was cut off).")
+        return True
+    return False
+
+
+def _running_programs():
+    """Names of the programs running now (Linux /proc; empty elsewhere, which only makes the lock check stricter)."""
+    out = []
+    for d in glob.glob("/proc/[0-9]*/comm"):
+        with contextlib.suppress(OSError):
+            out.append(read_small(d).strip())
+    return out or (["git"] if not os.path.isdir("/proc") else [])
+
+
+def _is_saved_version(path):
+    """True when this file was put back by a rollback: versions/restored.txt names the version that was restored
+    (written by --rollback) and the file is byte-for-byte that version. A hand-edited file never matches."""
+    name = read_small(os.path.join(PATHS.versions, "restored.txt")).strip()
+    saved = os.path.join(PATHS.versions, os.path.basename(name)) if name else ""
+    return bool(saved) and os.path.isfile(saved) and filecmp_same(saved, path)
+
+
+def _stamp():
+    return time.strftime("%Y%m%d-%H%M%S")
+
+
+def _file_version(path):
+    m = re.search(r'^MISA_VERSION\s*=\s*"([^"]+)"', read_small(path)[:200000], re.M)
+    return m.group(1) if m else "?"
+
+
+def list_versions():
+    def key(p):
+        m = re.search(r"(\d{8}-\d{6})\.py$", p)
+        return (m.group(1) if m else "", p)
+    return sorted(glob.glob(os.path.join(PATHS.versions, "misa-*.py")), key=key, reverse=True)
+
+
+def snapshot_self():
+    os.makedirs(PATHS.versions, exist_ok=True)
+    live = os.path.join(PATHS.root, "misa.py")
+    dst = os.path.join(PATHS.versions, f"misa-{_file_version(live)}-{_stamp()}.py")
+    shutil.copy2(live, dst + ".tmp")
+    os.replace(dst + ".tmp", dst)
+    for old in list_versions()[KEEP_VERSIONS:]:
+        with contextlib.suppress(OSError):
+            os.remove(old)
+    return dst
+
+
+def ensure_baseline_snapshot():
+    with contextlib.suppress(OSError):
+        if not list_versions():
+            snapshot_self()
+
+
+def restore_version(path):
+    live = os.path.join(PATHS.root, "misa.py")
+    try:
+        with open(path, encoding="utf-8") as f:
+            compile(f.read(), path, "exec")
+    except (OSError, SyntaxError, ValueError):
+        raise RuntimeError(f"{os.path.basename(path)} is damaged; not restoring it.") from None
+    os.makedirs(PATHS.versions, exist_ok=True)
+    shutil.copy2(live, os.path.join(PATHS.versions, f"failed-{_stamp()}.py"))
+    shutil.copy2(path, live + ".tmp")
+    os.replace(live + ".tmp", live)
+    with open(os.path.join(PATHS.versions, "restored.txt"), "w", encoding="utf-8") as f:
+        f.write(os.path.basename(path) + "\n")       # misa.sh --rollback writes the same marker
+
+
+def act_rollback_misa(settings=None, hw=None, pick=None):
+    live = os.path.join(PATHS.root, "misa.py")
+    vs = [v for v in list_versions() if not filecmp_same(v, live)]
+    if not vs:
+        info("No earlier version of Misa is saved.")
+        return pause()
+    if pick is None:
+        i = choose("Restore which", [f"{_file_version(v)}  ({os.path.basename(v)})" for v in vs])
+        if i is None:
+            return
+    else:
+        i = pick - 1
+        if not 0 <= i < len(vs):
+            err(f"No saved version number {pick}.")
+            return
+    try:
+        restore_version(vs[i])
+        ok(f"Restored Misa {_file_version(vs[i])}. Start Misa again to use it.")
+    except (RuntimeError, OSError) as e:
+        err(str(e))
+    pause()
+
+
+def filecmp_same(a, b):
+    import filecmp
+    try:
+        return filecmp.cmp(a, b, shallow=False)
+    except OSError:
+        return False
+
+
+def act_update(settings, hw):
+    i = 0 if RT.noninteractive else choose("Update what", [
+        "ComfyUI (newest release, tested, rolled back if it fails)",
+        "ComfyUI and PyTorch (bigger download)",
+        "Custom nodes (git pull each)",
+        "Misa itself (from its git origin)",
+        "Everything above"])
+    if i is None:
+        return
+    res = None
+    if i in (0, 1, 4):
+        res = update_engine(settings, hw, torch_too=i in (1, 4))
+    if i in (2, 4):
+        update_nodes(settings)
+    if i in (3, 4):
+        own = update_misa(settings)                # always: Misa's own update may be the fix
+        res = res if res in ("failed", "rolled-back") else own
+    st = load_state()
+    st.setdefault("updates", {})["checked"] = time.time()
+    save_state(st)
+    RT.update_note = ""
+    pause()
+    return res
+
+
+def check_updates_background(settings):
+    """At most once a day: look for a new ComfyUI release and a newer Misa (quietly, in the background)."""
+    st = load_state()
+    upd = st.get("updates") or {}
+    if RT.read_only or settings.get("auto_update") == "off" and settings.get("misa_update") == "off":
+        return None
+    if time.time() - float(upd.get("checked") or 0) < UPDATE_CHECK_EVERY_S:
+        if upd.get("note"):
+            RT.update_note = upd["note"]
+        return None
+    result = {}
+
+    def work():
+        notes = []
+        if settings.get("auto_update") != "off" and engine_installed():
+            with contextlib.suppress(RuntimeError, OSError, subprocess.SubprocessError):
+                new, cur = latest_comfy_tag(), current_comfy_tag()
+                if cur and new != cur and _semver(new) and _semver(cur) and _semver(new) > _semver(cur) \
+                        and new != upd.get("skip_tag"):
+                    notes.append(f"ComfyUI {new}")
+                    result["comfy"] = new
+        if settings.get("misa_update") != "off" and misa_git_ok():
+            with contextlib.suppress(RuntimeError, OSError, subprocess.SubprocessError):
+                n, _ = misa_update_available(timeout=20)
+                if n:
+                    notes.append("a new Misa")
+        result["note"] = ("Update available: " + " and ".join(notes) + " (menu 7)") if notes else ""
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(timeout=25)
+    if t.is_alive():
+        return None
+    st = load_state()
+    st.setdefault("updates", {}).update({"checked": time.time(), "note": result.get("note", "")})
+    save_state(st)
+    RT.update_note = result.get("note", "")
+    return result
+
+
+# --------------------------------------------------------------------------
+# Tune: measure real layouts on the real server, keep the fastest that still looks the same
+# --------------------------------------------------------------------------
+TUNE_PROMPT = "a red vintage car parked in a narrow street, golden hour, photo, detailed"
+
+
+def tune_measure(settings, hw, overrides, label="", ref=None):
+    """One Tune measurement: apply overrides, (re)start ComfyUI if its options change, warm up, then time one
+    picture at TUNE_STEPS. Returns {'ok', 'seconds', 'peak_mb', 'file', 'why'}."""
+    s = Settings(dict(settings))
+    for k, v in overrides.items():
+        s[k] = v
+    mi, comps = prepare_model(s, hw, quiet=True)
+    if not mi:
+        return {"ok": False, "why": "model not usable"}
+    plan = compute_plan(s, hw, mi)
+    plan["gen"]["steps"] = TUNE_STEPS
+    plan["gen"]["batch"] = 1
+    port = ensure_server(s, hw, plan, quiet=True)
+    if not port:
+        return {"ok": False, "why": "ComfyUI did not start (" + classify_failure(log_since_start())[1] + ")"}
+    try:
+        warm = dict(plan, gen=dict(plan["gen"], steps=2))
+        wait_result(s, queue_prompt(s, build_graph(mi, warm, TUNE_PROMPT, "", 7, s, comps, "misa-tune/warm"), port),
+                    port, show=False, timeout=3600)
+        with MemSampler(s, port) as ms:
+            t0 = time.time()
+            entry = wait_result(s, queue_prompt(s, build_graph(mi, plan, TUNE_PROMPT, "", 42, s, comps, "misa-tune/t"), port),
+                                port, show=False, timeout=3600)
+            dt = time.time() - t0
+    except (ComfyError, RuntimeError) as e:
+        kind = classify_failure(str(e))[0]
+        with contextlib.suppress(ComfyError, *NET_ERRORS):
+            api(s, "/free", {"unload_models": True, "free_memory": True}, port=port)
+        return {"ok": False, "why": "out of memory" if kind == "memory" else str(e)[:120]}
+    files = output_files(entry)
+    if not files:
+        return {"ok": False, "why": "no picture"}
+    res = {"ok": True, "seconds": dt, "peak_mb": ms.peak_used, "file": files[0], "plan": plan}
+    if image_is_blank(files[0]):
+        res.update(ok=False, why="black picture")
+    elif ref:
+        res["psnr"] = psnr(ref, files[0])
+        if res["psnr"] < TUNE_MIN_PSNR:
+            res.update(ok=False, why=f"picture changed too much ({res['psnr']:.1f} dB)")
+    return res
+
+
+def tune_candidates(settings, hw, mi, base_plan):
+    """The layouts worth measuring on this card for this model (each is a set of setting overrides)."""
+    gpu = pick_gpu(hw) or {}
+    cands = [("planned", {})]
+    if base_plan["backend"] == "cpu" or not gpu:
+        return cands
+    g = base_plan["gen"]
+    dt = mi.get("dtype")
+    if not mi.get("all_in_one") and dt in ("BF16", "F16"):
+        alt = "default" if g["weights"] != "default" else ("fp8_e4m3fn_fast" if fp8_compute(gpu) else "fp8_e4m3fn")
+        cands.append((f"weights {alt}", {"weights": alt}))
+    if base_plan["vram_mode"] == "normal" and base_plan["need_mb"] < base_plan["free_mb"] * 0.8:
+        cands.append(("keep models on the card (highvram)", {"vram_mode": "high"}))
+    if base_plan["vram_mode"] in ("low", "no"):
+        cands.append(("normal memory mode", {"vram_mode": "normal"}))
+    extras = (load_state().get("torch") or {}).get("extras") or []
+    if gpu.get("vendor") == "amd":
+        # ComfyUI already turns PyTorch attention on by itself for these cards (torch >= 2.7 / ROCm 7), so measuring
+        # it again would only repeat "planned"
+        if gpu.get("gfx") not in AMD_AUTO_PYTORCH_ATTENTION:
+            cands.append(("pytorch attention", {"attention": "pytorch"}))
+        cands.append(("split attention", {"attention": "split"}))
+    if "sageattention" in extras and gpu.get("vendor") == "nvidia":     # AMD's own guide advises against sage on ROCm
+        cands.append(("sage attention", {"attention": "sage"}))
+    if "flash_attn" in extras:
+        cands.append(("flash attention", {"attention": "flash"}))
+    if g["vae_tiled"] and max(g["width"], g["height"]) <= 1536:
+        cands.append(("whole-picture decode", {"vae_tiled": "off"}))
+    return cands
+
+
+def act_tune(settings, hw, confirmed=False):
+    mi, comps = prepare_model(settings, hw)
+    if not mi:
+        return pause()
+    base = compute_plan(settings, hw, mi)
+    cands = tune_candidates(settings, hw, mi, base)
+    print(c("  Tune", "b") + f"  {mi['name']} on {base.get('gpu') or 'CPU'}")
+    print(f"  Measures {len(cands)} layout(s) with real pictures ({TUNE_STEPS} steps each, "
+          f"{base['gen']['width']}x{base['gen']['height']}) and keeps the fastest that still gives the same picture.")
+    if len(cands) == 1:
+        info("Nothing to compare on this machine (CPU only, or nothing worth trying).")
+    if not confirmed and not yes("Start Tune now? (a few minutes)", True):
+        mark_tune_declined(settings, pick_gpu(hw))
+        return
+    results = []
+    ref = None
+
+    def eff_weights(ov):
+        return ov.get("weights") or base["gen"]["weights"]
+    # the full-precision layout is the picture reference, so it is measured first; fp8 layouts are compared with it
+    for label, ov in sorted(cands, key=lambda x: 0 if eff_weights(x[1]) == "default" else 1):
+        info(f"Measuring: {label} ...")
+        r = tune_measure(settings, hw, ov, label, ref=ref if eff_weights(ov).startswith("fp8") else None)
+        if r.get("ok") and ref is None and r["plan"]["gen"]["weights"] == "default":
+            ref = r["file"]
+        results.append((label, ov, r))
+        if r.get("ok"):
+            ok(f"{label}: {r['seconds']:.2f} s" + (f", peak {human_mb(r['peak_mb'])}" if r.get("peak_mb") else "")
+               + (f", {r['psnr']:.1f} dB vs reference" if r.get("psnr") is not None else ""))
+        else:
+            warn(f"{label}: not usable ({r.get('why')})")
+    good = [(lb, ov, r) for lb, ov, r in results if r.get("ok")]
+    if not good:
+        err("No layout worked. Settings were not changed. Menu 11 -> GPU check shows why (and writes a log to send).")
+        return pause()
+    best_t = min(r["seconds"] for _, _, r in good)
+    ties = [x for x in good if x[2]["seconds"] <= best_t * TUNE_TIE]
+    winner = min(ties, key=lambda x: (len(x[1]), x[2].get("peak_mb") or 0))
+    label, ov, r = winner
+    for k, v in ov.items():
+        settings[k] = v
+    for k in ("weights", "vram_mode", "attention", "vae_tiled"):          # make the measured layout explicit
+        if k not in ov and settings.get(k) == "auto":
+            val = {"weights": r["plan"]["gen"]["weights"], "vram_mode": r["plan"]["vram_mode"],
+                   "vae_tiled": "on" if r["plan"]["gen"]["vae_tiled"] else "off"}.get(k)
+            if val:
+                settings[k] = val
+    save_settings(settings)
+    gpu = pick_gpu(hw) or {}
+    remember_profile(settings, tuned={k: settings.get(k) for k in PROFILE_KEYS},
+                     meta={"gpu": gpu.get("name"), "date": time.strftime("%Y-%m-%d"), "seconds": round(r["seconds"], 2)})
+    perf_add({"kind": "tune", "model": model_key(mi["name"]), "gpu": gpu.get("name"), "seconds": round(r["seconds"], 3),
+              "steps": TUNE_STEPS, "layout": label, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+    ok(f"Kept: {label} ({r['seconds']:.2f} s per {TUNE_STEPS}-step picture). Saved for this model on this card.")
+    shutil.rmtree(os.path.join(PATHS.outputs, "misa-tune"), ignore_errors=True)
+    pause()
+
+
+def offer_tune(settings, hw, startup=False):
+    gpu = pick_gpu(hw)
+    if not gpu or not engine_installed() or not settings.get("model") or RT.noninteractive:
+        return
+    st = tune_status(settings, gpu)
+    if st and st.startswith("other-gpu:") and startup:
+        warn(f"This model was tuned on another card ({st.split(':', 1)[1]}).")
+        if yes("Tune it again for this card now?", True):
+            act_tune(settings, hw, confirmed=True)
+
+
+# --------------------------------------------------------------------------
+# Self-test (menu 11)
+# --------------------------------------------------------------------------
+def act_selftest(settings, hw, mode=None, confirmed=False):
+    if mode is None and not RT.noninteractive:
+        i = choose("Test what", ["GPU check: driver, PyTorch, card math and a timed render, in one log file to send",
+                                 "Quick: engine, ComfyUI, model files, one picture (a few minutes)",
+                                 "Full: Quick plus Misa's own test suite",
+                                 "Tune: find the fastest layout for this model on this card"])
+        if i is None:
+            return
+        mode = ("gpu", "quick", "full", "tune")[i]
+    mode = mode or "quick"
+    if mode == "gpu":
+        return act_gpu_check(settings, hw, confirmed=confirmed or RT.noninteractive)
+    if mode == "tune":
+        return act_tune(settings, hw, confirmed=confirmed or RT.noninteractive)
+    rows = []
+
+    def row(name, passed, detail=""):
+        rows.append((name, passed, detail))
+        (ok if passed else (warn if passed is None else err))(f"{name}: {detail}" if detail else name)
+    g = pick_gpu(hw)
+    row("hardware", True, f"{hw['cpu']['name']}, {human_mb(hw['ram']['total_mb'])} RAM, "
+        + (f"{g['name']} ({human_mb(g.get('vram_mb'))})" if g else "no graphics card"))
+    if not engine_installed():
+        row("engine", False, "ComfyUI is not installed (menu 7)")
+    else:
+        passed, lines = engine_check(settings, hw)
+        for ln in lines:
+            row("engine", passed or not ln.startswith(("ComfyUI does not", "the test picture", "PyTorch does not")), ln)
+        if not passed:
+            row("engine", False, "see " + rel_to_root(PATHS.server_log))
+    bad = []
+    for sub in MODEL_DIRS:
+        for p in _walk_models(sub):
+            if model_info(p).get("error"):
+                bad.append(f"{comfy_folder(p)}/{comfy_name(p)}: {model_info(p)['error']}")
+    row("model files", not bad, "all readable" if not bad else "; ".join(bad)[:300])
+    if mode == "full":
+        runner = os.path.join(PATHS.root, "tests", "run_tests.py")
+        if os.path.isfile(runner):
+            info("Running Misa's own tests ...")
+            r = subprocess.run([sys.executable, "-I", runner, os.path.join(PATHS.root, "misa.py")], capture_output=True,
+                               text=True, timeout=3600, errors="replace", env=dict(os.environ, MISA_NO_DEBUG_LOG="1"))
+            row("Misa tests", r.returncode == 0, (r.stdout.strip().splitlines() or ["?"])[-1])
+        else:
+            row("Misa tests", None, "tests/ folder not found")
+    out = os.path.join(PATHS.logs, f"misa-selftest-{_stamp()}.txt")
+    with contextlib.suppress(OSError):
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(f"Misa {MISA_VERSION} self-test {mode} {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            for name, passed, detail in rows:
+                f.write(f"{'PASS' if passed else ('NOTE' if passed is None else 'FAIL')}  {name}: {detail}\n")
+    shutil.rmtree(os.path.join(PATHS.outputs, "misa-check"), ignore_errors=True)
+    fails = sum(1 for r in rows if r[1] is False)
+    (ok if not fails else err)(f"{len(rows) - fails}/{len(rows)} checks passed. Results: {rel_to_root(out)}")
+    pause()
+    return fails == 0
+
+
+# --------------------------------------------------------------------------
+# GPU check: one command the owner runs on the real PC; everything in one shareable log
+# --------------------------------------------------------------------------
+GPU_BENCH = r"""
+import json, sys, time
+out = {"python": "%d.%d.%d" % sys.version_info[:3], "tests": {}}
+def test(name, fn):
+    try:
+        out["tests"][name] = fn()
+    except Exception as e:
+        out["tests"][name] = {"error": ("%s: %s" % (type(e).__name__, e))[:300]}
+try:
+    import torch
+    out.update(torch=torch.__version__, cuda=getattr(torch.version, "cuda", None), hip=getattr(torch.version, "hip", None))
+    with_cudnn = getattr(torch.backends, "cudnn", None)
+    out["cudnn"] = with_cudnn.version() if with_cudnn and with_cudnn.is_available() else None
+    if out["hip"]:
+        try:
+            out["arch_list"] = list(torch.cuda.get_arch_list())
+        except Exception:
+            pass
+    if torch.cuda.is_available():
+        dev = torch.device("cuda", 0)
+        p = torch.cuda.get_device_properties(0)
+        free, total = torch.cuda.mem_get_info(0)
+        out["device"] = {"type": "cuda", "name": p.name, "vram_total": total, "vram_free": free,
+                         "cc": "%d.%d" % (p.major, p.minor), "arch": getattr(p, "gcnArchName", ""),
+                         "count": torch.cuda.device_count()}
+        sync = torch.cuda.synchronize
+    elif hasattr(torch, "xpu") and torch.xpu.is_available():
+        dev = torch.device("xpu", 0)
+        p = torch.xpu.get_device_properties(0)
+        out["device"] = {"type": "xpu", "name": p.name, "vram_total": p.total_memory}
+        sync = torch.xpu.synchronize
+    elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        dev = torch.device("mps")
+        out["device"] = {"type": "mps", "name": "Apple GPU"}
+        sync = torch.mps.synchronize
+    else:
+        dev = None
+        out["device"] = {"type": "cpu"}
+    if dev is not None:
+        def correct():
+            torch.manual_seed(0)
+            a, b = torch.randn(512, 512), torch.randn(512, 512)
+            ref = a @ b
+            got = (a.to(dev) @ b.to(dev)).cpu()
+            err = float((got - ref).abs().max() / ref.abs().max())
+            return {"max_rel_error": err, "ok": bool(torch.isfinite(got).all()) and err < 1e-2}
+        test("matmul_correct", correct)
+        def speed(dtype, n=4096, reps=10):
+            def run():
+                a = torch.randn(n, n, device=dev, dtype=dtype)
+                b = torch.randn(n, n, device=dev, dtype=dtype)
+                for _ in range(2):
+                    a @ b
+                sync()
+                t0 = time.perf_counter()
+                for _ in range(reps):
+                    c = a @ b
+                sync()
+                dt = time.perf_counter() - t0
+                return {"tflops": round(2 * n ** 3 * reps / dt / 1e12, 2), "finite": bool(torch.isfinite(c).all())}
+            return run
+        for name, dt_ in (("fp32", torch.float32), ("fp16", torch.float16), ("bf16", torch.bfloat16)):
+            test("matmul_" + name, speed(dt_))
+        def attention():
+            q = torch.randn(1, 8, 4096, 64, device=dev, dtype=torch.float16)
+            torch.nn.functional.scaled_dot_product_attention(q, q, q)
+            sync()
+            t0 = time.perf_counter()
+            for _ in range(5):
+                o = torch.nn.functional.scaled_dot_product_attention(q, q, q)
+            sync()
+            return {"ms": round((time.perf_counter() - t0) / 5 * 1000, 2), "finite": bool(torch.isfinite(o).all())}
+        test("attention_fp16", attention)
+        def memory():
+            if out["device"]["type"] != "cuda":
+                return {"skipped": True}
+            free, _ = torch.cuda.mem_get_info(0)
+            want, got, blocks = int(free * 0.75), 0, []
+            try:
+                while got < want:
+                    blocks.append(torch.empty(256 * 2**20, dtype=torch.uint8, device=dev))
+                    got += 256 * 2**20
+                if blocks:
+                    blocks[-1].fill_(1)
+                sync()
+            except RuntimeError:            # out of memory part way: report how far it got
+                pass
+            finally:
+                blocks.clear()
+                torch.cuda.empty_cache()
+            return {"allocated_mb": got // 2**20, "asked_mb": want // 2**20, "ok": got >= want}
+        test("vram_allocation", memory)
+except Exception as e:
+    out["error"] = ("%s: %s" % (type(e).__name__, e))[:300]
+print("MISA_BENCH " + json.dumps(out))
+"""
+
+# a tiny SD 1.x-shaped checkpoint with random weights, built with ComfyUI's own classes (no download needed): it makes
+# flat-noise pictures but runs the whole real pipeline (text encoder, sampler, VAE) on the card
+TINY_CKPT = r"""
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+import torch
+import comfy.cli_args
+comfy.cli_args.args.cpu = True              # built on the CPU: no graphics card needed (or touched) for this
+import comfy.ops
+from comfy.ldm.modules.diffusionmodules.openaimodel import UNetModel
+from comfy.ldm.models.autoencoder import AutoencoderKL
+from transformers import CLIPTextConfig, CLIPTextModel
+from safetensors.torch import save_file
+torch.manual_seed(0)
+unet = UNetModel(image_size=32, in_channels=4, model_channels=320, out_channels=4, num_res_blocks=[1], channel_mult=[1],
+                 use_spatial_transformer=True, transformer_depth=[1], transformer_depth_middle=1,
+                 transformer_depth_output=[1, 1], context_dim=768, num_heads=8, legacy=False,
+                 use_linear_in_transformer=False, operations=comfy.ops.disable_weight_init)
+with torch.no_grad():
+    for p in unet.parameters():
+        p.normal_(std=0.02)
+sd = {"model.diffusion_model." + k: v.half() for k, v in unet.state_dict().items()}
+cfg = json.load(open(os.path.join(sys.argv[1], "comfy", "sd1_clip_config.json")))
+clip = CLIPTextModel(CLIPTextConfig(**{k: v for k, v in cfg.items()
+                                       if k not in ("architectures", "model_type", "torch_dtype", "transformers_version")}))
+sd.update({"cond_stage_model.transformer." + k: v.half() for k, v in clip.state_dict().items() if "position_ids" not in k})
+vae = AutoencoderKL(ddconfig={"double_z": True, "z_channels": 4, "resolution": 256, "in_channels": 3, "out_ch": 3,
+                              "ch": 128, "ch_mult": [1, 2, 4, 4], "num_res_blocks": 2, "attn_resolutions": [],
+                              "dropout": 0.0}, embed_dim=4)
+with torch.no_grad():
+    for n, p in vae.named_parameters():      # every weight set explicitly: ComfyUI's ops skip init (garbage = black)
+        if "norm" in n:
+            p.fill_(1.0 if n.endswith("weight") else 0.0)
+        elif n.endswith("bias"):
+            p.zero_()
+        else:
+            p.normal_(std=(1.0 / p[0].numel()) ** 0.5)
+    vae.decoder.conv_out.weight.normal_(std=0.01)
+sd.update({"first_stage_model." + k: v.half() for k, v in vae.state_dict().items()})
+save_file(sd, sys.argv[2] + ".tmp")
+os.replace(sys.argv[2] + ".tmp", sys.argv[2])
+print("MISA_TINY ok")
+"""
+TINY_CKPT_REL = os.path.join("checkpoints", ".misa-check", "misa-tiny-sd15.safetensors")   # hidden from Misa's lists
+GPU_CHECK_SIZE, GPU_CHECK_STEPS = 512, 20
+
+
+def driver_info(hw):
+    """Graphics driver and toolkit versions, read without PyTorch (nvidia-smi, ROCm files, /dev/kfd access)."""
+    out = {}
+    g = pick_gpu(hw) or {}
+    vendor = g.get("vendor")
+    if vendor == "nvidia" or shutil.which("nvidia-smi"):
+        txt = run_quiet(["nvidia-smi"], timeout=20)
+        m = re.search(r"Driver Version:\s*([\d.]+)", txt)
+        n = re.search(r"CUDA Version:\s*([\d.]+)", txt)
+        if m:
+            out["nvidia_driver"] = m.group(1)
+        if n:
+            out["driver_cuda"] = n.group(1)          # the newest CUDA this driver can run
+        if not txt.strip():
+            out["nvidia_smi"] = "not found or not working"
+    if vendor == "amd" and not IS_WIN and not IS_MAC:
+        for f in ("/opt/rocm/.info/version", "/opt/rocm/.info/version-dev"):
+            v = read_small(f, "").strip()
+            if v:
+                out["rocm_system"] = v
+                break
+        v = read_small("/sys/module/amdgpu/version", "").strip()
+        out["amdgpu"] = v or f"in-kernel ({platform.release()})"
+        out["amdgpu_loaded"] = os.path.isdir("/sys/module/amdgpu")
+        if os.path.exists("/dev/kfd"):
+            out["kfd_access"] = os.access("/dev/kfd", os.R_OK | os.W_OK)
+        else:
+            out["kfd_access"] = None
+        nodes = glob.glob("/dev/dri/renderD*")
+        if nodes:                                   # ROCm needs the render node too, not only /dev/kfd
+            out["render_access"] = any(os.access(n, os.R_OK | os.W_OK) for n in nodes)
+        if os.environ.get("HSA_OVERRIDE_GFX_VERSION"):
+            out["hsa_override_env"] = os.environ["HSA_OVERRIDE_GFX_VERSION"]
+        if g.get("gfx"):
+            out["gfx"] = g["gfx"]
+    if IS_MAC:
+        out["macos"] = platform.mac_ver()[0]
+    return out
+
+
+def amd_no_device_reason(g, bench, drv):
+    """Why ROCm PyTorch sees no AMD card, most likely cause first, with the exact fix."""
+    gfx, archs = g.get("gfx"), bench.get("arch_list") or []
+    if drv.get("amdgpu_loaded") is False:
+        return ("The amdgpu kernel driver is not loaded. Check that the kernel command line has no 'nomodeset' or "
+                "'amdgpu' blacklist, update linux-firmware, then reboot.")
+    if drv.get("kfd_access") is None and not IS_WIN:
+        return "The amdgpu driver's compute part (/dev/kfd) is missing. Update the kernel and linux-firmware, then reboot."
+    if drv.get("kfd_access") is False or drv.get("render_access") is False:
+        return ("This user may not use the card (" + ("/dev/kfd" if drv.get("kfd_access") is False else "/dev/dri/renderD*")
+                + "). Run: sudo usermod -aG render,video $USER  then log out and in again.")
+    if drv.get("hsa_override_env") and gfx:
+        return (f"HSA_OVERRIDE_GFX_VERSION={drv['hsa_override_env']} is set in your environment and may not fit this card "
+                f"({gfx}). Remove it (e.g. from ~/.bashrc or ~/.profile) and start Misa again; Misa sets the right "
+                "value itself.")
+    if gfx and archs and not any(a.split(":")[0] == gfx for a in archs) and gfx not in HSA_OVERRIDES:
+        return (f"This PyTorch (ROCm {bench.get('hip') or '?'}) has no code for this card ({gfx}); it has "
+                f"{', '.join(a.split(':')[0] for a in archs[:12])}. Older cards (RDNA1 and earlier) are not supported "
+                "by current ROCm builds; ComfyUI would run on the CPU.")
+    return (f"PyTorch (ROCm {bench.get('hip') or '?'}) does not see the card"
+            + (f" ({gfx})" if gfx else "") + f" although the driver looks fine (kernel {platform.release()}). Most often "
+            "the kernel or linux-firmware is too old for this card: update both and reboot, then Manual Settings -> "
+            "Repair engine.")
+
+
+def _ver_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v or ""))[:2]) or (0,)
+
+
+def gpu_diagnosis(hw, backend, bench, drv):
+    """What the GPU check found, as (level, text) with what to do. Pure: unit-tested for every vendor."""
+    out = []
+    g = pick_gpu(hw)
+    dev = (bench or {}).get("device") or {}
+    if not g:
+        if backend == "cpu":
+            out.append(("info", "No graphics card found: ComfyUI runs on the CPU (works, but a picture takes minutes)."))
+        return out
+    vendor = g.get("vendor")
+    if bench.get("error") or not bench.get("torch"):
+        out.append(("bad", "PyTorch does not start in the engine: " + str(bench.get("error") or "no answer")[:200]
+                    + ". Fix: Manual Settings -> Repair engine."))
+        return out
+    if vendor == "nvidia" and bench.get("hip"):
+        out.append(("bad", "The installed PyTorch is the AMD (ROCm) build, but this card is NVIDIA. Fix: Manual Settings "
+                           "-> PyTorch backend = auto, then Repair engine."))
+    if vendor == "amd" and bench.get("cuda") and not bench.get("hip"):
+        out.append(("bad", "The installed PyTorch is the NVIDIA (CUDA) build, but this card is AMD. Fix: Manual Settings "
+                           "-> PyTorch backend = auto, then Repair engine."))
+    if dev.get("type") in (None, "cpu") and backend != "cpu":
+        why = {"nvidia": "", "amd": "", "intel": "", "apple": ""}.get(vendor, "")
+        if vendor == "nvidia":
+            if drv.get("nvidia_smi") or not drv.get("nvidia_driver"):
+                why = "The NVIDIA driver is missing or not loaded (nvidia-smi does not work). Install the driver and reboot."
+            elif bench.get("cuda") and _ver_tuple(drv.get("driver_cuda")) < _ver_tuple(bench["cuda"]):
+                _, _, plan = torch_choice("cuda", g, drv)
+                why = (f"The driver ({drv.get('nvidia_driver')}) runs CUDA up to {drv.get('driver_cuda')}, but this "
+                       f"PyTorch needs CUDA {bench['cuda']}. Update the NVIDIA driver (580 or newer), or run Manual "
+                       "Settings -> Repair engine" + (f": Misa then picks {plan.split(': ', 1)[-1]}" if "PyTorch 2.14" in plan
+                                                      else "") + ".")
+            else:
+                why = "PyTorch was built with CUDA but cannot use the card. Reboot after driver updates, then Repair engine."
+        elif vendor == "amd":
+            why = amd_no_device_reason(g, bench, drv)
+        elif vendor == "intel":
+            why = "Install Intel's GPU driver (compute runtime / Level Zero), then Manual Settings -> Repair engine."
+        elif vendor == "apple":
+            why = "PyTorch cannot use Metal (MPS): macOS 14 or newer and an Apple Silicon Mac are needed."
+        out.append(("bad", "PyTorch does NOT see the graphics card, so pictures would be made on the CPU. " + why))
+        return out
+    t = bench.get("tests") or {}
+    mc = t.get("matmul_correct") or {}
+    if mc.get("error") or mc.get("ok") is False:
+        out.append(("bad", "The card computes WRONG results (" + str(mc.get("error") or f"error {mc.get('max_rel_error')}")
+                    + "). Update the graphics driver; on AMD also check that the HSA override fits the card."))
+    for k in ("matmul_fp16", "attention_fp16"):
+        r = t.get(k) or {}
+        if r.get("error"):
+            out.append(("bad", f"{k.replace('_', ' ')} failed on the card: {r['error'][:160]}"))
+        elif r.get("finite") is False:
+            out.append(("bad", f"{k.replace('_', ' ')} gives NaN/inf (black pictures likely); Misa will use a full-precision VAE."))
+    mem = t.get("vram_allocation") or {}
+    if mem.get("error"):
+        out.append(("warn", "Graphics memory could not be filled as far as expected (" + mem["error"][:120] + "). Close "
+                            "other programs that use the card."))
+    elif mem.get("ok") is False:
+        out.append(("warn", f"Only {human_mb(mem.get('allocated_mb'))} of {human_mb(mem.get('asked_mb'))} free graphics "
+                            "memory could be used. Close other programs that use the card."))
+    if dev.get("vram_total") and g.get("vram_mb") and abs(dev["vram_total"] / 2**20 - g["vram_mb"]) > max(1024, g["vram_mb"] * 0.2):
+        out.append(("info", f"PyTorch sees {human_mb(dev['vram_total'] / 2**20)} on the card; the system reported "
+                            f"{human_mb(g['vram_mb'])}. Misa plans with PyTorch's number."))
+    if not out:
+        out.append(("good", f"PyTorch uses {dev.get('name')} and computes correctly."))
+    return out
+
+
+def run_gpu_bench(settings, hw):
+    py = engine_python()
+    env = engine_env(settings, hw)
+    i, n = best_torch_device(hw)
+    if n > 1:
+        env.update(CUDA_VISIBLE_DEVICES=str(i), HIP_VISIBLE_DEVICES=str(i))
+    txt = run_quiet([py, "-I", "-c", GPU_BENCH], timeout=600, env=env)
+    m = re.search(r"^MISA_BENCH (\{.*\})$", txt, re.M)
+    if not m:
+        return {"error": (txt.strip().splitlines() or ["no answer"])[-1][:300]}
+    try:
+        return json.loads(m.group(1))
+    except ValueError:
+        return {"error": "unreadable answer"}
+
+
+def ensure_tiny_checkpoint(settings, hw):
+    path = os.path.join(PATHS.models, TINY_CKPT_REL)
+    if os.path.isfile(path) and not model_info(path).get("error"):
+        return path
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    info("Building a small test model (no download; about a minute, once) ...")
+    out = run_quiet([engine_python(), "-I", "-c", TINY_CKPT, PATHS.comfy, path], timeout=1800,
+                    env=dict(engine_env(settings, hw), CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES=""))
+    if "MISA_TINY ok" not in out or not os.path.isfile(path):
+        raise RuntimeError("the test model could not be built: " + ((out.strip().splitlines() or ["?"])[-1])[:200])
+    RT.model_cache.pop(path, None)
+    return path
+
+
+def timed_render(settings, hw, mi, comps, size, steps, label):
+    """Warm-up (loads the model) then one timed picture; returns a result dict. Never changes the user's settings."""
+    s = Settings(dict(settings))
+    plan = compute_plan(s, hw, mi)
+    if size:
+        plan["gen"]["width"] = plan["gen"]["height"] = size
+    if steps:
+        plan["gen"]["steps"] = steps
+    plan["gen"]["batch"] = 1
+    res = {"label": label, "size": f"{plan['gen']['width']}x{plan['gen']['height']}", "steps": plan["gen"]["steps"],
+           "plan": plan_summary(plan, mi)}
+    port = ensure_server(s, hw, plan, quiet=True)
+    if not port:
+        res["error"] = "ComfyUI did not start: " + classify_failure(log_since_start())[1]
+        return res
+    try:
+        stats = api(s, "/system_stats", port=port)
+        res["comfy_device"] = ((stats.get("devices") or [{}])[0]).get("type")
+        res["comfy_device_name"] = ((stats.get("devices") or [{}])[0]).get("name")
+        t0 = time.time()
+        wait_result(s, queue_prompt(s, build_graph(mi, dict(plan, gen=dict(plan["gen"], steps=2)), "a red apple", "",
+                                                   7, s, comps, "misa-check/warm"), port), port, show=False, timeout=3600)
+        res["load_seconds"] = round(time.time() - t0, 2)
+        with MemSampler(s, port) as ms:
+            t0 = time.time()
+            entry = wait_result(s, queue_prompt(s, build_graph(mi, plan, "a red apple on a table", "", 42, s, comps,
+                                                               "misa-check/t"), port), port, show=False, timeout=3600)
+            dt = time.time() - t0
+        res.update(seconds=round(dt, 2), it_s=round(plan["gen"]["steps"] / dt, 2) if dt else None, peak_mb=ms.peak_used)
+        files = output_files(entry)
+        if not files:
+            res["error"] = "no picture came back"
+        elif image_is_blank(files[0]):
+            res["error"] = "the picture is black (NaN on the card)"
+    except (ComfyError, RuntimeError) as e:
+        kind, msg, _ = classify_failure(str(e) + "\n" + log_since_start()[-3000:])
+        detail = str(e).strip()[:300]                 # the real error always goes into the shareable log
+        res["error"] = detail if kind == "unknown" else f"{msg}: {detail}"
+    return res
+
+
+def act_gpu_check(settings, hw, confirmed=False, wait=True):
+    """The one command for a new PC: hardware, driver, PyTorch build, card math, a timed render, one log file."""
+    lines, rows = [], []
+
+    def row(level, text):
+        rows.append((level, text))
+        {"good": ok, "info": info, "warn": warn, "bad": err}[level](text)
+    stamp = _stamp()
+    logf = os.path.join(PATHS.logs, f"misa-gpu-check-{stamp}.txt")
+    backend = effective_backend(settings, hw)
+    print(c("  GPU check", "b") + "  (a few minutes; writes one log file to send)")
+    row("info", f"OS {hw.get('os')} {hw.get('arch')}; CPU {hw['cpu']['name']}; RAM {human_mb(hw['ram']['total_mb'])}")
+    for gg in hw.get("gpus") or []:
+        row("info", f"Card: {gg.get('name')} ({gg.get('vendor')}), {human_mb(gg.get('vram_mb'))}"
+            + (f", {gg['gfx']}" if gg.get("gfx") else "") + (f", compute {gg['compute_cap']}" if gg.get("compute_cap") else ""))
+    if not hw.get("gpus"):
+        row("warn", "No graphics card found by the system.")
+    drv = driver_info(hw)
+    if drv:
+        row("info", "Driver: " + ", ".join(f"{k}={v}" for k, v in drv.items()))
+    lines += ["hardware: " + json.dumps(hw, default=str), "driver: " + json.dumps(drv)]
+    if not engine_installed():
+        warn("ComfyUI is not installed yet; the check needs it.")
+        if not (confirmed or RT.noninteractive) and not yes("Install ComfyUI now (several GB, once)?", True):
+            row("bad", "Not tested: ComfyUI is not installed (the check needs it).")
+            return _gpu_check_finish(logf, stamp, rows, lines, settings, hw, wait)
+        if not install_engine(settings, hw):
+            row("bad", "The engine install failed: see logs/install.log (included below).")
+            lines += ["", "install.log (last 80 lines):", tail(os.path.join(PATHS.logs, "install.log"), 80)]
+            return _gpu_check_finish(logf, stamp, rows, lines, settings, hw, wait)
+    if own_server_alive():          # Misa's own ComfyUI may hold graphics memory: let it go before measuring
+        with contextlib.suppress(ComfyError, *NET_ERRORS):
+            api(settings, "/free", {"unload_models": True, "free_memory": True}, port=(load_state().get("server") or {}).get("port"))
+    info("Testing the card with PyTorch ...")
+    bench = run_gpu_bench(settings, hw)
+    lines.append("pytorch: " + json.dumps(bench))
+    if bench.get("torch"):
+        row("info", f"PyTorch {bench['torch']} (" + (f"ROCm {bench['hip']}" if bench.get("hip") else
+                                                    f"CUDA {bench['cuda']}" if bench.get("cuda") else "no CUDA/ROCm")
+            + f"), Python {bench.get('python')}, backend {backend}")
+    dev = bench.get("device") or {}
+    if dev.get("type") not in (None, "cpu"):
+        row("info", f"PyTorch device: {dev.get('name')} ({dev.get('type')})"
+            + (f", {human_mb(dev['vram_total'] / 2**20)} total, {human_mb(dev.get('vram_free', 0) / 2**20)} free" if dev.get("vram_total") else ""))
+        if bench.get("hip"):
+            g_ = pick_gpu(hw) or {}
+            ov = os.environ.get("HSA_OVERRIDE_GFX_VERSION") or hsa_override(g_, bench.get("arch_list"))
+            row("info", f"AMD target: card {g_.get('gfx') or '?'}, PyTorch runs it as {dev.get('arch') or '?'}"
+                + (f" (HSA_OVERRIDE_GFX_VERSION={ov})" if ov else "")
+                + (f"; this build has code for {len(bench['arch_list'])} targets" if bench.get("arch_list") else ""))
+        t = bench.get("tests") or {}
+        speeds = [f"{k[7:]} {t[k]['tflops']} TFLOPS" for k in ("matmul_fp32", "matmul_fp16", "matmul_bf16")
+                  if isinstance(t.get(k), dict) and "tflops" in t[k]]
+        if speeds:
+            row("info", "Card speed: " + ", ".join(speeds))
+    for lv, tx in gpu_diagnosis(hw, backend, bench, drv):
+        row(lv, tx)
+    cpu = backend == "cpu" or dev.get("type") in (None, "cpu")
+    size, steps = (256, 4) if cpu else (GPU_CHECK_SIZE, GPU_CHECK_STEPS)      # on the CPU only prove that it works
+    if not any(lv == "bad" for lv, _ in rows) or cpu:
+        try:
+            tiny = ensure_tiny_checkpoint(settings, hw)
+            mi = model_info(tiny)
+            info(f"Timed test render ({size}x{size}, {steps} steps, built-in test model) ...")
+            r = timed_render(settings, hw, mi, {}, size, steps, "built-in test model")
+            lines.append("render (test model): " + json.dumps(r))
+            _report_render(r, row, backend)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+            row("bad", f"Test render: {e}")
+        mi, comps = prepare_model(settings, hw, quiet=True) if current_model_info(settings) else (None, None)
+        if mi:
+            info(f"Timed render with your model {mi['name']} ...")
+            r = timed_render(settings, hw, mi, comps, 256 if cpu else None, 4 if cpu else None, mi["name"])
+            lines.append("render (your model): " + json.dumps(r))
+            _report_render(r, row, backend)
+        else:
+            row("info", "No usable model chosen, so only the built-in test model was timed (menu 5 adds one).")
+    return _gpu_check_finish(logf, stamp, rows, lines, settings, hw, wait)
+
+
+def _report_render(r, row, backend):
+    if r.get("error"):
+        row("bad", f"Render ({r['label']}): {r['error']}")
+        return
+    where = r.get("comfy_device") or "?"
+    row("good" if where != "cpu" or backend == "cpu" else "bad",
+        f"Render ({r['label']}): {r['seconds']} s for {r['steps']} steps at {r['size']} ({r.get('it_s')} it/s), "
+        f"model load + warm-up {r.get('load_seconds')} s, on {r.get('comfy_device_name') or where}"
+        + (f", peak {human_mb(r['peak_mb'])}" if r.get("peak_mb") else ""))
+    if where == "cpu" and backend != "cpu":
+        row("bad", "ComfyUI ran on the CPU although a graphics card is expected. Send this log; see the PyTorch lines above.")
+
+
+def _gpu_check_finish(logf, stamp, rows, lines, settings, hw, wait=True):
+    shutil.rmtree(os.path.join(PATHS.outputs, "misa-check"), ignore_errors=True)
+    bad = sum(1 for lv, _ in rows if lv == "bad")
+    head = [f"Misa {MISA_VERSION} GPU check {time.strftime('%Y-%m-%d %H:%M:%S')}  ComfyUI {comfy_version() or '-'}",
+            f"RESULT: {'PASS' if not bad else 'FAIL (' + str(bad) + ' problem(s))'}", ""]
+    body = [f"[{lv.upper():4}] {clean_text(tx)}" for lv, tx in rows]
+    extra = ["", "Settings: " + json.dumps(dict(settings), sort_keys=True), "", "Details:"] + lines
+    log = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", log_since_start() or tail(PATHS.server_log, 200))
+    log = [ln for ln in log.replace("\r", "\n").splitlines() if ln.strip() and not re.search(r"\|\s*\d+/\d+ \[|setup plugin alembic", ln)]
+    # ComfyUI's start lines name the device, PyTorch, attention and memory mode: the most useful part
+    extra += ["", "ComfyUI log (start of this session and the end):"] + log[:60] + (["..."] if len(log) > 100 else []) \
+        + log[max(60, len(log) - 40):]
+    text = redact_report("\n".join(head + body + extra))
+    with contextlib.suppress(OSError):
+        os.makedirs(PATHS.logs, exist_ok=True)
+        with open(logf, "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+    st = load_state()
+    st["gpu_check"] = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "passed": not bad, "log": rel_to_root(logf),
+                       "fingerprint": hw.get("fingerprint")}
+    save_state(st)
+    print()
+    (ok if not bad else err)(("GPU check passed." if not bad else f"GPU check found {bad} problem(s).")
+                             + f" Everything is in {rel_to_root(logf)} - send that one file if anything looks wrong.")
+    if wait:
+        pause()
+    return not bad
+
+
+# --------------------------------------------------------------------------
+# Status, report, help
+# --------------------------------------------------------------------------
+def health_findings(settings, hw):
+    """(level, text) pairs: what is wrong or worth knowing, each with what to do."""
+    out = []
+    g = pick_gpu(hw)
+    backend = effective_backend(settings, hw)
+    if not engine_installed():
+        out.append(("bad", "ComfyUI is not installed: menu 7 (Update) or menu 1 installs it."))
+    else:
+        tst = load_state().get("torch") or {}
+        if tst.get("backend") and tst.get("backend") != backend:
+            out.append(("warn", f"PyTorch was installed for {tst.get('backend')} but this PC wants {backend}: "
+                                "Manual Settings -> Repair engine."))
+        devs = (hw.get("engine_devices") or {}).get("devices")
+        if backend != "cpu" and devs == []:
+            out.append(("warn", "PyTorch did not see the graphics card last time (CPU only, slow): check the driver, "
+                                "then Manual Settings -> Repair engine."))
+    mi = current_model_info(settings)
+    if not settings.get("model"):
+        out.append(("warn", "No model chosen: put one in models/ and pick it (menu 5)."))
+    elif not mi:
+        out.append(("bad", f"The chosen model is missing: {settings.get('model')} (menu 5)."))
+    else:
+        why = model_problem(mi)
+        if why:
+            out.append(("bad", f"{mi['name']}: {why}."))
+        else:
+            _, missing = companions(mi, settings, hw)
+            for r in missing:
+                out.append(("bad", "The model also needs " + role_help(r) + "."))
+    st = server_status(settings)
+    if st == "foreign":
+        out.append(("info", f"Port {settings.get('port')} is used by another program; Misa will use the next free one."))
+    if settings.get("host") in ("0.0.0.0", "::"):
+        out.append(("warn", "ComfyUI listens on all network addresses without a password (Manual Settings -> Host)."))
+    try:
+        free = shutil.disk_usage(PATHS.root).free
+        if free < 10 * 2**30:
+            out.append(("warn", f"Only {human_mb(free / 2**20)} free on Misa's drive; models and updates need room."))
+    except OSError:
+        pass
+    if RT.update_note:
+        out.append(("info", RT.update_note))
+    lm = lora_mismatch(settings)
+    if lm:
+        out.append(("warn", lm))
+    for k, v, why, when in active_fixes(settings):
+        what = f"picture size {settings.get('width')}x{settings.get('height')}" if k == "width" else f"{k} = {v}"
+        lossy = k in ("width", "weights", "vae_precision") or (k == "vram_mode" and v in ("low", "no"))
+        out.append(("warn" if lossy else "info", f"Misa changed {what} for this model by itself on {when} ({why}). "
+                    + ("It can cost quality or speed: " if lossy else "")
+                    + "Manual Settings changes it back; Tune (menu 11) re-measures."))
+    ts = tune_status(settings, g)
+    if mi and not model_problem(mi) and ts == "untuned" and g:
+        out.append(("info", "This model is not tuned for this card yet: menu 11 -> Tune (a few minutes)."))
+    if g and hsa_override(g):
+        out.append(("info", f"This card ({g['gfx']}) runs with HSA_OVERRIDE_GFX_VERSION={hsa_override(g)} (set automatically)."))
+    return out
+
+
+def act_status(settings, hw):
+    st = load_state()
+    srv = server_status(settings)
+    g = pick_gpu(hw)
+    print(c("  Status", "b"))
+    print(f"   Misa       {MISA_VERSION}")
+    eng = st.get("engine") or {}
+    tor = st.get("torch") or {}
+    print(f"   ComfyUI    {comfy_version() or 'not installed'}" + (f"  (Python {tor.get('python')}, PyTorch {tor.get('torch')})" if tor else ""))
+    print("   Card       " + (f"{g['name']}, {human_mb(g.get('vram_mb'))}" if g else "none (CPU)") + f", backend {effective_backend(settings, hw)}")
+    print(f"   Server     {srv}" + (f" at {server_url(settings)}" if srv in ('ours', 'starting') else ""))
+    print(f"   Model      {model_display(settings)}")
+    last = perf_last(model_key(settings.get("model")))
+    if last:
+        print(f"   Last run   {last.get('seconds')} s for {last.get('size', '')} {last.get('steps', '')} steps ({last.get('time')})")
+    for lv, tx in health_findings(settings, hw):
+        {"bad": err, "warn": warn, "info": info}[lv](tx)
+    if not health_findings(settings, hw):
+        ok("Everything looks fine.")
+    if eng.get("installed"):
+        print(c(f"   Engine installed/updated {eng.get('installed')}", "dim"))
+    pause()
+
+
+def redact_report(text):
+    text = text.replace(PATHS.root, "<misa>")
+    home = os.path.expanduser("~")
+    if home and home != "/":
+        text = text.replace(home, "~")
+    for name in {os.environ.get("USER"), os.environ.get("LOGNAME")} - {None, "", "root"}:
+        text = re.sub(r"\b%s\b" % re.escape(name), "<user>", text)
+    with contextlib.suppress(OSError):
+        host = platform.node()
+        if host:
+            text = text.replace(host, "<host>")
+    return text
+
+
+def build_report(settings, hw):
+    lines = [f"Misa {MISA_VERSION} diagnostic report {time.strftime('%Y-%m-%d %H:%M')}", ""]
+    lines.append(f"OS: {hw.get('os')} {hw.get('arch')}; Python {platform.python_version()}")
+    lines.append(f"CPU: {hw['cpu']['name']} ({hw['cpu']['physical_cores']} cores); RAM {human_mb(hw['ram']['total_mb'])}")
+    for g in hw.get("gpus") or []:
+        lines.append(f"GPU: {g.get('name')} {human_mb(g.get('vram_mb'))} vendor={g.get('vendor')} gfx={g.get('gfx', '-')}")
+    st = load_state()
+    lines.append(f"Engine: {json.dumps(st.get('engine') or {})}")
+    lines.append(f"Torch: {json.dumps(st.get('torch') or {})}")
+    lines.append(f"Devices seen by PyTorch: {json.dumps((hw.get('engine_devices') or {}).get('devices'))}")
+    lines.append("")
+    lines.append("Settings: " + json.dumps({k: v for k, v in settings.items()}, sort_keys=True))
+    mi = current_model_info(settings)
+    if mi:
+        lines.append("Model: " + json.dumps({k: mi.get(k) for k in ("name", "family", "dtype", "weights_mb", "all_in_one", "error")}))
+        plan = compute_plan(settings, hw, mi)
+        lines += ["Plan:"] + ["  " + ln for ln in plan_summary(plan, mi)] + ["  note: " + n for n in plan["notes"]]
+    lines += ["", "Findings:"] + [f"  [{lv}] {tx}" for lv, tx in health_findings(settings, hw)]
+    lines += ["", "Updates: " + json.dumps((st.get("updates") or {}).get("log", [])[-5:])]
+    lines += ["", "Last 60 lines of the ComfyUI log:", tail(PATHS.server_log, 60)]
+    return redact_report("\n".join(lines))
+
+
+def act_report(settings, hw):
+    text = build_report(settings, hw)
+    p = os.path.join(PATHS.logs, "misa-report.txt")
+    if RT.read_only:
+        print(text)
+        return
+    os.makedirs(PATHS.logs, exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(text + "\n")
+    print(text)
+    ok(f"Saved to {rel_to_root(p)} (paths, user and host names removed).")
+    pause()
+
+
+HELP = """Misa {ver} - local AI pictures with ComfyUI, offline and self-adjusting
+
+Menu
+  1  Generate      type a prompt, get a picture in outputs/ (options: --seed N --count N --neg "...")
+  2  ComfyUI GUI   ComfyUI's own node editor in your browser (Enter in this window closes it)
+  3  Server        ComfyUI in the background for other programs (API at http://127.0.0.1:8188)
+  4  Workflows     run your own workflow (exported with "Export (API)") from workflows/ with a new prompt
+  5  Models        pick, check or download models (models/checkpoints, models/diffusion_models, ...)
+  6  Custom nodes  switch node packs on/off, install, update
+  7  Update        ComfyUI (tested, rolled back if it fails), PyTorch, custom nodes, Misa itself
+  8  Settings      every option, repair engine, rollback, reset
+  9  Help          this text
+  10 Status        what runs, what is wrong and what to do
+  11 Test          GPU check (send its log), quick/full self-test, Tune (the fastest layout for your card)
+
+Command line
+  ./misa.sh <number>                 open that menu item
+  ./misa.sh --generate "prompt" [--seed N] [--count N] [--steps N] [--size WxH] [--neg "..."] [--model FILE]
+  ./misa.sh --generate "prompt" --init picture.png [--denoise 0.6]   change a picture (0.1 = a little, 1 = all)
+  ./misa.sh --generate "prompt" --upscale      2x larger picture (sharper with the upscaler from menu 5)
+  ./misa.sh --generate @prompts.txt  one prompt per line (# comments; each line may end with --seed/--count/--neg)
+  ./misa.sh --workflow FILE.json ["prompt"]
+  ./misa.sh --gpu-check              the first thing on a new PC: card, driver, PyTorch, a timed render, one log file
+  ./misa.sh --uninstall              remove ComfyUI, its Python and caches (models, pictures, settings stay)
+  ./misa.sh --status [--json] | --report | --scan | --update | --selftest gpu|quick|full|tune
+  ./misa.sh --yes <number>           answer every question with its default
+  ./misa.sh --rollback [N]           restore an earlier Misa (works even if misa.py is broken)
+  ./misa.sh --version | --help
+
+Folders: models/ (ComfyUI layout), outputs/, inputs/, workflows/, config/, logs/, bin/ (ComfyUI + Python), versions/.
+More: README.md and docs/ (first-run guide, troubleshooting, developer notes)."""
+
+
+def act_help(settings, hw):
+    print(HELP.format(ver=MISA_VERSION))
+    pause()
+
+
+# --------------------------------------------------------------------------
+# Manual settings
+# --------------------------------------------------------------------------
+SETTING_ROWS = [  # (label, key, advanced)
+    ("Model", "model", False), ("PyTorch backend", "backend", False), ("Memory mode", "vram_mode", False),
+    ("Weight precision", "weights", False), ("Picture width", "width", False), ("Picture height", "height", False),
+    ("Steps", "steps", False), ("CFG (guidance)", "cfg", False), ("Sampler", "sampler", False),
+    ("Scheduler", "scheduler", False), ("Pictures per job (batch)", "batch", False),
+    ("Default negative prompt", "negative", False), ("LoRA", "lora", False), ("LoRA strength", "lora_strength", False),
+    ("Tiled decode", "vae_tiled", False), ("Open finished pictures", "open_images", False),
+    ("Automatic ComfyUI updates", "auto_update", False), ("Misa self-update check", "misa_update", False),
+    ("Offline mode", "offline", False), ("Load custom nodes", "custom_nodes", False),
+    ("Attention", "attention", True), ("VAE precision", "vae_precision", True), ("Reserve graphics memory (GB)", "reserve_vram_gb", True),
+    ("Text encoders (override)", "text_encoders", True), ("VAE file (override)", "vae_file", True),
+    ("Live preview", "preview", True), ("ComfyUI-Manager", "manager", True), ("Python for ComfyUI", "python", True),
+    ("PyTorch channel", "torch_channel", True), ("Host", "host", True), ("Port", "port", True),
+    ("GUI close: server", "keep_server", True), ("Extra ComfyUI options", "extra_comfy_args", True),
+    ("Pictures in dated folders", "date_folders", True),
+]
+
+
+def _fmt(v):
+    return ("on" if v else "off") if isinstance(v, bool) else (str(v) if str(v) != "" else "(none)")
+
+
+def edit_setting(settings, hw, key):
+    cur = settings.get(key)
+    if key == "model":
+        return select_model(settings, hw)
+    if key == "lora":
+        loras = [comfy_name(p) for p in _walk_models("loras")]
+        if not loras:
+            info("No LoRA files in models/loras/.")
+            return
+        i = choose("LoRA", ["(none)"] + loras)
+        if i is not None:
+            settings["lora"] = "" if i == 0 else loras[i - 1]
+        return
+    if isinstance(DEFAULT_SETTINGS[key], bool):
+        settings[key] = not cur
+        return
+    if key in SETTING_CHOICES:
+        opts = list(SETTING_CHOICES[key])
+        i = choose(key, opts, default=opts.index(cur) + 1 if cur in opts else 1)
+        if i is not None:
+            settings[key] = opts[i]
+        return
+    v = ask(f"{key} (current: {_fmt(cur)}; 'auto' or empty = default)", "")
+    if v == "":
+        settings[key] = DEFAULT_SETTINGS[key]
+        return
+    val = int(v) if isinstance(DEFAULT_SETTINGS[key], int) and is_uint(v) else v
+    why = setting_problem(key, val)
+    if why:
+        err(f"{key}: {why}")
+        return
+    settings[key] = val
+
+
+def act_settings(settings, hw):
+    while True:
+        clear()
+        print(c("  Manual Settings", "b") + c("  (anything not 'auto' wins over Misa's own choice)", "dim"))
+        rows = [r for r in SETTING_ROWS if settings.get("show_advanced") or not r[2]]
+        mi = current_model_info(settings)
+        plan = compute_plan(settings, hw, mi)
+        for i, (label, key, _) in enumerate(rows, 1):
+            v = settings.get(key)
+            shown = model_display(settings) if key == "model" else _fmt(v)
+            auto_now = ""
+            if v == "auto":
+                auto_now = {"width": plan["gen"]["width"], "height": plan["gen"]["height"], "steps": plan["gen"]["steps"],
+                            "cfg": plan["gen"]["cfg"], "sampler": plan["gen"]["sampler"], "scheduler": plan["gen"]["scheduler"],
+                            "weights": plan["gen"]["weights"], "vram_mode": plan["vram_mode"],
+                            "vae_tiled": "on" if plan["gen"]["vae_tiled"] else "off",
+                            "backend": plan["backend"]}.get(key, "")
+            print(f"   {c(str(i).rjust(2) + '.-', 'cyn')} {label:<30} {shown}" + (c(f"  (now {auto_now})", "dim") if auto_now != "" else ""))
+        n = len(rows)
+        actions = [("Show the plan and why", lambda: (print("\n".join("  " + x for x in plan_summary(plan, mi) + ["note: " + y for y in plan["notes"]])), pause())),
+                   ("Repair engine (reinstall PyTorch + packages)", lambda: repair_engine(settings, hw)),
+                   ("Diagnostic report", lambda: act_report(settings, hw)),
+                   ("Roll back Misa", lambda: act_rollback_misa(settings, hw)),
+                   ("Reset all settings", lambda: reset_settings(settings)),
+                   ("Hide advanced" if settings.get("show_advanced") else "Show advanced",
+                    lambda: settings.__setitem__("show_advanced", not settings.get("show_advanced"))),
+                   ("Free disk space (caches, leftovers)", lambda: act_free_space(settings))]
+        for j, (label, _) in enumerate(actions, n + 1):
+            print(f"   {c(str(j).rjust(2) + '.-', 'cyn')} {label}")
+        print(f"   {c(' 0.-', 'cyn')} Back")
+        v = ask("Change which", "")
+        if v in ("", "0", "q"):
+            save_settings(settings)
+            return
+        if not is_uint(v) or not 1 <= int(v) <= n + len(actions):
+            continue
+        k = int(v)
+        if k <= n:
+            edit_setting(settings, hw, rows[k - 1][1])
+            if rows[k - 1][1] in PROFILE_KEYS:
+                remember_profile(settings)
+        else:
+            actions[k - n - 1][1]()
+        save_settings(settings)
+        if RT.noninteractive:
+            return
+
+
+def repair_engine(settings, hw):
+    py = engine_python()
+    if not py or not py_version(py):
+        install_engine(settings, hw)
+        return pause()
+    stop_server(settings, quiet=True)
+    try:
+        install_torch(py, effective_backend(settings, hw), settings, hw)
+        install_requirements(py, settings)
+        node_requirements(py, settings)
+        probe = probe_torch(py, settings, hw)
+        record_engine(settings, hw, py, probe=probe)
+        _report_devices(probe, effective_backend(settings, hw))
+    except RuntimeError as e:
+        err(str(e))
+    pause()
+
+
+def dir_size(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            with contextlib.suppress(OSError):
+                total += os.lstat(os.path.join(root, f)).st_size
+    return total
+
+
+def act_uninstall(settings, confirmed=False):
+    """Remove what Misa installed (ComfyUI, its Python, PyTorch, caches, menu entries). Models, pictures, workflows,
+    settings and custom nodes stay; after this the folder can simply be deleted, or Misa re-installs on next start."""
+    apps = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "applications", "misa.desktop")
+    desk = os.path.join(os.path.expanduser("~/Desktop"), "Misa.desktop")
+    targets = [(p, label) for p, label in ((PATHS.bin, "ComfyUI, its Python, PyTorch and the download cache (bin/)"),
+                                           (PATHS.runtime, "Misa's portable Python (runtime/)"),
+                                           (PATHS.temp_dir, "ComfyUI's temporary files"))
+               if os.path.exists(p) and (os.path.islink(p) or os.listdir(p))]   # empty folders Misa re-creates do not count
+    entries = [f for f in (apps, desk) if os.path.isfile(f) and PATHS.root in read_small(f)]
+    if not targets and not entries:
+        ok("Nothing to remove: the engine is not installed.")
+        return True
+    print(c("  Uninstall", "b") + "  removes:")
+    for p, label in targets:
+        print(f"   - {label}: {human_mb(dir_size(p) / 2**20)}")
+    for f in entries:
+        print(f"   - menu/desktop entry {f}")
+    print("  Kept: models/, outputs/, inputs/, workflows/, config/, logs/, custom nodes (moved to custom_nodes-kept/;\n"
+          "  a later install puts them back).")
+    if not confirmed and not yes("Remove these now?", False):
+        info("Nothing was removed.")
+        return False
+    stop_server(settings, quiet=True)
+    if os.path.isdir(PATHS.custom_nodes):
+        keep = [n for n in os.listdir(PATHS.custom_nodes) if n not in ("__pycache__", "example_node.py.example",
+                                                                         "websocket_image_save.py")]
+        if keep:
+            dest = os.path.join(PATHS.root, "custom_nodes-kept")
+            os.makedirs(dest, exist_ok=True)
+            stuck = []
+            for n in keep:
+                target = os.path.join(dest, n)
+                if os.path.exists(target):
+                    target += "-" + _stamp()
+                try:
+                    shutil.move(os.path.join(PATHS.custom_nodes, n), target)
+                except OSError as e:
+                    stuck.append(f"{n} ({e})")
+            if stuck:
+                err("These custom nodes could not be moved out, so nothing was removed: " + "; ".join(stuck))
+                return False
+            info(f"Custom nodes moved to {rel_to_root(dest)}/.")
+    failed = []
+    for p, _ in targets:
+        shutil.rmtree(p, ignore_errors=True)
+        if os.path.exists(p):
+            failed.append(p)
+    for f in entries:
+        with contextlib.suppress(OSError):
+            os.remove(f)
+    st = load_state()
+    for k in ("engine", "torch", "server", "gpu_check"):
+        st.pop(k, None)
+    save_state(st)
+    if failed:
+        err("Could not remove: " + ", ".join(rel_to_root(p) for p in failed) + " (in use, or no permission).")
+        return False
+    ok("Removed. Your models and pictures are untouched; delete the whole Misa folder to remove everything, "
+       "or start Misa again to re-install.")
+    return True
+
+
+def space_items():
+    """What can be removed safely: (label, paths, bytes). Nothing a person made (models, pictures, workflows) is listed."""
+    items = []
+
+    def add(label, paths):
+        paths = [p for p in paths if os.path.exists(p)]
+        size = sum(dir_size(p) if os.path.isdir(p) else os.path.getsize(p) for p in paths)
+        if size:
+            items.append((label, paths, size))
+    add("download cache for PyTorch and packages (bin/pip-cache; a repair then downloads again)", [PATHS.pip_cache])
+    add("ComfyUI's temporary files", [PATHS.temp_dir])
+    add("leftover test pictures (Tune, self-test, GPU check)", [os.path.join(PATHS.outputs, d) for d in ("misa-tune", "misa-check")])
+    add("unfinished downloads (*.part)", glob.glob(os.path.join(PATHS.models, "**", "*.part"), recursive=True))
+    add("broken Python copies set aside", glob.glob(os.path.join(PATHS.runtime, "python.broken-*")))
+    add("Misa versions that failed (versions/failed-*)", glob.glob(os.path.join(PATHS.versions, "failed-*.py")))
+    add("the GPU check's test model (rebuilt when needed)", [os.path.join(PATHS.models, TINY_CKPT_REL)])
+    add("old logs (misa-selftest-*, misa-gpu-check-* except the newest)",
+        sorted(glob.glob(os.path.join(PATHS.logs, "misa-selftest-*.txt")))[:-1]
+        + sorted(glob.glob(os.path.join(PATHS.logs, "misa-gpu-check-*.txt")))[:-1])
+    return items
+
+
+def act_free_space(settings):
+    items = space_items()
+    if not items:
+        ok("Nothing to clean up.")
+        return pause()
+    print(c("  Free disk space", "b") + "  (models, pictures, workflows and settings are never touched)")
+    labels = [f"{label}: {human_mb(size / 2**20)}" for label, _, size in items]
+    labels.append(f"All of the above: {human_mb(sum(x[2] for x in items) / 2**20)}")
+    i = choose("Remove which", labels)
+    if i is None:
+        return
+    chosen = items if i == len(items) else [items[i]]
+    if not yes(f"Remove {human_mb(sum(x[2] for x in chosen) / 2**20)}?", True):
+        return
+    if any(PATHS.temp_dir in x[1] for x in chosen) and own_server_alive():
+        stop_server(settings, quiet=True)
+    for _, paths, _ in chosen:
+        for p in paths:
+            if os.path.isdir(p):
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                with contextlib.suppress(OSError):
+                    os.remove(p)
+    RT.model_cache.clear()
+    ok("Done.")
+    pause()
+
+
+def reset_settings(settings):
+    if yes("Reset every setting to its default (models and pictures stay)?", False):
+        model = settings.get("model")
+        for k in DEFAULT_SETTINGS:
+            settings[k] = DEFAULT_SETTINGS[k]
+        settings["model"] = model
+        ok("Settings reset.")
+
+
+# --------------------------------------------------------------------------
+# Main menu
+# --------------------------------------------------------------------------
+MENU = [
+    ("Generate a picture", act_generate),
+    ("ComfyUI GUI (node editor in the browser)", act_gui),
+    ("ComfyUI server in the background (API)", act_server),
+    ("Run a saved workflow", act_workflows),
+    ("Models", act_models),
+    ("Custom nodes", act_nodes),
+    ("Update", act_update),
+    ("Manual Settings", act_settings),
+    ("Help", act_help),
+    ("Status and health", act_status),
+    ("Test everything / Tune", act_selftest),
+]
+
+
+def header(settings, hw):
+    g = pick_gpu(hw)
+    print(c(f"  Misa {MISA_VERSION}", "b", "mag") + c("  local AI pictures with ComfyUI", "dim"))
+    print(c(f"  {hw['cpu']['name']}, {human_mb(hw['ram']['total_mb'])} RAM, "
+            + (f"{g['name']} {human_mb(g.get('vram_mb'))}" if g else "no graphics card") + " | engine: "
+            + (f"ComfyUI {comfy_version()}" if engine_installed() else "not installed"), "dim"))
+    srv = server_status(settings)
+    print("  Model: " + c(model_display(settings), "cyn") + "   Server: " +
+          {"ours": c("running", "grn"), "starting": c("starting", "yel"), "foreign": c("port used by another program", "yel"),
+           "stopped": c("stopped", "dim")}[srv])
+    ts = tune_status(settings, g)
+    if RT.update_note:
+        print(c("  " + RT.update_note, "yel"))
+    if ts == "untuned" and g and settings.get("model") and engine_installed():
+        print(c("  Tip: menu 11 -> Tune measures the fastest layout for this model on your card.", "dim"))
+    print()
+
+
+def first_run(settings, hw):
+    """First start in this folder (or on a new PC): say what Misa will do, offer the engine and a model."""
+    if RT.noninteractive or settings.get("wizard_fp") == hw["fingerprint"]:
+        return
+    clear()
+    if settings.get("wizard_fp"):
+        warn("This looks like a different PC than last time; Misa re-plans for it.")
+    else:
+        print(c("  Welcome to Misa.", "b") + " It runs ComfyUI for you, tuned to this PC, and works offline after setup.\n")
+    g = pick_gpu(hw)
+    backend = effective_backend(settings, hw)
+    print(f"  This PC: {hw['cpu']['name']}, {human_mb(hw['ram']['total_mb'])} RAM, "
+          + (f"{g['name']} ({human_mb(g.get('vram_mb'))})" if g else "no graphics card") + f"  -> PyTorch for {backend}")
+    # every question first, then everything runs without the person having to watch it
+    want_install = not engine_installed() and yes("Install ComfyUI now (several GB download, once)?", True)
+    want_repair = False
+    if engine_installed():
+        tst = load_state().get("torch") or {}
+        if not py_version(engine_python()) or (tst.get("backend") and tst.get("backend") != backend):
+            warn("The engine was installed for another PC/card.")
+            want_repair = yes("Repair it for this PC now?", True)
+    pick = None
+    if not list_models():
+        rec = recommended_starter(hw)
+        info("No model yet. A good first model for this PC: " + rec["label"] + ".")
+        if yes("Download it now (from Hugging Face, checked with SHA256)?", True):
+            pick = rec
+        else:
+            info("Later: menu 5 -> Download a starter model, or copy your own .safetensors into models/checkpoints/.")
+    want_check = (want_install or want_repair or engine_installed()) and \
+        (load_state().get("gpu_check") or {}).get("fingerprint") != hw.get("fingerprint")
+    if want_check:
+        want_check = yes("Then run the GPU check (makes sure ComfyUI really uses your graphics card)?" if g else
+                         "Then run the check (makes sure ComfyUI works on this PC; no graphics card was found)?", True)
+    if want_install or pick:
+        info("Setting up now; this needs no more answers" + (" (the model downloads while ComfyUI installs)" if pick and want_install else "") + ".")
+    t0 = time.time()
+    bg = BackgroundDownload(pick) if pick else None
+    if want_install:
+        install_engine(settings, hw)
+    elif want_repair:
+        repair_engine(settings, hw)
+    if bg:
+        got = bg.wait()
+        if got:
+            ok(f"Downloaded {', '.join(os.path.basename(f) for f in got)}.")
+            switch_model(settings, rel_to_root(got[0]))
+            save_settings(settings)
+        else:
+            err(f"The model download failed: {bg.error}. Menu 5 tries again (it continues where it stopped).")
+    if not settings.get("model") and list_models():
+        ms = list_models()
+        if len(ms) == 1:
+            switch_model(settings, rel_to_root(ms[0]))
+            ok(f"Using the only model found: {os.path.basename(ms[0])}")
+        else:
+            select_model(settings, hw)
+    if want_check and engine_installed():
+        act_gpu_check(settings, hw, confirmed=True, wait=False)
+    if want_install or pick:
+        info(f"Setup took {(time.time() - t0) / 60:.0f} min.")
+    if not ((want_install or want_repair) and not engine_installed()):
+        settings["wizard_fp"] = hw["fingerprint"]   # a failed install asks again on the next start (it continues there)
+        save_settings(settings)
+    if engine_installed() and current_model_info(settings) and (want_install or pick):
+        ok("Ready. Type your first prompt below.")
+        return "1"
+    pause()
+    return None
+
+
+def acquire_instance_lock():
+    os.makedirs(PATHS.conf, exist_ok=True)
+    fh = open(os.path.join(PATHS.conf, "misa.lock"), "a+")
+    try:
+        if IS_WIN:
+            import msvcrt
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return False
+    RT.lock = fh
+    atexit.register(fh.close)
+    return True
+
+
+FLAGS_WITH_VALUE = ("--generate", "--workflow", "--seed", "--count", "--steps", "--size", "--neg", "--model", "--out",
+                    "--selftest", "--rollback", "--init", "--denoise")
+KNOWN_FLAGS = FLAGS_WITH_VALUE + ("--help", "-h", "--version", "--report", "--status", "--scan", "--yes", "-y", "--json", "--upscale",
+                                  "--update", "--gpu-check", "--uninstall")
+
+
+def parse_cli(args):
+    """{'flags': set, 'values': {flag: value}, 'positional': [...]}; raises ValueError for unknown options."""
+    flags, values, pos = set(), {}, []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("-") and not re.fullmatch(r"-\d+", a):
+            if a not in KNOWN_FLAGS:
+                raise ValueError(f"Unknown option: {a}")
+            flags.add(a)
+            if a in FLAGS_WITH_VALUE:
+                if i + 1 < len(args) and not (args[i + 1].startswith("--") and args[i + 1] in KNOWN_FLAGS):
+                    values[a] = args[i + 1]
+                    i += 1
+                elif a not in ("--rollback", "--selftest", "--workflow"):
+                    raise ValueError(f"{a} needs a value")
+        else:
+            pos.append(a)
+        i += 1
+    return {"flags": flags, "values": values, "positional": pos}
+
+
+def cli_generate(settings, hw, cli):
+    """--generate / --workflow from the command line. Exit code 0 when at least one picture was saved."""
+    v = cli["values"]
+    if "--model" in v:
+        cands = [p for p in list_models() if os.path.basename(p) == v["--model"] or rel_to_root(p) == v["--model"]
+                 or p == os.path.abspath(v["--model"])]
+        if not cands:
+            err(f"Model {v['--model']} not found under models/.")
+            return 2
+        switch_model(settings, rel_to_root(cands[0]))
+    RT.overrides = {}
+    if "--steps" in v and is_uint(v["--steps"]):
+        RT.overrides["steps"] = v["--steps"]
+    if "--size" in v:
+        m = re.fullmatch(r"(\d+)[xX*](\d+)", v["--size"])
+        if not m:
+            err("--size must look like 1024x768")
+            return 2
+        RT.overrides["width"], RT.overrides["height"] = m.group(1), m.group(2)
+    seed = int(v["--seed"]) if is_uint(v.get("--seed", "")) else None
+    count = max(1, min(64, int(v["--count"]))) if is_uint(v.get("--count", "")) else 1
+    graph = None
+    prompt = v.get("--generate")
+    if "--workflow" in cli["flags"]:
+        wf = v.get("--workflow") or ""
+        path = wf if os.path.isfile(wf) else os.path.join(PATHS.workflows, wf)
+        try:
+            graph = load_user_workflow(path)
+        except ValueError as e:
+            err(f"{wf}: {e}")
+            return 2
+        prompt = prompt or (" ".join(cli["positional"]) or None)
+    if graph is None and not prompt:
+        err("--generate needs a prompt")
+        return 2
+    if graph is None:
+        mi, _ = prepare_model(settings, hw, quiet=True)
+        if mi:
+            say_lossy_choices(compute_plan(settings, hw, mi))
+    jobs = [(prompt, {})]
+    pf = prompt[1:] if prompt and prompt.startswith("@") else ""
+    if pf and (os.path.isfile(pf) or os.sep in pf or "/" in pf or pf.lower().endswith(".txt")):
+        # --generate @prompts.txt: one prompt per line (# = comment), each may end with --seed/--count/--neg
+        try:
+            with open(prompt[1:], encoding="utf-8") as f:
+                lines = [ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
+        except OSError as e:
+            err(f"Cannot read the prompt file {prompt[1:]}: {e.strerror or e}")
+            return 2
+        jobs = [parse_prompt_options(ln) for ln in lines]
+        if not jobs:
+            err(f"{prompt[1:]} has no prompts in it.")
+            return 2
+        info(f"{len(jobs)} prompt(s) from {prompt[1:]}")
+    init, denoise = None, 0.6
+    if "--init" in v:
+        try:
+            init = stage_init_image(v["--init"])
+            denoise = min(1.0, max(0.05, float(v.get("--denoise", "0.6"))))
+        except (ValueError, OSError) as e:
+            err(str(e))
+            return 2
+    files, failed = [], 0
+    for i, (p_, o_) in enumerate(jobs):
+        if len(jobs) > 1:
+            info(f"[{i + 1}/{len(jobs)}] {p_[:80]}")
+        init_i, denoise_i = init, denoise          # each line starts from the command line, never from the line before
+        if o_.get("init"):
+            try:
+                init_i, denoise_i = stage_init_image(o_["init"]), o_.get("denoise", denoise)
+            except (ValueError, OSError) as e:
+                err(f"line {i + 1}: {e}")
+                failed += 1
+                continue
+        got = generate_once(settings, hw, p_, o_.get("neg", v.get("--neg", settings.get("negative"))),
+                            seed=o_.get("seed", seed), count=o_.get("count", count), graph=graph,
+                            init=init_i, denoise=denoise_i, upscale=o_.get("upscale", "--upscale" in cli["flags"]))
+        files += got
+        failed += 0 if got else 1
+    if len(jobs) > 1:
+        (ok if not failed else warn)(f"{len(jobs) - failed} of {len(jobs)} prompts made pictures.")
+    RT.overrides = {}
+    if files and "--out" in v:
+        dst = v["--out"]
+        single = len(files) == 1 and not dst.endswith(os.sep) and not os.path.isdir(dst)
+        for f in files:
+            target = dst if single else os.path.join(dst, os.path.basename(f))
+            try:
+                os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
+                shutil.copy2(f, target)
+            except OSError as e:
+                with contextlib.suppress(OSError):
+                    os.remove(target)                 # no half-written picture left behind
+                err(f"Could not copy the picture to {target}: {e.strerror or e}"
+                    + (" (the disk is full)" if getattr(e, "errno", None) == errno.ENOSPC else "")
+                    + f". It is still saved as {rel_to_root(f)}.")
+                return 1
+            print(target)
+    else:
+        for f in files:
+            print(f)
+    return 0 if files and not failed else 1
+
+
+def menu_loop(settings, hw, direct=None):
+    while True:
+        if direct:
+            ch, direct = direct, None
+        elif RT.noninteractive:
+            return
+        else:
+            clear()
+            header(settings, hw)
+            for i, (label, _) in enumerate(MENU, 1):
+                print(f"   {c(str(i).rjust(2) + '.-', 'cyn')} {label}")
+            print(f"   {c(' 0.-', 'cyn')} Exit")
+            ch = ask("Select an option", "")
+        if ch in ("0", "q", "exit"):
+            # the server ends with Misa, unless it was started (menu 3) to keep running for other programs
+            if own_server_alive() and not (load_state().get("server") or {}).get("keep") and not RT.keep_server_on_exit:
+                stop_server(settings)
+            print(c("  Bye!", "mag"))
+            return
+        if is_uint(ch) and 1 <= int(ch) <= len(MENU):
+            print()
+            try:
+                res = MENU[int(ch) - 1][1](settings, hw)
+                if RT.noninteractive and (res is False or res in ("failed", "rolled-back")):
+                    RT.exit_code = 1
+            except KeyboardInterrupt:
+                print()
+                warn("Cancelled.")
+                if own_server_alive():
+                    with contextlib.suppress(ComfyError, *NET_ERRORS):
+                        api(settings, "/interrupt", {}, timeout=5)
+                time.sleep(0.6)
+
+
+def main():
+    args = sys.argv[1:]
+    try:
+        cli = parse_cli(args)
+    except ValueError as e:
+        print(f"{e}\nUse --help to see what Misa understands.")
+        sys.exit(2)
+    fl, vals = cli["flags"], cli["values"]
+    if "--version" in fl:
+        print(f"Misa {MISA_VERSION}")
+        return
+    if "--help" in fl or "-h" in fl:
+        print(HELP.format(ver=MISA_VERSION))
+        return
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(AttributeError, ValueError, OSError):
+            stream.reconfigure(errors="replace")
+    if "--json" in fl:
+        fl.add("--status")
+        RT.json_out, sys.stdout = sys.stdout, sys.stderr
+    read_only = bool(fl & {"--status", "--report", "--scan"})
+    RT.read_only = read_only
+    RT.noninteractive = bool(fl & {"--yes", "-y", "--status", "--report", "--scan", "--json", "--generate", "--workflow",
+                                   "--update", "--selftest", "--gpu-check"})
+    if not read_only:
+        ensure_dirs()
+    settings = load_settings()
+    if "--uninstall" in fl:
+        if not acquire_instance_lock():
+            print("Misa is open in another window; close it first.")
+            sys.exit(3)
+        sys.exit(0 if act_uninstall(settings, confirmed=bool(fl & {"--yes", "-y"})) else 1)
+    if "--rollback" in fl:
+        n = vals.get("--rollback", "1")
+        act_rollback_misa(pick=int(n) if is_uint(n) else 1)
+        return
+    if not read_only and not acquire_instance_lock():
+        print("Misa is already open for this folder (another window or a running job).\n"
+              "Close it first, or use --status / --report, which can run alongside it.")
+        sys.exit(3)
+    install_exit_hooks()
+    hw = scan_hardware(quiet=read_only or RT.noninteractive)
+    if "--status" in fl:
+        if "--json" in fl:
+            print(json.dumps({"misa": MISA_VERSION, "comfyui": comfy_version(), "server": server_status(settings),
+                              "model": settings.get("model"),
+                              "findings": [{"level": lv, "text": clean_text(tx)} for lv, tx in health_findings(settings, hw)]},
+                             indent=1), file=RT.json_out or sys.stdout)
+        else:
+            act_status(settings, hw)
+        return
+    if "--report" in fl:
+        return act_report(settings, hw)
+    if "--scan" in fl:
+        mi = current_model_info(settings)
+        plan = compute_plan(settings, hw, mi)
+        g = pick_gpu(hw)
+        print(f"CPU: {hw['cpu']['name']} ({hw['cpu']['physical_cores']} cores), RAM {human_mb(hw['ram']['total_mb'])}")
+        print("GPU: " + (f"{g['name']} {human_mb(g.get('vram_mb'))} ({g.get('vendor')}{', ' + g['gfx'] if g.get('gfx') else ''})" if g else "none"))
+        print("\n".join(plan_summary(plan, mi)))
+        for n in plan["notes"]:
+            print("note: " + n)
+        return
+    ensure_baseline_snapshot()
+    finish_interrupted_update(settings)
+    if "--update" in fl:
+        res = update_engine(settings, hw)
+        if misa_git_ok() and update_misa(settings) == "failed":
+            res = "failed"
+        sys.exit(1 if res in ("failed", "rolled-back") else 0)
+    if "--gpu-check" in fl:
+        sys.exit(0 if act_gpu_check(settings, hw, confirmed=True) else 1)
+    if "--selftest" in fl:
+        passed = act_selftest(settings, hw, vals.get("--selftest") or "quick", confirmed=True)
+        sys.exit(0 if passed in (True, None) else 1)
+    if fl & {"--generate", "--workflow"}:
+        if not engine_installed():
+            err("ComfyUI is not installed yet: start ./misa.sh once (or ./misa.sh --yes 7).")
+            sys.exit(1)
+        sys.exit(cli_generate(settings, hw, cli))
+    direct = next((a for a in cli["positional"] if is_uint(a)), None)
+    if not direct and fl & {"--yes", "-y"}:
+        print("--yes needs a menu number, for example ./misa.sh --yes 7 (install or update ComfyUI). See --help.")
+        sys.exit(2)
+    if not direct:
+        direct = first_run(settings, hw)
+        check_updates_background(settings)
+        if settings.get("auto_update") == "apply" and "ComfyUI" in RT.update_note and not own_server_alive():
+            info("Installing the ComfyUI update automatically (Manual Settings -> Automatic ComfyUI updates).")
+            update_engine(settings, hw, auto=True)
+            RT.update_note = ""
+        offer_tune(settings, hw, startup=True)
+    RT.keep_server_on_exit = bool(direct == "3" and RT.noninteractive)
+    menu_loop(settings, hw, direct)
+    if RT.exit_code:
+        sys.exit(RT.exit_code)
+
+
+CRASH_EXIT = 70     # an unexpected error (a bug); misa.sh offers --rollback only for this
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print()
+    except Exception:   # noqa: BLE001 - last resort: say what happened and where the details are
+        import traceback
+        traceback.print_exc()
+        dbg("crash", sys.exc_info()[1])
+        print(f"\nMisa {MISA_VERSION} hit an unexpected error (a bug). The details are above and in "
+              "logs/misa-debug.log; please send them.", file=sys.stderr)
+        sys.exit(CRASH_EXIT)

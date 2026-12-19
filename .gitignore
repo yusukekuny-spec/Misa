@@ -1,0 +1,16 @@
+# runtime state - never commit (engine, models, pictures, settings, logs)
+/bin/
+/runtime/
+/config/
+/logs/
+/data/
+/models/
+/outputs/
+/inputs/
+/versions/
+/workflows/*.json
+*.corrupt-*
+__pycache__/
+*.pyc
+/assets/
+/godot-projects/

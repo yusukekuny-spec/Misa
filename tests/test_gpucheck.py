@@ -1,0 +1,204 @@
+"""The GPU check's verdicts for every kind of PC (NVIDIA old/new driver, AMD, Intel Arc, Apple, CPU only).
+A card that PyTorch cannot use must always give a clear 'bad' line with what to do, never a silent CPU fallback."""
+import unittest
+from _load import load_misa
+
+A = load_misa()
+
+NV = {"name": "NVIDIA GeForce RTX 4070", "vendor": "nvidia", "vram_mb": 12282, "compute_cap": "8.9"}
+NV_OLD = {"name": "NVIDIA GeForce GTX 1060 6GB", "vendor": "nvidia", "vram_mb": 6144, "compute_cap": "6.1"}
+AMD = {"name": "Radeon RX 7900 XTX", "vendor": "amd", "vram_mb": 24576, "gfx": "gfx1100"}
+ARC = {"name": "Intel Arc A770", "vendor": "intel", "vram_mb": 16384}
+MAC = {"name": "Apple M3 Pro", "vendor": "apple", "vram_mb": 25000, "unified": True}
+
+GOOD_TESTS = {"matmul_correct": {"ok": True, "max_rel_error": 1e-6}, "matmul_fp16": {"tflops": 80.0, "finite": True},
+              "attention_fp16": {"ms": 1.0, "finite": True}, "vram_allocation": {"ok": True, "allocated_mb": 10000, "asked_mb": 10000}}
+
+
+def hw(*gpus):
+    return {"cpu": {"name": "x"}, "ram": {"total_mb": 32768}, "gpus": list(gpus)}
+
+
+def bench(kind="cuda", name="card", cuda="13.0", hip=None, tests=None, vram=None):
+    dev = {"type": kind, "name": name}
+    if vram:
+        dev["vram_total"] = vram * 2**20
+    return {"torch": "2.10.0", "cuda": cuda, "hip": hip, "device": dev, "tests": GOOD_TESTS if tests is None else tests}
+
+
+class DiagnosisTest(unittest.TestCase):
+    def levels(self, out):
+        return [lv for lv, _ in out]
+
+    def text(self, out):
+        return " ".join(t for _, t in out)
+
+    def test_nvidia_working(self):
+        out = A.gpu_diagnosis(hw(NV), "cuda", bench(name=NV["name"], vram=12282), {"nvidia_driver": "580.1", "driver_cuda": "13.0"})
+        self.assertEqual(self.levels(out), ["good"])
+
+    def test_nvidia_driver_too_old_for_cuda_build(self):
+        out = A.gpu_diagnosis(hw(NV_OLD), "cuda", bench(kind="cpu", cuda="13.0"),
+                              {"nvidia_driver": "535.2", "driver_cuda": "12.2"})
+        self.assertEqual(self.levels(out), ["bad"])
+        self.assertIn("CUDA up to 12.2", self.text(out))
+        self.assertIn("PyTorch 2.14 with CUDA 12.6", self.text(out))
+        self.assertIn("Update the NVIDIA driver", self.text(out))
+
+    def test_nvidia_no_driver(self):
+        out = A.gpu_diagnosis(hw(NV), "cuda", bench(kind="cpu"), {"nvidia_smi": "not found or not working"})
+        self.assertIn("driver is missing", self.text(out))
+        self.assertEqual(self.levels(out), ["bad"])
+
+    def test_wrong_build_for_vendor(self):
+        out = A.gpu_diagnosis(hw(AMD), "rocm", bench(kind="cpu", cuda="13.0", hip=None), {"kfd_access": True})
+        self.assertIn("NVIDIA (CUDA) build", self.text(out))
+        out = A.gpu_diagnosis(hw(NV), "cuda", bench(kind="cpu", cuda=None, hip="7.2"), {"nvidia_driver": "580", "driver_cuda": "13.0"})
+        self.assertIn("AMD (ROCm) build", self.text(out))
+
+    def test_amd_permissions_and_missing_kfd(self):
+        out = A.gpu_diagnosis(hw(AMD), "rocm", bench(kind="cpu", cuda=None, hip="7.2"), {"kfd_access": False})
+        self.assertIn("usermod -aG render,video", self.text(out))
+        out = A.gpu_diagnosis(hw(AMD), "rocm", bench(kind="cpu", cuda=None, hip="7.2"), {"kfd_access": None})
+        self.assertIn("/dev/kfd", self.text(out))
+        out = A.gpu_diagnosis(hw(AMD), "rocm", bench(kind="cpu", cuda=None, hip="7.2"), {"kfd_access": True})
+        self.assertIn("kernel or linux-firmware is too old", self.text(out))
+
+
+    def test_amd_working(self):
+        out = A.gpu_diagnosis(hw(AMD), "rocm", bench(name="AMD Radeon RX 7900 XTX", cuda=None, hip="7.2", vram=24560), {"kfd_access": True})
+        self.assertEqual(self.levels(out), ["good"])
+
+    def test_intel_and_apple_not_seen(self):
+        self.assertIn("Intel's GPU driver", self.text(A.gpu_diagnosis(hw(ARC), "xpu", bench(kind="cpu", cuda=None), {})))
+        self.assertIn("Metal", self.text(A.gpu_diagnosis(hw(MAC), "mps", bench(kind="cpu", cuda=None), {})))
+        self.assertEqual(self.levels(A.gpu_diagnosis(hw(MAC), "mps", bench(kind="mps", cuda=None, tests={}), {})), ["good"])
+        self.assertEqual(self.levels(A.gpu_diagnosis(hw(ARC), "xpu", bench(kind="xpu", cuda=None, tests={}), {})), ["good"])
+
+    def test_cpu_only_pc(self):
+        out = A.gpu_diagnosis(hw(), "cpu", bench(kind="cpu", cuda=None), {})
+        self.assertEqual(self.levels(out), ["info"])
+
+    def test_broken_math_and_nan(self):
+        t = dict(GOOD_TESTS, matmul_correct={"ok": False, "max_rel_error": 0.9}, attention_fp16={"ms": 1, "finite": False})
+        out = A.gpu_diagnosis(hw(AMD), "rocm", bench(cuda=None, hip="7.2", tests=t), {"kfd_access": True})
+        self.assertEqual(self.levels(out), ["bad", "bad"])
+        self.assertIn("WRONG results", self.text(out))
+        self.assertIn("NaN", self.text(out))
+
+    def test_vram_not_usable_and_torch_broken(self):
+        t = dict(GOOD_TESTS, vram_allocation={"ok": False, "allocated_mb": 2000, "asked_mb": 10000})
+        self.assertEqual(self.levels(A.gpu_diagnosis(hw(NV), "cuda", bench(tests=t), {})), ["warn"])
+        out = A.gpu_diagnosis(hw(NV), "cuda", {"error": "ImportError: libcudart.so.13"}, {})
+        self.assertIn("Repair engine", self.text(out))
+
+    def test_ver_tuple(self):
+        self.assertLess(A._ver_tuple("12.2"), A._ver_tuple("13.0"))
+        self.assertEqual(A._ver_tuple("12.8.1"), (12, 8))
+
+
+class TorchChoiceTest(unittest.TestCase):
+    """Which PyTorch build each NVIDIA card/driver gets (no silent install of a build that cannot use the card)."""
+    def test_matrix(self):
+        new_drv = {"driver_cuda": "13.0"}
+        old_drv = {"driver_cuda": "12.4"}
+        ancient = {"driver_cuda": "11.4"}
+        cases = [  # (card, driver, expected index or None, requirement, words in the reason)
+            (NV, new_drv, None, "torch", ""),                                       # Ada + new driver: newest
+            ({"compute_cap": "12.0"}, new_drv, None, "torch", ""),                  # RTX 50 + new driver
+            (NV_OLD, new_drv, "cu126", "torch<2.15", "older than the newest"),      # Pascal: last build for it
+            ({"compute_cap": "7.0"}, new_drv, "cu126", "torch<2.15", "older"),      # Volta
+            (NV, old_drv, "cu126", "torch<2.15", "CUDA up to 12.4"),                # Ada + 12.x driver
+            ({"compute_cap": "12.0"}, old_drv, None, "torch", "needs a driver for CUDA 13"),
+            (NV, ancient, None, "torch", "Update the driver"),
+            (NV, {}, None, "torch", ""),                                             # driver unknown: default
+            ({}, {}, None, "torch", ""),
+        ]
+        for gpu, drv, idx, req, why in cases:
+            with self.subTest(gpu=gpu.get("compute_cap"), drv=drv):
+                got_idx, got_req, got_why = A.torch_choice("cuda", gpu, drv)
+                self.assertEqual(bool(got_idx) and got_idx[0].endswith(idx or "-"), bool(idx))
+                self.assertEqual(got_req, req)
+                self.assertIn(why, got_why)
+
+    def test_other_backends_untouched_and_pypi_fallback(self):
+        for b in ("rocm", "xpu", "mps", "cpu"):
+            self.assertEqual(A.torch_choice(b, AMD, {})[:2], (None, "torch"))
+        self.assertIn(None, A.torch_indexes("cuda"))          # PyPI when download.pytorch.org is blocked
+        self.assertIn(None, A.torch_indexes("cpu"))
+        self.assertNotIn(None, A.torch_indexes("rocm"))       # PyPI's build is CUDA: never for AMD
+
+
+class ReviewFixesTest(unittest.TestCase):
+    """Round 24 code-review fixes that can be checked without a GPU."""
+
+    def test_memory_test_error_is_a_warning_not_a_crash(self):
+        t = dict(GOOD_TESTS, vram_allocation={"error": "CUDA out of memory"})
+        out = A.gpu_diagnosis(hw(NV), "cuda", bench(name=NV["name"], vram=12282, tests=t),
+                              {"nvidia_driver": "580.1", "driver_cuda": "13.0"})
+        self.assertIn("warn", [lv for lv, _ in out])
+        self.assertIn("could not be filled", " ".join(x for _, x in out))
+
+    def test_only_cuda_and_rocm_devices_are_steered(self):
+        xpu = {"engine_devices": {"devices": [{"type": "xpu", "vram_total": 8}, {"type": "xpu", "vram_total": 16}]}}
+        self.assertEqual(A.best_torch_device(xpu), (0, 0))
+        mixed = {"engine_devices": {"devices": [{"type": "cuda", "vram_total": 8}, {"type": "xpu", "vram_total": 16}]}}
+        self.assertEqual(A.best_torch_device(mixed), (0, 0))
+        cuda = {"engine_devices": {"devices": [{"type": "cuda", "vram_total": 8}, {"type": "cuda", "vram_total": 16}]}}
+        self.assertEqual(A.best_torch_device(cuda), (1, 2))
+
+
+class AmdTest(unittest.TestCase):
+    """Linux + AMD is the main target: every reason ROCm PyTorch can miss the card, and the HSA override choice."""
+    RDNA2 = {"name": "Radeon RX 6700 XT", "vendor": "amd", "vram_mb": 12288, "gfx": "gfx1031"}
+    RDNA3_APU = {"name": "Radeon 780M", "vendor": "amd", "vram_mb": 4096, "gfx": "gfx1103"}
+    RDNA4 = {"name": "Radeon RX 9070 XT", "vendor": "amd", "vram_mb": 16304, "gfx": "gfx1201"}
+    RDNA1 = {"name": "Radeon RX 5700 XT", "vendor": "amd", "vram_mb": 8176, "gfx": "gfx1010"}
+    THEROCK = ["gfx1030", "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1200", "gfx1201"]
+
+    def why(self, card, drv, archs=None, hip="10.0"):
+        b = bench(kind="cpu", cuda=None, hip=hip)
+        if archs:
+            b["arch_list"] = archs
+        return " ".join(t for _, t in A.gpu_diagnosis(hw(card), "rocm", b, dict({"kfd_access": True}, **drv)))
+
+    def test_driver_not_loaded(self):
+        self.assertIn("amdgpu kernel driver is not loaded", self.why(AMD, {"amdgpu_loaded": False}))
+
+    def test_render_node_permission(self):
+        self.assertIn("/dev/dri/renderD*", self.why(AMD, {"render_access": False}))
+
+    def test_wrong_override_in_environment(self):
+        self.assertIn("HSA_OVERRIDE_GFX_VERSION=9.0.0 is set in your environment", self.why(self.RDNA4, {"hsa_override_env": "9.0.0"}))
+
+    def test_too_old_card_is_named(self):
+        t = self.why(self.RDNA1, {}, archs=self.THEROCK)
+        self.assertIn("no code for this card (gfx1010)", t)
+        self.assertIn("RDNA1", t)
+
+    def test_new_card_on_old_kernel(self):
+        self.assertIn("linux-firmware is too old", self.why(self.RDNA4, {}, archs=self.THEROCK))
+
+    def test_each_generation_working(self):
+        for card in (self.RDNA2, AMD, self.RDNA4):          # RDNA2 (via override), RDNA3, RDNA4
+            b = bench(name=card["name"], cuda=None, hip="10.0", vram=card["vram_mb"])
+            out = A.gpu_diagnosis(hw(card), "rocm", b, {"kfd_access": True, "render_access": True})
+            self.assertEqual([lv for lv, _ in out], ["good"], card["name"])
+        apu = A.finish_gpu_list([dict(self.RDNA3_APU, vram_mb=512, gtt_mb=15800)])[0]
+        b = bench(name=apu["name"], cuda=None, hip="10.0", vram=8000)   # PyTorch may report less than carve-out + GTT
+        out = A.gpu_diagnosis(hw(apu), "rocm", b, {"kfd_access": True})
+        self.assertNotIn("bad", [lv for lv, _ in out])
+        self.assertNotIn("warn", [lv for lv, _ in out])
+
+    def test_override_only_when_the_build_lacks_the_card(self):
+        self.assertEqual(A.hsa_override(self.RDNA2, self.THEROCK), "10.3.0")      # gfx1031 is not built: run as gfx1030
+        self.assertIsNone(A.hsa_override(self.RDNA3_APU, self.THEROCK))          # TheRock builds have gfx1103 code
+        self.assertEqual(A.hsa_override(self.RDNA3_APU, ["gfx1030", "gfx1100"]), "11.0.0")   # an older build does not
+        self.assertEqual(A.hsa_override(self.RDNA3_APU, []), "11.0.0")           # unknown build: the known table
+        self.assertIsNone(A.hsa_override(AMD, self.THEROCK))
+        self.assertIsNone(A.hsa_override(NV, self.THEROCK))
+        self.assertIsNone(A.hsa_override(self.RDNA2, ["gfx1031:xnack-"]))      # target names may carry features
+
+
+if __name__ == "__main__":
+    unittest.main()
