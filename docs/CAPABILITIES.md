@@ -1,6 +1,6 @@
 # Misa: capabilities and technical details
 
-Misa 0.1.2 as of 2026-12-19. Misa is a portable, offline-first local AI that turns pictures,
+Misa 0.1.3 as of 2026-12-19. Misa is a portable, offline-first local AI that turns pictures,
 view sets or prompts into game-ready 3D models (GLB) for Godot. It runs on your own graphics card.
 
 ## At a glance
@@ -75,6 +75,10 @@ Every automatic change is printed, saved, listed in Status (menu 10) and can be 
   triangles, a 1024 remesh (at resolution 1024 and up), 1.8 m by height and a gentler clean-up that keeps thin
   parts. Only values still at their defaults change; the menu asks first; `--kind character|object` or the
   *3D: kind of asset* setting decides instead of the look. Recorded per asset in `spec.json` (`kind`).
+- **Small subjects upscaled (0.1.3):** when the subject is under 900 px tall in a picture of at most 1100 px and the
+  Real-ESRGAN upscaler is installed (menu 5, 64 MB), the 3D graph runs it 4x before the cut-out and the 1024 px crop,
+  so the model sees drawn detail instead of a stretched blur. Not for view sets or pictures without background
+  removal. Recorded as `generate.upscaled_with`.
 
 ## Models
 | Set (menu 5) | Files | Size |
@@ -152,7 +156,7 @@ Every automatic change is printed, saved, listed in Status (menu 10) and can be 
 
 ## Verification status
 - **Tested here** (CPU-only Linux):
-  - 273 automated tests pass, including real Misa processes against a fake ComfyUI, Blender and Godot.
+  - 275 automated tests pass, including real Misa processes against a fake ComfyUI, Blender and Godot.
   - The real ComfyUI 0.49.3 accepts all 22 3D graph variants (16 TRELLIS.2, 6 Pixal3D).
   - The real mesh chain, Blender 5.3.1 and Godot 4.8 gave a QA pass.
   - A real one-card ROCm install worked.

@@ -856,6 +856,17 @@ class Flow3D(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         with open(os.path.join(self.root, "assets", "knight_002", "spec.json")) as f:
             self.assertEqual(json.load(f)["triangle_budget"], 25000)
+        self.assertNotIn("Real-ESRGAN", out)                                # no upscaler: nothing to do
+        L.write_st(os.path.join(self.root, "models", "upscale_models", "RealESRGAN_x4plus.safetensors"),
+                   {"model.0.weight": ("F32", [64, 3, 3, 3])})
+        rc, out = self.misa("--make3d", hero)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Real-ESRGAN draws it 4x larger", out)                # a 520 px knight: upscaled first
+        g = self.last_graph()
+        self.assertEqual((g["4"]["inputs"]["images"], g["45"]["inputs"]["model_name"]),
+                         (["46", 0], "RealESRGAN_x4plus.safetensors"))
+        with open(os.path.join(self.root, "assets", "knight_003", "spec.json")) as f:
+            self.assertEqual(json.load(f)["generate"]["upscaled_with"], "RealESRGAN_x4plus.safetensors")
 
 
 if __name__ == "__main__":

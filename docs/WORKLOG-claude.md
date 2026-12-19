@@ -14,6 +14,10 @@
   exactly like the owner's (backtracking into pydantic) before and resolved after; new real-pip test
   RocmMetadataAfterOneCard; `python3 tests/run_tests.py misa.py` all pass.
 
+## 0.1.3
+- 2026-12-19: review round 10. Small subjects upscaled 4x (Real-ESRGAN) before 3D. Checks: full suite 275 pass;
+  real ComfyUI graph check bad 0.
+
 ## 0.1.2
 - 2026-12-19: review round 9. Character preset (detected standing figure, `--kind`, setting *3D: kind of asset*).
   Checks: full suite 273 pass; real Blender + Godot QA pass at 1.80 m; real ComfyUI character graphs bad 0.

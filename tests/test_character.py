@@ -114,5 +114,41 @@ class Preset(unittest.TestCase):
         self.assertEqual(g["30"]["inputs"]["resolution"], 1024)
 
 
+class Upscale(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        A.PATHS.reset(self.tmp)
+        A.ensure_dirs()
+        A.RT.overrides = {}
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def look(self, tall, side):
+        return {"width": side, "height": side, "shapes": [{"height_px": tall}]}
+
+    def test_only_small_subjects_and_only_with_the_upscaler(self):
+        self.assertIsNone(A.upscale_for_3d(self.look(400, 600)))                 # no upscale model yet
+        L.write_st(os.path.join(A.PATHS.models, "upscale_models", "RealESRGAN_x4plus.safetensors"),
+                   {"model.0.weight": ("F32", [64, 3, 3, 3])})
+        self.assertEqual(A.upscale_for_3d(self.look(400, 600)), "RealESRGAN_x4plus.safetensors")
+        self.assertIsNone(A.upscale_for_3d(self.look(1200, 1400)))              # big enough already
+        self.assertIsNone(A.upscale_for_3d(self.look(500, 3000)))               # small subject, huge picture
+        self.assertIsNone(A.upscale_for_3d(self.look(400, 600), views={"front": "a.png"}))
+        self.assertIsNone(A.upscale_for_3d({}))
+
+    def test_graph_feeds_the_upscaled_picture_to_cut_out_and_crop(self):
+        L.write_3d_set(A.PATHS.models)
+        models, _ = A.models_3d(A.Settings())
+        p3 = dict(A.compute_plan3d(A.Settings(), {}, {"free_mb": 23000}), upscale="RealESRGAN_x4plus.safetensors")
+        g = A.build_graph3d(models, p3, "x.png", 1)
+        self.assertEqual(g["46"]["inputs"]["image"], ["1", 0])
+        self.assertEqual(g["3"]["inputs"]["image"], ["46", 0])
+        self.assertEqual(g["4"]["inputs"]["images"], ["46", 0])
+        self.assertEqual(A.graph_problems(g), [])
+        g = A.build_graph3d(models, dict(p3, remove_bg=False), "x.png", 1)   # the alpha mask has the old size
+        self.assertNotIn("46", g)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -63,6 +63,11 @@
   remesh 1024 at res >= 1024 (RemeshMesh allows up to 2048). The spec stores kind, size_axis, floater_ratio so a
   re-check uses the same. Real Blender: a 29-part model scaled to 1.80 m height, no part dropped at ratio 0.0005.
 
+- **Upscale before 3D (0.1.3).** FIGURES_SCRIPT's shape has `height_px`. `upscale_for_3d`: subject < 900 px,
+  picture side <= 1100 px (4x stays near 4K), upscaler present, single picture with background removal (LoadImage's
+  alpha mask keeps the old size, so not without it). Nodes 45 UpscaleModelLoader + 46 ImageUpscaleWithModel feed
+  RemoveBackground and ImageCropToMask. Real ComfyUI accepts the graph (validate_graphs `3d-pixal3d-512-upscaled`).
+
 ## 3D: verified on the owner's PC (GPU check 2026-12-18, RESULT: PASS)
 - CachyOS, kernel 7.3.9, RX 7900 XTX (gfx1100), Python 3.14.10, PyTorch 2.15.0+rocm10.0 (HIP 7.15), ComfyUI 0.49.3.
   fp16 72.6 / bf16 76.7 TFLOPS, 17.5 GB allocation OK. comfy_kitchen's HIP backend runs the INT8 ConvRot weights natively.

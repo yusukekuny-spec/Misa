@@ -72,7 +72,7 @@ It is Airi's design with ComfyUI as the engine; where the two match, the same ru
   Pillow (skipped without it); flows that need it put a `.pth` to it into the fake venv.
 - `test_character.py`: FIGURES_SCRIPT's shape check on drawn pictures (characters with legs and in a robe, on white
   and transparent; crate, sword, bottle, tree are not), the preset filling only default values, remesh 1024 only at
-  resolution 1024+; the real-process flow is `test_3d.Flow3D.test_a_standing_character_gets_the_character_settings`.
+  resolution 1024+, the upscale rule and its graph (nodes 45/46 feed the cut-out and crop); the real-process flow is `test_3d.Flow3D.test_a_standing_character_gets_the_character_settings`.
 - `test_review011.py`: the 0.1.1 fixes: GLB references (dangling texture/image/mesh/child/material/scene, odd
   structures never raise), Godot exit codes (fake Godot `import_exit`/`check_exit`), unknown free memory, the GPU
   check naming Pixal3D, view zips (two sets refused, size/entry limits counted while unpacking, links, duplicate

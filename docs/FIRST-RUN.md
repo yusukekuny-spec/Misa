@@ -115,6 +115,10 @@ PC, Misa offers to tune again.
 
 # Changelog
 
+## New in 0.1.3
+- Small pictures get sharper models: when the subject is under 900 px tall, Misa first draws it 4x larger with
+  Real-ESRGAN (menu 5 -> Download a starter model -> Real-ESRGAN x4 upscaler, 64 MB), then makes the 3D model.
+
 ## New in 0.1.2
 - Character preset: a picture of a standing character gets more triangles (60,000), a finer surface, a height of
   1.8 m and a clean-up that keeps thin parts (fingers, straps, a sword in the hand). The menu asks; the command

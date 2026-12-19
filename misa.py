@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.1.2"
+MISA_VERSION = "0.1.3"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -3962,14 +3962,19 @@ def build_graph3d(models, p3, image, seed, prefix="misa-3d/asset", views=None):
         add(7, "UNETLoader", unet_name=name("pixal3d_mv"), weight_dtype="default")
     else:
         add(1, "LoadImage", image=image)
+        src = ["1", 0]
+        if p3.get("upscale") and p3["remove_bg"]:   # a small subject: 4x real detail before the 1024 px crop
+            add(45, "UpscaleModelLoader", model_name=p3["upscale"])
+            add(46, "ImageUpscaleWithModel", upscale_model=["45", 0], image=["1", 0])
+            src = ["46", 0]
         if p3["remove_bg"]:
             add(2, "LoadBackgroundRemovalModel", bg_removal_name=name("bg_removal"))
-            add(3, "RemoveBackground", bg_removal_model=["2", 0], image=["1", 0])
+            add(3, "RemoveBackground", bg_removal_model=["2", 0], image=src)
             mask = ["3", 0]
         else:                                 # the picture's own transparency (LoadImage's mask is 1 - alpha)
             add(41, "InvertMask", mask=["1", 1])
             mask = ["41", 0]
-        add(4, "ImageCropToMask", images=["1", 0], masks=mask, width=1024, height=1024, pad_factor=1.1, grow_mask=0,
+        add(4, "ImageCropToMask", images=src, masks=mask, width=1024, height=1024, pad_factor=1.1, grow_mask=0,
             background="#000000")
         if pixal:                             # the camera angle of the picture (MoGe) places each pixel in 3D
             add(50, "LoadMoGeModel", model_name=name("moge"))
@@ -4217,13 +4222,16 @@ def shape(x0, x1):
     # a head: narrower than the shoulders AND a neck under it (a bottle's cap has no neck under it)
     head_w, shoulder_w = width(top, top + int(hgt * 0.12)), width(top + int(hgt * 0.16), top + int(hgt * 0.40))
     neck_w = narrowest(top + int(hgt * 0.08), top + int(hgt * 0.22))
-    return {"aspect": round(hgt / max(1, wid), 2), "legs": legs >= 2,
+    return {"aspect": round(hgt / max(1, wid), 2), "legs": legs >= 2, "rows": hgt,
             "head": bool(shoulder_w and head_w) and head_w < shoulder_w * 0.7 and neck_w < head_w * 0.8}
 small_figs = figs
 k = w / sw
 figs = [[int(a * k), int(b * k)] for a, b in small_figs]
 res = {"width": w, "height": h, "figures": figs, "facing": [facing(a, b) for a, b in small_figs],
        "shapes": [shape(a, b) for a, b in small_figs]}
+for sh_ in res["shapes"]:
+    if sh_:
+        sh_["height_px"] = int(round(sh_.pop("rows") * h / sh)) if sh else 0
 if out and len(figs) >= 2:
     res["crops"] = []
     for i, (a, b) in enumerate(figs):
@@ -4393,14 +4401,33 @@ def looks_like_character(shape):
     return 1.4 <= float(shape.get("aspect") or 0) <= 5.0 and bool(shape.get("legs") or shape.get("head"))
 
 
-def asset_kind(settings, picture):
+def asset_kind(settings, picture, look=None):
     """'character' or 'object' for the picture that goes to the 3D model: the setting / --kind, else a look at it."""
     want = RT.overrides.get("kind_3d") or settings.get("kind_3d") or "auto"
     if want in ("character", "object"):
         return want, False
-    r = split_figures(settings, picture) or {}
+    r = look if look is not None else (split_figures(settings, picture) or {})
     shapes = r.get("shapes") or []
     return ("character" if shapes and looks_like_character(shapes[0]) else "object"), True
+
+
+UPSCALE_BELOW_PX = 900          # a subject shorter than this gets 4x Real-ESRGAN before the 1024 px crop
+UPSCALE_MAX_SIDE = 1100         # ... when the whole picture is small enough that 4x stays near 4K
+
+
+def upscale_for_3d(look, views=None):
+    """The upscale model to put in front of the 3D cut-out, or None. The model sees a 1024 px crop of the subject:
+    a subject of 400 px is stretched 2.5x and blurs (faces become smudges); Real-ESRGAN first draws real detail.
+    Needs the upscaler (menu 5 -> Real-ESRGAN) and is skipped for view sets (each view is its own picture)."""
+    if views:
+        return None
+    shapes = (look or {}).get("shapes") or []
+    tall = (shapes[0] or {}).get("height_px") if shapes else None
+    side = max((look or {}).get("width") or 0, (look or {}).get("height") or 0)
+    if not tall or tall >= UPSCALE_BELOW_PX or not side or side > UPSCALE_MAX_SIDE:
+        return None
+    up = upscaler_name()
+    return None if up == "lanczos" else up
 
 
 def character_preset(settings):
@@ -4458,7 +4485,12 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
         return None
     unet_role = "pixal3d_mv" if views else ("pixal3d" if engine_3d(settings, models) == "pixal3d" else "trellis2")
     forced_engine = RT.overrides.get("engine_3d") in ("pixal3d", "trellis2")
-    kind, guessed = asset_kind(settings, picture)
+    look = split_figures(settings, picture) or {}
+    kind, guessed = asset_kind(settings, picture, look)
+    upscale = upscale_for_3d(look, views) if settings.get("remove_bg_3d") else None
+    if upscale:
+        info(f"The subject is only {look['shapes'][0]['height_px']} px tall: Real-ESRGAN draws it 4x larger first "
+             "(sharper detail and face).")
     if kind == "character":
         preset = character_preset(settings)
         text = ", ".join(f"{label} {preset[k]}" for k, label in (("faces_3d", "triangles"), ("size_m", "height (m)"))
@@ -4500,6 +4532,8 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
     while True:
         plan = plan or compute_plan(settings, hw, None)
         p3 = compute_plan3d(settings, hw, plan)
+        if upscale:
+            p3["upscale"] = upscale
         models, _ = models_3d(settings)
         port = ensure_server(settings, hw, plan, quiet=quiet)
         if not port:
@@ -4576,7 +4610,7 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
             os.remove(extra)
     peak = ms.peak_used
     ok(f"3D model made in {dt:.0f} s" + (f", peak graphics memory {human_mb(peak)}" if peak else "") + ".")
-    spec.update({"generate": {"seconds": round(dt, 1), "engine": unet_role, "res": p3["res"], "texture_size": p3["texture_size"] if p3["texture"] else 0,
+    spec.update({"generate": {"seconds": round(dt, 1), "engine": unet_role, "upscaled_with": p3.get("upscale"), "res": p3["res"], "texture_size": p3["texture_size"] if p3["texture"] else 0,
                               "bake": p3["bake"], "faces": p3["faces"], "peak_vram_mb": int(peak) if peak else None,
                               "gpu": plan.get("gpu")}})
     save_json(os.path.join(adir, "spec.json"), spec)

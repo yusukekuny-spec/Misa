@@ -70,6 +70,9 @@ for res, rbg in ((512, True), (1536, True), (1024, False)):
     p3 = {"res": res, "texture": True, "texture_size": 2048, "faces": 20000, "bake": True, "remove_bg": rbg,
           "remesh": 768 if res >= 1024 else 512, "notes": [], "engine": "pixal3d"}
     graphs[f"3d-pixal3d-{res}" + ("" if rbg else "-alpha")] = A.build_graph3d(m3, p3, "misa-init-test.png", 1)
+    if res == 512:                            # a small subject: Real-ESRGAN 4x before the cut-out (file written below)
+        graphs["3d-pixal3d-512-upscaled"] = A.build_graph3d(
+            m3, dict(p3, upscale="RealESRGAN_x4plus.safetensors"), "misa-init-test.png", 1)
     if res >= 1024:                           # the character preset: 60,000 triangles, remesh 1024
         graphs[f"3d-pixal3d-{res}-character"] = A.build_graph3d(
             m3, dict(p3, faces=60000, remesh=1024), "misa-init-test.png", 1)

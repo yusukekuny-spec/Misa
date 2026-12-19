@@ -161,3 +161,10 @@ Proof: `test_character.py` (6) and the real-process flow in `test_3d.py` (charac
 remesh 1024; crate -> object, 20,000, 768; `--kind object --faces 25000` wins); full suite 273 pass; real Blender
 5.3.1 + Godot 4.8 `finish_asset` with the character spec: 1.80 m tall, 29 parts, 0 dropped, QA pass;
 `tests/real/validate_graphs.py` with the new 1024/1536 character graphs: bad 0.
+
+## Round 10 (2026-12-19, owner: "keep working" - small pictures upscaled before 3D)
+1. `upscale_for_3d`: Real-ESRGAN 4x in the 3D graph for subjects under 900 px (picture side <= 1100 px), when the
+   upscaler is installed; not for view sets or without background removal. Said in one line; `generate.upscaled_with`.
+Proof: `test_character.Upscale` (rule, graph wiring, no node without background removal); the real-process flow
+(no upscaler: nothing; with it: nodes 45/46 feed the crop, spec records it); full suite 275 pass;
+`tests/real/validate_graphs.py` with `3d-pixal3d-512-upscaled` against the real ComfyUI: bad 0.
