@@ -56,3 +56,22 @@ Proof: `python3 tests/run_tests.py misa.py` all pass (222).
    item listed gfx1010 only (68 MB), removal left torch importing and the gfx1100 files in place; unit test with
    three fake targets.
 Proof: `python3 tests/run_tests.py misa.py` all pass (226).
+
+## Round 4 (2026-12-19, owner's first real models: "the quality is pretty bad")
+1. **A turnaround sheet became one wide, flat model** (owner's sana_001.glb: three figures side by side, 1.0 x 0.51 x
+   0.14 m, a third of the detail each). Misa now checks the picture with the engine's Pillow before TRELLIS.2
+   (`FIGURES_SCRIPT`, `split_figures`, `one_figure`): background from the border (colour or transparency), filled
+   columns, gaps under 1.5 % merged, specks under 6 % dropped. Two or more figures: it says so and uses the first
+   figure (asked in the menu, automatic on the command line). The asset keeps the original's name, `reference/` holds
+   the original and `used-<crop>`, `spec.source` says "first figure of several". Proof: on the owner's real
+   turnaround PNG with the real engine Python: 3 figures `[258,524] [693,808] [1011,1277]`, the crop is the front
+   view alone and itself counts 1 figure; tests `Figures` (sheet of 3 + crop, transparent sheet, small gaps are one
+   figure, specks ignored, menu yes/no and no-check fallbacks) and `test_turnaround_sheet_uses_the_first_figure`
+   (a real Misa process: original name, both references, spec source; a single figure is left alone).
+2. **The previews washed the colours out** (owner's sana_test_2_001.glb: navy hair rendered pale grey-blue, teal
+   trousers light, beige shirt white, while the GLB's own base colour texture is right). Blender's default AgX view
+   plus strong lights. Previews now use the Standard view and about 40 % of the light. Proof: the owner's GLB
+   rendered with the real Blender 5.3.1 before and after, compared with the reference picture: hair, shirt and
+   trousers now match it.
+Proof of the round: `python3 tests/run_tests.py misa.py` all pass (232); `run_postprocess.py` with the real Blender and Godot: no errors, Godot sees albedo/normal/ORM/AO, 6,000 triangles.
+

@@ -3963,6 +3963,95 @@ def ready_3d(settings):
     return True
 
 
+FIGURES_SCRIPT = r"""
+# Misa: find separate figures side by side (a turnaround sheet). Columns that are all background split figures.
+import json, sys
+from PIL import Image
+src, out = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else "")
+im = Image.open(src)
+im.load()
+rgba = im.convert("RGBA")
+w, h = rgba.size
+small = rgba.resize((max(1, min(w, 600)), max(1, round(h * min(w, 600) / w))))
+sw, sh = small.size
+px = small.load()
+border = [px[x, 0] for x in range(sw)] + [px[x, sh - 1] for x in range(sw)] + [px[0, y] for y in range(sh)] + [px[sw - 1, y] for y in range(sh)]
+opaque = [b for b in border if b[3] > 16]
+transparent = len(opaque) < len(border) * 0.5
+def med(i):
+    v = sorted(b[i] for b in opaque) or [0]
+    return v[len(v) // 2]
+bg = (med(0), med(1), med(2))
+def filled(x):
+    n = 0
+    for y in range(sh):
+        r, g, b, a = px[x, y]
+        if (a > 40) if transparent else (abs(r - bg[0]) + abs(g - bg[1]) + abs(b - bg[2]) > 60 and a > 40):
+            n += 1
+    return n > max(1, sh // 100)
+cols = [filled(x) for x in range(sw)]
+runs, start = [], None
+for x, f in enumerate(cols + [False]):
+    if f and start is None:
+        start = x
+    elif not f and start is not None:
+        runs.append([start, x])
+        start = None
+merged = []
+for r in runs:                               # gaps under 1.5 % of the width belong to the same figure
+    if merged and r[0] - merged[-1][1] < sw * 0.015:
+        merged[-1][1] = r[1]
+    else:
+        merged.append(r)
+figs = [r for r in merged if r[1] - r[0] >= sw * 0.06]
+k = w / sw
+figs = [[int(a * k), int(b * k)] for a, b in figs]
+res = {"width": w, "height": h, "figures": figs}
+if out and len(figs) >= 2:
+    a, b = figs[0]
+    pad = int((b - a) * 0.12) + 4
+    a, b = max(0, a - pad), min(w, b + pad)
+    rgba.crop((a, 0, b, h)).save(out)
+    res["crop"] = out
+print("MISA_FIGURES " + json.dumps(res))
+"""
+
+
+def split_figures(settings, picture, crop_to=""):
+    """{'figures': [[x0, x1], ...], 'crop': path} for a picture with several figures side by side (a character
+    turnaround or a sheet of objects), read with ComfyUI's own Pillow; None when it cannot be checked."""
+    py = engine_python()
+    if not py:
+        return None
+    out = run_quiet([py, "-c", FIGURES_SCRIPT, os.path.expanduser(picture)] + ([crop_to] if crop_to else []),
+                    timeout=120, env=engine_env(settings))
+    m = re.search(r"^MISA_FIGURES (\{.*\})\s*$", out, re.M)
+    if not m:
+        dbg("figure check: " + out[-300:])
+        return None
+    with contextlib.suppress(ValueError):
+        return json.loads(m.group(1))
+    return None
+
+
+def one_figure(settings, picture):
+    """TRELLIS.2 makes one object from one view. A sheet with several figures (front/side/back) becomes several
+    flat, low-detail figures in one model. Say so, and use the first figure (usually the front view) instead:
+    asked in the menu, automatic on the command line. Returns the picture to use."""
+    tmp = os.path.join(PATHS.inputs, "misa-first-figure-" + hashlib.sha256(os.path.abspath(picture).encode()).hexdigest()[:8] + ".png")
+    os.makedirs(PATHS.inputs, exist_ok=True)
+    r = split_figures(settings, picture, tmp)
+    if not r or len(r.get("figures") or []) < 2 or not r.get("crop") or not os.path.isfile(tmp):
+        return picture
+    n = len(r["figures"])
+    warn(f"This picture shows {n} separate figures side by side (a turnaround or reference sheet?). TRELLIS.2 makes "
+         "one object from ONE view: all of them would become one wide, flat model with a third of the detail each.")
+    if RT.noninteractive or yes("Use only the first figure (usually the front view)?", True):
+        ok(f"Using the first figure only ({r['figures'][0][1] - r['figures'][0][0]} px wide).")
+        return tmp
+    return picture
+
+
 def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=None):
     """Picture -> TRELLIS.2 in ComfyUI -> raw GLB -> Blender (clean, scale, previews, .blend) -> game GLB -> Godot
     import check -> qa.json, all in assets/<id>/. Self-adjusts once per failure kind and remembers the fix.
@@ -3970,20 +4059,27 @@ def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=Non
     if not ready_3d(settings):
         return None
     models, _ = models_3d(settings)
+    original = os.path.expanduser(picture)
+    if os.path.isfile(original):
+        picture = one_figure(settings, original)
     try:
         image = stage_init_image(picture)
     except (ValueError, OSError) as e:
         err(str(e))
         return None
-    aid = new_asset_id(name or os.path.splitext(os.path.basename(picture))[0])
+    aid = new_asset_id(name or os.path.splitext(os.path.basename(original))[0])
     adir = os.path.join(PATHS.assets, aid)
     for sub in ("reference", "raw", "work", "previews", "exports"):
         os.makedirs(os.path.join(adir, sub), exist_ok=True)
-    ref = os.path.join(adir, "reference", os.path.basename(picture))
-    shutil.copy2(os.path.expanduser(picture), ref)
+    ref = os.path.join(adir, "reference", os.path.basename(original))
+    shutil.copy2(original, ref)
+    cropped = os.path.abspath(os.path.expanduser(picture)) != os.path.abspath(original)
+    if cropped:
+        shutil.copy2(os.path.expanduser(picture), os.path.join(adir, "reference", "used-" + os.path.basename(picture)))
     seed = random.randint(0, 2**31 - 1) if seed is None else int(seed)
     spec = {"id": aid, "created": time.strftime("%Y-%m-%d %H:%M:%S"), "reference": rel_to_root(ref), "seed": seed,
-            "source": source or {"picture": os.path.basename(picture)},
+            "source": source or dict({"picture": os.path.basename(original)},
+                                     **({"used": "first figure of several"} if cropped else {})),
             "size_m": to_num(RT.overrides.get("size_m", settings.get("size_m")), 1.0),
             "triangle_budget": int(RT.overrides.get("faces_3d", settings.get("faces_3d"))),
             "misa": MISA_VERSION, "comfyui": comfy_version(),
@@ -4493,7 +4589,7 @@ BLENDER_SCRIPT = r'''# Misa's Blender step (runs inside Blender: blender --backg
 # Job: import the raw GLB, make it one clean game object (scale in metres, base at the origin, triangle budget),
 # save an editable .blend, export the game GLB, render previews, and write a JSON report. Every step that fails
 # is reported, never hidden: the report's "errors" list is empty only when everything worked.
-import json, math, os, sys, time, traceback
+import contextlib, json, math, os, sys, time, traceback
 
 import bpy
 import bmesh
@@ -4741,6 +4837,9 @@ def do_render(obj):
     scene.render.resolution_x = scene.render.resolution_y = px
     scene.render.film_transparent = False
     scene.render.image_settings.file_format = "PNG"
+    with contextlib.suppress(TypeError, AttributeError):          # true texture colours (AgX washes them out)
+        scene.view_settings.view_transform = "Standard"
+        scene.view_settings.look = "None"
     world = bpy.data.worlds.new("MisaWorld")
     scene.world = world
     if not world.node_tree:
@@ -4753,8 +4852,8 @@ def do_render(obj):
     center = (lo + hi) / 2
     radius = max((hi - lo).length / 2, 1e-3)
     # key, fill and rim lights scaled to the object
-    for name, energy, d in (("Key", 900, Vector((1.0, -1.2, 1.4))), ("Fill", 300, Vector((-1.4, -0.6, 0.6))),
-                            ("Rim", 500, Vector((0.2, 1.5, 1.0)))):
+    for name, energy, d in (("Key", 380, Vector((1.0, -1.2, 1.4))), ("Fill", 130, Vector((-1.4, -0.6, 0.6))),
+                            ("Rim", 220, Vector((0.2, 1.5, 1.0)))):
         ld = bpy.data.lights.new(name, "AREA")
         ld.energy = energy * radius * radius
         ld.size = radius * 1.5

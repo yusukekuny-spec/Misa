@@ -16,6 +16,8 @@ ignored on purpose), `logs/misa-selftest-*.txt`. Menu 10 (Status) lists what is 
 | QA "pass with notes": "Blender clean-up failed" | Blender crashed or is missing libraries | `assets/<id>/work/blender.log`; menu 6 -> Install or update (or go back to the previous Blender); the export is the unscaled raw model meanwhile |
 | QA "fail": "Godot could not import the model" | the GLB is broken or Godot rejects it | `qa.json` lists Godot's ERROR lines; menu 6 -> Check an asset again after an update; try another seed |
 | The model is a flat card or has the background in it | the picture had a busy background, or *remove the background* is off on a picture without transparency | a plain background, whole object in view; keep *3D: remove the background* on |
+| "This picture shows 3 separate figures side by side" / one wide, flat model with several figures | a turnaround or reference sheet: TRELLIS.2 makes one object from ONE view | say yes to "use only the first figure" (automatic on the command line), or crop the front view yourself |
+| Face or fingers blurry on a character | TRELLIS.2's texture comes from its voxels: a face 50 px tall in the picture stays a smudge | a bigger front picture (subject 1000 px or more tall, face large), `--faces 60000`, *3D: resolution* 1536 |
 | Thin parts (sword blades, chair legs) are missing | the triangle budget or resolution is too low for them | raise *3D: triangle budget*; *3D: resolution* 1536 on a 24 GB card |
 | Blender previews render on the CPU on AMD | Blender's HIP needs AMD's HIP runtime on the system | optional; previews are small. Misa never installs it |
 | "git is needed" | no git on the PC | install git (`sudo pacman -S git` / `sudo apt install git`) |

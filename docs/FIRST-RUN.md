@@ -29,10 +29,13 @@
 ## Making your first asset
 - **The picture:** one object, all of it in view, on a plain background, nothing cut off at the edges; a three-quarter
   view shows the most. A PNG with a transparent background is perfect (switch *3D: remove the background* off to use
-  its transparency instead of BiRefNet).
+  its transparency instead of BiRefNet). One figure only: a turnaround or reference sheet (front, side and back
+  side by side) becomes one wide, flat model; Misa notices that and offers to use the first figure. Bigger is
+  better: give the subject at least about 1000 px of height (faces and hands come from those pixels).
 - **The size:** *3D: size in metres* (default 1.0) is the longest side, or the height if *3D: size means* = height.
   A door: `--size-m 2.1`. A sword: `--size-m 1.0`. A crate: `--size-m 0.8`.
-- **The triangle budget:** *3D: triangle budget* (default 20,000). Props 5,000-20,000, hero objects up to 50,000.
+- **The triangle budget:** *3D: triangle budget* (default 20,000). Props 5,000-20,000, hero objects up to 50,000,
+  characters 40,000-60,000 (`--faces 60000`).
 - **What you get:** `assets/<name>_001/exports/<name>_001.glb` plus previews and `qa.json`; menu 6 sends it to your
   Godot project (`res://assets/misa/`). Godot imports it when its editor next has focus.
 - **Prompt to 3D:** menu 4 or `--prompt3d "..."` makes reference pictures with a picture model first (pick one in

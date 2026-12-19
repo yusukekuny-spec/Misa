@@ -1,6 +1,6 @@
 """The 3D layer: model detection, plan, graph, memory ladder, GLB reader, assets, Godot hand-off (in-process),
 then whole picture -> GLB flows with a REAL Misa process, the fake ComfyUI and fake Blender/Godot programs."""
-import json, os, shutil, signal, subprocess, sys, tempfile, unittest
+import importlib.util, json, os, shutil, signal, subprocess, sys, tempfile, unittest
 import _load as L
 sys.path.insert(0, L.FAKE)
 import glb_tools as G
@@ -295,6 +295,93 @@ class Unit(unittest.TestCase):
         self.assertIn("3D", text)
 
 
+def sheet_png(path, figures, w=600, h=300, bg=(200, 200, 205, 255)):
+    """A picture with figures (x0, x1) drawn as dark blocks on a plain or transparent background (needs Pillow)."""
+    from PIL import Image, ImageDraw
+    im = Image.new("RGBA", (w, h), bg)
+    d = ImageDraw.Draw(im)
+    for x0, x1 in figures:
+        d.rectangle([x0, 30, x1, h - 30], fill=(40, 60, 90, 255))
+        d.ellipse([x0 + 5, 5, x1 - 5, 40], fill=(230, 190, 160, 255))
+    im.save(path)
+
+
+HAVE_PIL = importlib.util.find_spec("PIL") is not None
+
+
+@unittest.skipUnless(HAVE_PIL, "needs Pillow in the test Python (the real engine always has it)")
+class Figures(unittest.TestCase):
+    """The several-figures check runs FIGURES_SCRIPT with the engine's Pillow; here with this Python's."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_script(self, src, out=""):
+        r = subprocess.run([sys.executable, "-I", "-c", A.FIGURES_SCRIPT, src] + ([out] if out else []),
+                           capture_output=True, text=True, timeout=60)
+        line = [x for x in r.stdout.splitlines() if x.startswith("MISA_FIGURES ")]
+        self.assertTrue(line, r.stdout + r.stderr)
+        return json.loads(line[0].split(" ", 1)[1])
+
+    def test_turnaround_sheet_has_three_and_crops_the_first(self):
+        src, out = os.path.join(self.tmp, "sheet.png"), os.path.join(self.tmp, "first.png")
+        sheet_png(src, [(60, 160), (250, 330), (420, 520)])
+        r = self.run_script(src, out)
+        self.assertEqual(len(r["figures"]), 3, r)
+        self.assertEqual(r["crop"], out)
+        from PIL import Image
+        cw, ch = Image.open(out).size
+        self.assertEqual(ch, 300)
+        self.assertTrue(100 < cw < 160, cw)                   # the first figure plus a small margin, not the sheet
+        self.assertEqual(len(self.run_script(out)["figures"]), 1)
+
+    def test_transparent_sheet(self):
+        src = os.path.join(self.tmp, "sheet.png")
+        sheet_png(src, [(60, 160), (400, 500)], bg=(0, 0, 0, 0))
+        self.assertEqual(len(self.run_script(src)["figures"]), 2)
+
+    def test_one_figure_and_small_gaps_are_one(self):
+        src, out = os.path.join(self.tmp, "one.png"), os.path.join(self.tmp, "x.png")
+        sheet_png(src, [(200, 300), (304, 400)])                      # a 4 px gap (arm and body) is one figure
+        r = self.run_script(src, out)
+        self.assertEqual(len(r["figures"]), 1, r)
+        self.assertNotIn("crop", r)
+        self.assertFalse(os.path.exists(out))
+
+    def test_tiny_specks_are_not_figures(self):
+        src = os.path.join(self.tmp, "speck.png")
+        sheet_png(src, [(200, 320), (500, 510)])                      # a 10 px mark is not a figure
+        self.assertEqual(len(self.run_script(src)["figures"]), 1)
+
+    def test_one_figure_asks_in_the_menu_and_keeps_the_sheet_on_no(self):
+        tmp = os.path.join(self.tmp, "root")
+        A.PATHS.reset(tmp)
+        A.ensure_dirs()
+        src = os.path.join(self.tmp, "sheet.png")
+        sheet_png(src, [(60, 160), (420, 520)])
+
+        def fake_split(settings, picture, crop_to=""):
+            return self.run_script(picture, crop_to)
+        old_split, old_yes, old_ni = A.split_figures, A.yes, A.RT.noninteractive
+        try:
+            A.split_figures = fake_split
+            A.RT.noninteractive = False
+            A.yes = lambda *a, **k: False
+            self.assertEqual(A.one_figure(A.Settings(), src), src)
+            A.yes = lambda *a, **k: True
+            got = A.one_figure(A.Settings(), src)
+            self.assertNotEqual(got, src)
+            self.assertTrue(got.startswith(A.PATHS.inputs) and os.path.isfile(got))
+            A.RT.noninteractive = True
+            A.split_figures = lambda *a, **k: None                        # cannot check -> the picture as given
+            self.assertEqual(A.one_figure(A.Settings(), src), src)
+        finally:
+            A.split_figures, A.yes, A.RT.noninteractive = old_split, old_yes, old_ni
+
+
 class Flow3D(unittest.TestCase):
     """A real Misa process: --make3d through fake ComfyUI + fake Blender + fake Godot."""
 
@@ -450,6 +537,31 @@ class Flow3D(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("TRELLIS.2 texture VAE", out)
         self.assertIn("TRELLIS.2 3D set", out)
+
+    @unittest.skipUnless(HAVE_PIL, "needs Pillow in the test Python")
+    def test_turnaround_sheet_uses_the_first_figure(self):
+        import PIL
+        site = subprocess.run([os.path.join(self.root, "bin", "venv", "bin", "python3"), "-c",
+                               "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        with open(os.path.join(site, "pil.pth"), "w") as f:                   # the engine's Pillow, as in a real venv
+            f.write(os.path.dirname(os.path.dirname(PIL.__file__)) + "\n")
+        sheet = os.path.join(self.tmp, "Hero Turnaround.png")
+        sheet_png(sheet, [(60, 160), (250, 330), (420, 520)])
+        rc, out = self.misa("--make3d", sheet)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("3 separate figures", out)
+        self.assertIn("first figure only", out)
+        adir = os.path.join(self.root, "assets", "hero_turnaround_001")
+        refs = sorted(os.listdir(os.path.join(adir, "reference")))
+        self.assertIn("Hero Turnaround.png", refs)
+        self.assertTrue(any(r.startswith("used-misa-first-figure-") for r in refs), refs)
+        spec = json.load(open(os.path.join(adir, "spec.json")))
+        self.assertEqual(spec["source"], {"picture": "Hero Turnaround.png", "used": "first figure of several"})
+        # a single figure is left alone
+        rc, out = self.misa("--make3d", self.pic)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("separate figures", out)
 
 
 if __name__ == "__main__":
