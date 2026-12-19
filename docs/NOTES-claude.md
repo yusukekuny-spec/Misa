@@ -33,6 +33,14 @@
   dependencies, then the same dependency list with `device-<gfx>` (217 MB for gfx1100). Verified for real here;
   falls back to the full install on any failure. The `rocm` packages are served by stable.repo.amd.com, not PyTorch.
 
+## 3D: verified on the owner's PC (GPU check 2026-12-18, RESULT: PASS)
+- CachyOS, kernel 7.3.9, RX 7900 XTX (gfx1100), Python 3.14.10, PyTorch 2.15.0+rocm10.0 (HIP 7.15), ComfyUI 0.49.3.
+  fp16 72.6 / bf16 76.7 TFLOPS, 17.5 GB allocation OK. comfy_kitchen's HIP backend runs the INT8 ConvRot weights natively.
+- TRELLIS.2 INT8 at 512 with textures: 42.6 s including model loading, peak 8.7 GB, 20,000 triangles, 2 x 1024 px maps.
+  A 1536 run with the upsample stage and 2048 px textures took 60 s (from comfyui.log).
+- Blender 5.3.1 clean-up + preview: 2 s, rendered on the CPU (no system HIP runtime). Godot 4.8 imported the result:
+  1 mesh, 20,000 triangles, 1.0 m, base at 0, albedo + ORM.
+
 ## 3D: verified here (2026-12-19, CPU-only container, no graphics card, no Hugging Face access)
 - Real ComfyUI 0.49.3 (installed by Misa, CPU PyTorch) accepts 16 variants of `build_graph3d` (res 512/1024/1536/2048 x
   textured+maps / no maps / no texture / own transparency) with synthetic model files. The validator does not check

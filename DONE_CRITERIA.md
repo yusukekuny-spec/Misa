@@ -42,7 +42,7 @@ Legend: [x] done and proven (test or real run here), [ ] still to do. **OWNER** 
 - [x] README, FIRST-RUN, TROUBLESHOOTING read end to end against the behaviour.
 
 ## 6. Owner
-- [ ] **OWNER** Run `./misa.sh --gpu-check` on the RX 7900 XTX PC and send `logs/misa-gpu-check-*.txt`.
+- [x] **OWNER** Run `./misa.sh --gpu-check` on the RX 7900 XTX PC and send `logs/misa-gpu-check-*.txt` (2026-12-18: PASS).
 - [ ] **OWNER** One real picture -> GLB on that PC, opened in Godot.
 
 Also in 0.1 (tested with fakes only): prompt to 3D. Not in 0.1: Hunyuan3D 2.1, rigging, batches, the Claude/OpenAI tool loop, MCP.
