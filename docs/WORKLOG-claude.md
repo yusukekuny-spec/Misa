@@ -12,9 +12,9 @@
   stdlib GLB reader, portable Blender (blender.org, SHA256) and Godot (GitHub release, SHA512) with update and
   rollback, embedded Blender clean-up/preview script and Godot import-check script, `qa.json` verdicts, Godot project
   hand-off, `--make3d/--prompt3d/--send/--recheck/--install-tools/--godot-project`, 3D status/report/health lines,
-  first start with 4 questions, GPU check with a timed TRELLIS.2 run and Blender's render device, uninstall and free
+  first start with 4 questions, GPU check with a timed TRELLIS.2 run, Blender's clean-up + render device and Godot's import of the result, uninstall and free
   space know about Blender/Godot.
-  Checks: `python3 tests/run_tests.py misa.py` -> all pass (221 tests: 193 inherited, some adapted to the new menu, + 28 new in test_3d.py);
+  Checks: `python3 tests/run_tests.py misa.py` -> all pass (222 tests: 193 inherited, some adapted to the new menu, + 29 new in test_3d.py);
   `tests/real/validate_graphs.py` -> bad 0 (16 3D variants); `tests/real/run_postprocess.py` with real Blender 5.3.1 +
   Godot 4.8 -> QA PASS; `install_tool` for both tools from the real servers:
   `A.PATHS.reset("/tmp/toolinst"); A.install_tool(A.Settings(), "blender"); A.install_tool(A.Settings(), "godot")`.

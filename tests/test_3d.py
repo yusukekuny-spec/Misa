@@ -424,6 +424,26 @@ class Flow3D(unittest.TestCase):
         self.assertEqual(spec["seed"], 5)
         self.assertTrue(os.path.isfile(os.path.join(self.root, spec["reference"])))
 
+    def test_gpu_check_3d_part(self):
+        # in-process against this folder's fake ComfyUI; cpu=False as on a real card (the fake runs anyway)
+        A.PATHS.reset(self.root)
+        A.RT.noninteractive = True
+        A.RT.model_cache.clear()
+        s = A.load_settings()
+        rows = []
+        hw = {"fingerprint": "t", "cpu": {"name": "x", "physical_cores": 4}, "ram": {"total_mb": 16384}, "gpus": []}
+        try:
+            lines = A.gpu_check_3d(s, hw, lambda lv, tx: rows.append((lv, tx)), False)
+        finally:
+            A.stop_server(s, quiet=True)
+        text = "\n".join(f"{lv} {tx}" for lv, tx in rows)
+        self.assertNotIn("bad", [lv for lv, _ in rows], text)
+        self.assertIn("3D test: TRELLIS.2 at 512", text)
+        self.assertIn("Blender 5.3.1: clean-up and a preview render", text)
+        self.assertIn("Godot 4.8.stable imports the test model", text)
+        self.assertTrue(any(ln.startswith("3d: ") for ln in lines))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "data", "blender-check")))
+
     def test_missing_models_say_what_to_download(self):
         os.remove(os.path.join(self.root, "models", "vae", "trellis_2_texture_vae_bf16.safetensors"))
         rc, out = self.misa("--make3d", self.pic)

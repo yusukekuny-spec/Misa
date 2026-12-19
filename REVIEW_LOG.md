@@ -30,3 +30,13 @@ programs (ComfyUI, Blender 5.3.1, Godot 4.8) here.
 Proof of the whole round: `python3 tests/run_tests.py misa.py` all pass; `validate_graphs.py` bad 0 (16 3D variants);
 `run_postprocess.py` QA PASS (6,000 triangles, 1.2 m, base at 0, Godot sees albedo/normal/ORM/AO); `install_tool`
 downloaded, verified and started Blender 5.3.1 and Godot 4.8 from the official servers.
+
+## Round 2 (2026-12-19, Misa 0.1.0)
+1. **The GPU check never tried Godot on a real TRELLIS.2 result**: it only printed Godot's version. The owner's one
+   check now runs the whole chain: TRELLIS.2 at 512 -> Blender clean-up + a preview (render device) -> Godot import
+   of Blender's output. Proof: `test_gpu_check_3d_part` (fake ComfyUI, fake tools, cpu=False path, which had no test
+   before); the Blender job of the check (no .blend, one view) ran with the real Blender 5.3.1 and its GLB passed the
+   real Godot 4.8 check.
+2. **The fake Blender wrote a .blend even when the job asked for none** (hid that the check job uses `"blend": ""`).
+   Fixed in the fake; the real script already skipped it.
+Proof: `python3 tests/run_tests.py misa.py` all pass (222).

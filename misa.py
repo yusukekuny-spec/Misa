@@ -7036,11 +7036,22 @@ def gpu_check_3d(settings, hw, row, cpu):
                             "system (optional; previews are small and fast on the CPU).")
         else:
             row("warn", f"Blender: {why or 'failed'}")
+        if rep and os.path.isfile(os.path.join(tmp, "check.glb")):
+            shutil.copy2(os.path.join(tmp, "check.glb"), glb)     # Godot checks what Blender made of it
         shutil.rmtree(tmp, ignore_errors=True)
     elif not bexe:
         row("info", "No Blender yet (menu 6 installs Misa's own copy).")
     gexe = tool_exe(settings, "godot")
-    row("info", f"Godot: {tool_version(settings, 'godot')}" if gexe else "No Godot yet (menu 6 installs Misa's own copy).")
+    if gexe and glb and os.path.isfile(glb):
+        g = godot_check(gexe, glb)
+        lines.append("godot: " + json.dumps(g, default=str))
+        if g.get("ok"):
+            row("good", f"Godot {g.get('godot', '')} imports the test model: {g.get('meshes')} mesh, "
+                f"{g.get('triangles', 0):,} triangles, maps: {', '.join(g.get('textures') or []) or 'none'}")
+        else:
+            row("bad", "Godot could not import the test model: " + "; ".join(g.get("errors") or ["no result"]))
+    elif not gexe:
+        row("info", "No Godot yet (menu 6 installs Misa's own copy).")
     if glb:
         with contextlib.suppress(OSError):
             os.remove(glb)

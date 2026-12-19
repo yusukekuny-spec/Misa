@@ -37,11 +37,12 @@ else:
         sys.exit(139)
     if job.get("previews_dir"):
         os.makedirs(job["previews_dir"], exist_ok=True)
-        for v in ("front", "right", "back", "three_quarter"):
+        for v in job.get("views") or ("front", "right", "back", "three_quarter"):
             with open(os.path.join(job["previews_dir"], f"{job['name']}_{v}.png"), "wb") as f:
                 f.write(glb_tools.png_bytes())
-    with open(job["blend"], "wb") as f:
-        f.write(b"BLENDER-v500 fake")
+    if job.get("blend"):
+        with open(job["blend"], "wb") as f:
+            f.write(b"BLENDER-v500 fake")
 if mode.get("warn"):
     rep["warnings"].append(mode["warn"])
 rep["finished"] = True

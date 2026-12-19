@@ -22,8 +22,8 @@
    - PyTorch for your card and driver, and ComfyUI's packages (the downloads are kept in `bin/pip-cache`),
    - Blender (official linux-x64 build, SHA256 from blender.org) into `bin/blender/<version>/` and Godot (official
      build, SHA512 from its release) into `bin/godot/<version>/`; each must start before Misa switches to it,
-   - the GPU check: driver, PyTorch, the card's math, a timed render, a timed TRELLIS.2 run at 512 and a Blender
-     preview render, saved to one log file.
+   - the GPU check: driver, PyTorch, the card's math, a timed render, a timed TRELLIS.2 run at 512, a Blender
+     clean-up + preview render and Godot's import of the result, saved to one log file.
 5. It ends in menu 1, Picture to 3D. From then on everything works offline.
 
 ## Making your first asset
@@ -108,6 +108,7 @@ PC, Misa offers to tune again.
 - Self-adjusting 3D: out of memory steps down (resolution, low-memory mode, texture size, extra maps), hipBLASLt errors
   switch it off, an INT8 file that fails switches to the full-precision one; each fix is remembered for this PC.
 - First start: four questions (ComfyUI, the TRELLIS.2 set, Blender + Godot, GPU check), then unattended.
-- GPU check: a timed TRELLIS.2 run at 512 and a Blender preview render with its render device.
+- GPU check: a timed TRELLIS.2 run at 512, a Blender clean-up + preview (with its render device) and Godot's import of
+  the result.
 - Misa started as a copy of Aria 1.1.0 (the engine: ComfyUI, ROCm/CUDA PyTorch, planner, Tune, tested updates).
   Aria's own changelog is in the Aria repository.

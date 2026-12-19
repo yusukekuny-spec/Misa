@@ -58,7 +58,7 @@ assets/wooden_chest_001/
 | 8 | **Manual Settings**: 3D resolution, triangle budget, textures, size in metres, Godot project ... and every engine option; custom nodes |
 | 9 | **Help** |
 | 10 | **Status and health**: 3D models, Blender, Godot, assets and their verdicts, what is wrong and what to do |
-| 11 | **Test**: **GPU check** (now with a timed TRELLIS.2 run and Blender's render device), self-tests, Tune |
+| 11 | **Test**: **GPU check** (now with a timed TRELLIS.2 run, Blender's render device and Godot's import of the result), self-tests, Tune |
 
 Command line:
 
