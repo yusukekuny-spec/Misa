@@ -112,3 +112,20 @@ Proof of the round: `python3 tests/run_tests.py misa.py` all pass (238); `valida
    `test_help_menu_shows_the_picture_prompt_on_p`; menu 9's old input ("9, Enter, 0") still works (test_menus).
 Proof of the round: `python3 tests/run_tests.py misa.py` all pass (242).
 
+## Round 7 (2026-12-19, owner: "make misa self-update even when using a zip file ... moving misa via usb")
+1. **A ZIP copy updates itself.** `adopt_misa_git`: git init, origin = `misa_origin` (new setting, default the Misa
+   repository), fetch, then HEAD and index are reset (never the files) to the published commit whose `misa.py` blob
+   equals this `misa.py`; the normal tested update follows. No match (hand edit) or no origin: the new `.git` is
+   removed again and nothing changes. Runs from menu 7, `--update` and the daily background check (quiet there, and
+   it never asks for anything from the background).
+2. **Private repository sign-in inside the folder**: menu 7 asks once for a GitHub user name and a read-only token,
+   saved to `config/git-credentials` (0600); Misa's git uses only that store (`credential.helper` reset, then
+   `store --file=...`), not the user's home.
+3. **USB between PCs**: every git command Misa runs passes `-c safe.directory=<its folder>`, so a folder owned by
+   another user id (another PC, an ext4 USB drive) is not refused as "dubious ownership"; `core.fileMode=false` for
+   FAT/exFAT drives.
+Proof: `ZipCopySelfUpdate` (adopt then update; straight to the newest; hand-edited copy left alone and `.git`
+removed; unreachable origin leaves no `.git`; the safe.directory option; the sign-in file's content and mode, never
+asked without a person); real run here: GitHub's own ZIP of main (commit 862db30) adopted against the real
+repository: `(0, 'main')`, a checkout with no changed files. `python3 tests/run_tests.py misa.py` all pass (248).
+

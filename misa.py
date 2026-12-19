@@ -185,6 +185,7 @@ DEFAULT_SETTINGS = {
     "open_images": True,          # open a finished image in the system viewer (terminal generate)
     "auto_update": "notify",      # off | notify | apply   (ComfyUI updates; apply = install + test + roll back on failure)
     "misa_update": "notify",      # off | notify          (Misa's own updates, from its git origin)
+    "misa_origin": "https://github.com/yusukekuny-spec/Misa.git",  # where Misa updates itself from (a ZIP copy too)
     "python": "auto",             # auto | portable | system: which Python runs ComfyUI
     "torch_channel": "stable",    # stable | nightly
     "show_advanced": False,
@@ -1704,7 +1705,10 @@ def safe_extract(archive, dest):
 def git_cmd(*args, cwd=None, timeout=600):
     """Run git without ever asking for a password (a private or wrong URL fails instead of hanging)."""
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="true")
-    return subprocess.run(["git"] + list(args), cwd=cwd, capture_output=True, text=True, timeout=timeout,
+    # a folder moved on a USB drive to another PC belongs to another user id there: git would call it "dubious
+    # ownership" and refuse. Misa's own folders are trusted for this one command (command-line config, nothing saved).
+    safe = ["-c", f"safe.directory={os.path.abspath(cwd)}"] if cwd else []
+    return subprocess.run(["git"] + safe + list(args), cwd=cwd, capture_output=True, text=True, timeout=timeout,
                           env=env, errors="replace")
 
 
@@ -6400,10 +6404,82 @@ def misa_git_ok():
     return os.path.isdir(os.path.join(PATHS.root, ".git")) and bool(shutil.which("git"))
 
 
-def misa_update_available(timeout=30):
-    """(behind_count, branch) when Misa's own git origin has newer commits, else (0, branch). Raises RuntimeError."""
+GIT_CREDENTIALS = "git-credentials"   # in config/: a sign-in for a private origin, kept inside the Misa folder
+
+
+def misa_git_auth():
+    """Point Misa's own git at the sign-in file inside the Misa folder (never the user's ~/.git-credentials)."""
+    store = os.path.join(PATHS.conf, GIT_CREDENTIALS)
+    git_cmd("config", "credential.helper", "", cwd=PATHS.root)
+    git_cmd("config", "--add", "credential.helper", f"store --file={store}", cwd=PATHS.root)
+
+
+def misa_sign_in(url):
+    """Ask once (menu only) for a GitHub user name and a read-only token, saved in config/git-credentials (600)."""
+    if RT.noninteractive:
+        return False
+    host = urllib.parse.urlparse(url).hostname or "github.com"
+    info(f"Misa's origin ({url}) needs a sign-in (a private repository). Use a GitHub token that can only READ this "
+         "repository (github.com -> Settings -> Developer settings -> Fine-grained tokens -> Contents: read-only). "
+         "It is saved in config/git-credentials inside this folder only.")
+    user = ask("GitHub user name (Enter = skip)", "").strip()
+    token = ask("Token", "").strip()
+    if not user or not token:
+        return False
+    store = os.path.join(PATHS.conf, GIT_CREDENTIALS)
+    os.makedirs(PATHS.conf, exist_ok=True)
+    fd = os.open(store, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(f"https://{urllib.parse.quote(user, safe='')}:{urllib.parse.quote(token, safe='')}@{host}\n")
+    return True
+
+
+def adopt_misa_git(settings, timeout=60, interactive=True):
+    """A Misa folder that came as a ZIP (no .git) becomes an updatable checkout: git init, the origin, a fetch, then
+    HEAD is set to the published commit whose misa.py is exactly this misa.py (no file is changed). Anything that
+    does not match a published version is left alone, and the new .git is removed again. Raises RuntimeError."""
+    if not shutil.which("git"):
+        raise RuntimeError("git is not installed, so Misa cannot update itself")
+    url = (settings.get("misa_origin") or "").strip()
+    if not url:
+        raise RuntimeError("no Misa origin is set (Manual Settings -> Misa update source)")
+    root, gitdir = PATHS.root, os.path.join(PATHS.root, ".git")
+    say = info if interactive else dbg
+    say("This Misa came as a ZIP: making it able to update itself (git, from " + url + ") ...")
+    try:
+        for args in (("init", "-q"), ("symbolic-ref", "HEAD", "refs/heads/main"), ("remote", "add", "origin", url),
+                     ("config", "core.fileMode", "false"), ("config", "core.autocrlf", "false")):
+            r = git_cmd(*args, cwd=root, timeout=30)
+            if r.returncode != 0:
+                raise RuntimeError("git " + args[0] + " failed: " + r.stderr.strip()[-160:])
+        misa_git_auth()
+        r = git_cmd("fetch", "--quiet", "origin", "main", cwd=root, timeout=timeout)
+        if r.returncode != 0 and interactive and misa_sign_in(url):
+            r = git_cmd("fetch", "--quiet", "origin", "main", cwd=root, timeout=timeout)
+        if r.returncode != 0:
+            raise RuntimeError("cannot reach Misa's origin: " + (r.stderr.strip().splitlines() or ["?"])[-1][:160]
+                               + " (a private repository needs a sign-in: menu 7 -> Misa itself asks for one)")
+        mine = git_cmd("hash-object", "misa.py", cwd=root, timeout=30).stdout.strip()
+        commits = git_cmd("rev-list", "origin/main", cwd=root, timeout=60).stdout.split()
+        match = next((cm for cm in commits if git_cmd("rev-parse", f"{cm}:misa.py", cwd=root, timeout=30).stdout.strip() == mine), None)
+        if not match:
+            raise RuntimeError("this misa.py is not one of the published versions (changed by hand?), so Misa leaves it alone")
+        r = git_cmd("reset", "-q", match, cwd=root, timeout=120)        # moves HEAD and the index only, never the files
+        if r.returncode != 0:
+            raise RuntimeError("git reset failed: " + r.stderr.strip()[-160:])
+        git_cmd("branch", "-q", "--set-upstream-to=origin/main", "main", cwd=root, timeout=30)
+        (ok if interactive else dbg)(f"This Misa folder now updates itself (it matches version {match[:8]}).")
+        return True
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        shutil.rmtree(gitdir, ignore_errors=True)
+        raise
+
+
+def misa_update_available(timeout=30, settings=None, interactive=True):
+    """(behind_count, branch) when Misa's own git origin has newer commits, else (0, branch). A ZIP copy is made a
+    checkout first (adopt_misa_git). Raises RuntimeError."""
     if not misa_git_ok():
-        raise RuntimeError("this Misa folder is not a git checkout, so Misa cannot update itself")
+        adopt_misa_git(settings or load_settings(), timeout=timeout, interactive=interactive)
     br = git_cmd("rev-parse", "--abbrev-ref", "HEAD", cwd=PATHS.root, timeout=10).stdout.strip() or "main"
     r = git_cmd("fetch", "--quiet", "origin", br, cwd=PATHS.root, timeout=timeout)
     if r.returncode != 0:
@@ -6434,7 +6510,7 @@ def gate_candidate(path, tests_dir=None):
 def update_misa(settings):
     """Misa's own update from its git origin: test the new version first, keep the old one for rollback."""
     try:
-        behind, br = misa_update_available()
+        behind, br = misa_update_available(settings=settings)
     except RuntimeError as e:
         warn(str(e))
         return "failed"
@@ -6453,7 +6529,8 @@ def update_misa(settings):
         return "failed"
     tmp = tempfile.mkdtemp(prefix="misa-cand-")
     try:
-        r = subprocess.run(["git", "archive", f"origin/{br}"], cwd=PATHS.root, capture_output=True, timeout=120)
+        r = subprocess.run(["git", "-c", f"safe.directory={os.path.abspath(PATHS.root)}", "archive", f"origin/{br}"],
+                           cwd=PATHS.root, capture_output=True, timeout=120)
         if r.returncode != 0:
             err("could not read the new version")
             return "failed"
@@ -6651,9 +6728,9 @@ def check_updates_background(settings):
                         and new != upd.get("skip_tag"):
                     notes.append(f"ComfyUI {new}")
                     result["comfy"] = new
-        if settings.get("misa_update") != "off" and misa_git_ok():
+        if settings.get("misa_update") != "off" and shutil.which("git"):
             with contextlib.suppress(RuntimeError, OSError, subprocess.SubprocessError):
-                n, _ = misa_update_available(timeout=20)
+                n, _ = misa_update_available(timeout=20, settings=settings, interactive=False)
                 if n:
                     notes.append("a new Misa")
         result["note"] = ("Update available: " + " and ".join(notes) + " (menu 7)") if notes else ""
@@ -7769,7 +7846,7 @@ SETTING_ROWS = [  # (label, key, advanced)
     ("Automatic ComfyUI updates", "auto_update", False), ("Misa self-update check", "misa_update", False),
     ("Offline mode", "offline", False), ("Load custom nodes", "custom_nodes", False),
     ("3D: TRELLIS.2 file", "model_3d", True), ("3D: engine", "engine_3d", True), ("Blender program", "blender", True), ("Godot program", "godot", True),
-    ("AMD hipBLASLt", "hipblaslt", True),
+    ("AMD hipBLASLt", "hipblaslt", True), ("Misa update source", "misa_origin", True),
     ("Attention", "attention", True), ("VAE precision", "vae_precision", True), ("Reserve graphics memory (GB)", "reserve_vram_gb", True),
     ("Text encoders (override)", "text_encoders", True), ("VAE file (override)", "vae_file", True),
     ("Live preview", "preview", True), ("ComfyUI-Manager", "manager", True), ("Python for ComfyUI", "python", True),
@@ -8553,7 +8630,7 @@ def main():
     finish_interrupted_update(settings)
     if "--update" in fl:
         res = update_engine(settings, hw)
-        if misa_git_ok() and update_misa(settings) == "failed":
+        if shutil.which("git") and update_misa(settings) == "failed":
             res = "failed"
         sys.exit(1 if res in ("failed", "rolled-back") else 0)
     if "--gpu-check" in fl:

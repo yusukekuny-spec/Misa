@@ -6,6 +6,8 @@
   `--engine3d`, starter sets with Hugging Face checksums; research doc; face paint-back prototyped (backlog).
 - 2026-12-19: review round 6. Views as `name_front/_left/_back/_right` files, a folder or a zip; the image-AI prompt
   in Misa (`--picture-prompt`, menu 9 -> P, docs/PICTURE-PROMPT.md).
+- 2026-12-19: review round 7. ZIP copies update themselves (git adoption at the matching published commit),
+  private-repo sign-in kept in config/, safe.directory for folders moved between PCs; docs/CAPABILITIES.md.
 
 ## 0.1.0
 - 2026-12-19: repository created. Imported Aria 1.1.0 (commit da0e77d) and renamed it to Misa (`misa.py`,

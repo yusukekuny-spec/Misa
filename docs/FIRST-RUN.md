@@ -105,7 +105,12 @@ PC, Misa offers to tune again.
   clear slowdown against what Tune measured, puts the old ComfyUI and its packages back.
 - Manual Settings -> *Automatic ComfyUI updates*: `notify` (default: a line in the menu header), `apply` (install, test,
   roll back on failure, at start), `off`.
-- Misa updates itself when its folder is a git clone (for example `git clone` of the Misa repository): menu 7 -> Misa.
+- Misa updates itself (menu 7 -> Misa, or the daily check), also when it came as a ZIP and is carried on a USB drive:
+  the first check turns the folder into a git checkout of `misa_origin` (Manual Settings -> Misa update source) at the
+  published version whose `misa.py` matches yours; no file is changed, and a hand-edited `misa.py` is left alone.
+  A private repository needs a read-only GitHub token once (menu 7 asks); it is kept in `config/git-credentials`
+  inside the folder (file mode 600), never in your home folder. Moving the folder to another PC (another user id) is
+  fine: Misa tells git to trust its own folders for each command.
   The new version must pass its own tests first; `./misa.sh --rollback` brings the previous one back.
 
 # Changelog

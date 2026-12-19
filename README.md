@@ -98,7 +98,8 @@ Command line:
   downloads with a SHA256 check), PyTorch built for your card (CUDA, ROCm, Intel XPU, Apple MPS or CPU), and ComfyUI's
   packages. Updates are tested by starting ComfyUI and making a picture; a failure, or a clear slowdown against what Tune
   measured, rolls ComfyUI and its packages back to exactly what ran before.
-- **Self-updating.** Checks once a day for a new ComfyUI release and a new Misa (from Misa's own git origin). A new Misa
+- **Self-updating.** Checks once a day for a new ComfyUI release and a new Misa (from Misa's own git origin; a folder
+  that came as a ZIP, for example on a USB drive, becomes a git checkout on its first check). A new Misa
   must compile, start and pass its own test suite before it replaces the running one; the last two versions are kept and
   `./misa.sh --rollback` restores one even if `misa.py` no longer starts.
 - **Offline first.** After the first install nothing needs the network. ComfyUI is started with `--offline`, Hugging

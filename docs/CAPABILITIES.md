@@ -138,7 +138,7 @@ Every automatic change is printed, saved, listed in Status (menu 10) and can be 
 - **ROCm:** PyTorch 2.15 for ROCm 10 with only your card's GPU libraries (for example gfx1100, 217 MB instead of 6.2 GB for every card). Extra card libraries from older installs can be removed under Free disk space.
 - **Planner:** reads CPU, RAM and the card, then plans the memory mode, fp8, picture size, steps, guidance, sampler and tiled decode. It plans again when the folder moves to another PC.
 - **Tune:** measures real layouts on your card and keeps the fastest one whose picture still matches full precision.
-- **Updates:** a new ComfyUI is tested by making a picture and rolled back exactly on failure or slowdown. A new Misa must compile, start and pass its tests before it replaces the old one. `--rollback` works even when `misa.py` is broken.
+- **Updates:** a Misa folder that came as a ZIP (for example on a USB drive) becomes updatable on its first check. A new ComfyUI is tested by making a picture and rolled back exactly on failure or slowdown. A new Misa must compile, start and pass its tests before it replaces the old one. `--rollback` works even when `misa.py` is broken.
 - **Offline:** ComfyUI runs with `--offline`, telemetry is off, and the network is only used when you ask.
 - **GPU check:** card, driver, ROCm/CUDA, PyTorch, real usable memory, fp16/bf16 speed, a timed 3D run (Pixal3D or TRELLIS.2), Blender's render device and Godot's import of the result, all in one log file with private paths removed.
 

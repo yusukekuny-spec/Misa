@@ -188,6 +188,82 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class ZipCopySelfUpdate(MisaSelfUpdate):
+    """A Misa folder that came as a ZIP (no .git, e.g. carried on a USB drive) still updates itself."""
+
+    def setUp(self):
+        super().setUp()
+        shutil.rmtree(self.root)
+        os.makedirs(self.root)
+        tar = os.path.join(self.tmp, "v1.tar")
+        subprocess.run(["git", "archive", "-o", tar, "HEAD"], cwd=self.dev, check=True)
+        subprocess.run(["tar", "-xf", tar, "-C", self.root], check=True)     # what "Download ZIP" gives
+        os.makedirs(os.path.join(self.root, "assets", "crate_001"))           # the owner's own files stay
+        open(os.path.join(self.root, "assets", "crate_001", "spec.json"), "w").write("{}")
+        A.PATHS.reset(self.root)
+        self.s = A.Settings()
+        self.s["misa_origin"] = self.bare
+
+    def test_zip_copy_adopts_git_and_updates(self):
+        self.assertFalse(os.path.isdir(os.path.join(self.root, ".git")))
+        self.assertEqual(A.update_misa(self.s), "current")              # adopted, nothing newer yet
+        self.assertTrue(A.misa_git_ok())
+        self.assertEqual(git("status", "--porcelain", "--untracked-files=no", cwd=self.root), "")
+        self.push(lambda s: s.replace(f'MISA_VERSION = "{A.MISA_VERSION}"', 'MISA_VERSION = "9.9.6"'))
+        self.assertEqual(A.update_misa(self.s), "updated")
+        self.assertIn('MISA_VERSION = "9.9.6"', open(os.path.join(self.root, "misa.py")).read())
+        self.assertTrue(os.path.isfile(os.path.join(self.root, "assets", "crate_001", "spec.json")))
+
+    def test_zip_copy_updates_straight_to_the_newest(self):
+        self.push(lambda s: s.replace(f'MISA_VERSION = "{A.MISA_VERSION}"', 'MISA_VERSION = "9.9.5"'))
+        self.assertEqual(A.misa_update_available(settings=self.s)[0], 1)
+        self.assertEqual(A.update_misa(self.s), "updated")
+
+    def test_hand_edited_zip_copy_is_left_alone(self):
+        with open(os.path.join(self.root, "misa.py"), "a") as f:
+            f.write("\n# my own change\n")
+        self.push(lambda s: s.replace(f'MISA_VERSION = "{A.MISA_VERSION}"', 'MISA_VERSION = "9.9.4"'))
+        self.assertEqual(A.update_misa(self.s), "failed")
+        self.assertFalse(os.path.isdir(os.path.join(self.root, ".git")))  # tried, undone
+        self.assertIn("# my own change", open(os.path.join(self.root, "misa.py")).read())
+
+    def test_unreachable_origin_leaves_no_git(self):
+        self.s["misa_origin"] = os.path.join(self.tmp, "nowhere.git")
+        self.assertEqual(A.update_misa(self.s), "failed")
+        self.assertFalse(os.path.isdir(os.path.join(self.root, ".git")))
+
+    def test_git_command_trusts_the_folder_on_another_user_id(self):
+        old = A.git_cmd
+        seen = []
+        A.subprocess_run, real = None, A.subprocess.run
+        try:
+            A.subprocess.run = lambda cmd, **k: seen.append(cmd) or real(["true"], **k)
+            A.git_cmd("status", cwd=self.root)
+        finally:
+            A.subprocess.run = real
+        self.assertEqual(seen[0][:3], ["git", "-c", f"safe.directory={os.path.abspath(self.root)}"])
+        self.assertIs(A.git_cmd, old)
+
+    def test_sign_in_is_kept_inside_the_folder(self):
+        answers = iter(["owner", "github_pat_x/y"])
+        old_ask, A.ask = A.ask, lambda *a, **k: next(answers)
+        A.RT.noninteractive = False
+        try:
+            self.assertTrue(A.misa_sign_in("https://github.com/o/Misa.git"))
+        finally:
+            A.ask, A.RT.noninteractive = old_ask, True
+        f = os.path.join(self.root, "config", "git-credentials")
+        self.assertEqual(open(f).read(), "https://owner:github_pat_x%2Fy@github.com\n")
+        self.assertEqual(os.stat(f).st_mode & 0o777, 0o600)
+        A.RT.noninteractive = True
+        self.assertFalse(A.misa_sign_in("https://github.com/o/Misa.git"))     # never asks without a person
+
+    # the inherited checkout tests do not apply to a ZIP copy
+    test_good_update_is_installed_and_old_kept = test_hand_edited_file_is_not_taken_for_a_rollback = None
+    test_broken_update_is_refused = test_failing_tests_refuse_update = test_local_edits_are_not_overwritten = None
+    test_rollback = test_truncated_misa_is_repaired_by_the_launcher = test_stale_git_lock_is_removed_before_updating = None
+
+
 class UpdateSafety(EngineUpdate):
     """Pinned commits, a cool-off for automatic installs, and an update cut off by a power loss."""
 
