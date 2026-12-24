@@ -22,6 +22,7 @@ It is Airi's design with ComfyUI as the engine; where the two match, the same ru
 | PNG | `png_read`/`png_write` (stdlib), `image_is_blank`, `psnr` |
 | Generating | `prepare_model`, `generate_once` (self-adjusts once per failure kind, remembers fixes), `memory_fallback` |
 | 3D layer (before "Menu actions") | `ROLES_3D`/`info_3d`/`scan_3d`/`models_3d` (TRELLIS.2 set by header keys), `compute_plan3d` (pure), `build_graph3d` (mirrors ComfyUI's `3d_pixal3d_trellis2_image_to_model` template, TRELLIS.2 branch; node ids 1-41), `memory_fallback3d`, `ready_3d`, `make_3d` (retry loop: memory ladder, hipBLASLt off, INT8 -> bf16; `remember_fix(scope="3d")`), `glb_info` (stdlib GLB reader), Blender/Godot install (`latest_blender`, `latest_godot`, `install_tool`, `rollback_tool`, `tool_env`), `BLENDER_SCRIPT` / `RIG_SCRIPT` / `GODOT_CHECK_SCRIPT` (embedded, written to `data/`), `run_blender`, `godot_check`, `finish_asset` (QA verdict), `rig_asset`/`rig_state` (characters), `send_to_godot`, `prompt_to_3d`, `act_make3d`/`act_pictures`/`act_godot` |
+| Other programs (`Events`, `LogText` after `RT`; `note_job`, `cancel_job` before `parse_cli`; `job_result`, `end_events`, `run` at the end) | `--jsonl`, `--cancel`, exit codes; the contract is `docs/ADDON.md` |
 | Menu actions | generate, GUI, server, workflows, models (+ starter downloads, `download_starter`), custom nodes |
 | Updates | `update_engine` (test, speed check, rollback), `update_misa` (git origin, `gate_candidate`), versions/rollback, `check_updates_background` |
 | Tune | `tune_candidates`, `tune_measure`, `act_tune` |
@@ -43,6 +44,10 @@ It is Airi's design with ComfyUI as the engine; where the two match, the same ru
   `bin/ComfyUI/main.py` on the recorded port. Anything else on the port is "foreign": Misa moves to the next free port.
 - **Self-adjustments** go through `remember_fix()`: saved, remembered for the model, said once in plain words, and undone
   when they turn out not to help.
+- **`docs/ADDON.md` is a promise to other programs.** Adding events, fields, stages or error codes is fine. Changing
+  or removing one needs a higher `EVENTS_API`. Print for people as usual (`info`/`err`/`print` go to standard error
+  there); give an `err` that ends a 3D job a `code=`, and a new slow step a `stage(...)`.
+- **Blender and Godot run through `run_tool`**, so that a cancel ends them too.
 - No `except Exception: pass`. Catch what you expect; log the rest with `dbg()`.
 - No nagging: a message appears only when it changes what the owner should do.
 - Reports must not contain user names, host names or full paths (`redact_report`).
@@ -75,6 +80,9 @@ It is Airi's design with ComfyUI as the engine; where the two match, the same ru
 - `test_character.py`: FIGURES_SCRIPT's shape check on drawn pictures (characters with legs and in a robe, on white
   and transparent; crate, sword, bottle, tree are not), the preset filling only default values, remesh 1024 only at
   resolution 1024+, the upscale rule and its graph (nodes 45/46 feed the cut-out and crop); the real-process flow is `test_3d.Flow3D.test_a_standing_character_gets_the_character_settings`.
+- `test_addon.py`: Misa run by another program, started through `misa.sh`: only JSON lines on standard output, progress
+  at least every 5 s, the result line and exit code per outcome, `--cancel` during ComfyUI and Blender, a hard kill, a
+  reader that disappears, an open menu left alone.
 - `test_review011.py`: the 0.1.1 fixes: GLB references (dangling texture/image/mesh/child/material/scene, odd
   structures never raise), Godot exit codes (fake Godot `import_exit`/`check_exit`), unknown free memory, the GPU
   check naming Pixal3D, view zips (two sets refused, size/entry limits counted while unpacking, links, duplicate
@@ -107,7 +115,10 @@ Unit tests and fakes hide real bugs. After a change to the engine, server, API o
    makes figures in four poses with known joints, rigs them through `rig_asset`, and measures joints, maps and skin
    stretch; must end with `RIG CHECK PASS` (about a minute per pose on 4 cores). Give it `.glb` files to try others, and
    look at `previews/*_rig_*.png`.
-7. Blender/Godot downloads: `install_tool` in a scratch folder (see WORKLOG 0.1.0 for the exact call) downloads the
+7. After changes to `--jsonl`, `--cancel` or how programs are started: `python3 tests/real/run_addon.py misa.py
+   <that folder> <scratch dir>` lets the real Godot run Misa like an add-on (whole run, two cancels, a hard kill); about
+   6 minutes; must end with `ADDON CHECK PASS`.
+8. Blender/Godot downloads: `install_tool` in a scratch folder (see WORKLOG 0.1.0 for the exact call) downloads the
    newest of each, checks the published sum, and proves the program starts.
 
 ## How to add things

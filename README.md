@@ -11,7 +11,7 @@ Misa is the sister of [Airi](https://github.com/yusukekuny-spec/Airi), [Nana](ht
 and [Aria](https://github.com/yusukekuny-spec/Aria): one file, standard-library Python, a numbered menu, a planner, Tune,
 self-updates with rollback. It started as a copy of Aria 1.1.0, whose ComfyUI engine it shares.
 
-Version **0.1.4.** Target: Linux with an AMD Radeon (ROCm), reference PC RX 7900 XTX 24 GB; NVIDIA and CPU-only
+Version **0.1.6.** Target: Linux with an AMD Radeon (ROCm), reference PC RX 7900 XTX 24 GB; NVIDIA and CPU-only
 second. Godot 4.8 or newer. Windows and macOS are not goals for now.
 
 ## What it does
@@ -75,7 +75,9 @@ Command line:
 ./misa.sh --send [ASSET] [--godot-project PATH]     ./misa.sh --recheck ASSET     ./misa.sh --install-tools
 ./misa.sh --rig ASSET [--send]                      (new characters are rigged by themselves; --no-rig skips it)
 ```
-`--make3d` prints the path of the game GLB and exits 0 when QA did not fail.
+`--make3d` prints the path of the game GLB and exits 0 when QA did not fail (4 when it did). `./misa.sh --cancel` stops
+a running 3D job from another window. For other programs, `--jsonl` turns the output into JSON lines with progress and a
+result: [`docs/ADDON.md`](docs/ADDON.md).
 
 ## What it needs
 - Linux, `git`, Python 3, about 30 GB free: ComfyUI + PyTorch for ROCm (about 15 GB), the TRELLIS.2 set (8.7 GB:
@@ -133,7 +135,8 @@ too, and it is menu 11's first entry.
 5. Menu 6 -> Choose the Godot project folder once; after that each asset is one key away from your project.
 
 More: [`docs/FIRST-RUN.md`](docs/FIRST-RUN.md). Exit codes: 0 done, 1 could not do it (the message says why and what to
-do), 2 wrong command line, 3 Misa is already open for this folder, 70 a bug (send `logs/misa-debug.log`).
+do), 2 wrong command line, 3 Misa is already open for this folder, 4 the 3D model was made but failed its check,
+130 or 143 cancelled, 70 a bug (send `logs/misa-debug.log`).
 
 ## Folders
 | Folder | Contents |
@@ -162,6 +165,7 @@ Runtime folders are created on your machine and are not part of this repository.
 ## Documentation (`docs/`)
 - [`FIRST-RUN.md`](docs/FIRST-RUN.md): first start, getting models, what each model type needs, changelog.
 - [`TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md): symptom, cause, fix; where the logs are.
+- [`ADDON.md`](docs/ADDON.md): running Misa from another program (Fyia): command, events, exit codes, cancelling.
 - [`DEVELOPING.md`](docs/DEVELOPING.md): map of `misa.py`, rules, how to test, how to add a model family, pitfalls.
 - [`NOTES-claude.md`](docs/NOTES-claude.md): decisions, what is verified and what is not, open items.
 - [`WORKLOG-claude.md`](docs/WORKLOG-claude.md): what was built and how it was checked.

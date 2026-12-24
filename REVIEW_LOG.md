@@ -184,3 +184,19 @@ heavy, tall), then robe, child and the figures a, t and down again on the final 
 measured figures at most 4.4 cm off; Godot: 22 bones, none missing, 3 looping clips, no lost tracks, bone map applied.
 Robe: no quads (all attempts lost parts), rigged as triangles, hem looks rough when running.
 Not verified: a real Pixal3D/TRELLIS.2 character (none available here), and how it looks in the Godot editor.
+
+## Round 13 (2026-12-24, owner chose "Build Misa's part now" - Misa as an add-on for Fyia; 0.1.6)
+1. `--jsonl`: one JSON object per line on standard output (start, progress at least every 5 s, messages, one result as
+   the last line), text for people on standard error. The contract is `docs/ADDON.md`.
+2. `--cancel [PID]`: ends a 3D job from outside and waits until ComfyUI, Blender and its helpers are gone; also clears up
+   after a hard kill (Godot's `OS.kill` is one). A reader that disappears cancels the job.
+3. Exit codes: 4 = made but failed its check (was 1), 130 = Ctrl+C (was 0). The PC test kit only records the code.
+4. Found on the way and fixed: with a cancel or a timeout, the Blenders that the rig step starts side by side went on
+   running (`run_tool` now ends the whole group); a cancelled job left a half asset and could leave a `.tmp` file in the
+   game project; a signal to `misa.sh` never reached Misa (with `--jsonl` Misa now takes its place).
+Proof: `tests/run_tests.py misa.py` all pass (289, `test_addon.py` 11 new); the same suite on a trial merge with the open
+pull requests 2 and 3 passes. `tests/real/run_addon.py` (new): ADDON CHECK PASS: real Godot 4.8 started Misa like a
+plugin with the real ComfyUI 0.50.0 (CPU) and Blender 5.3.1: whole run QA pass and in the project, longest silence
+5.0 s, two cancels and a hard kill left nothing running. `tests/real/run_rig.py`: RIG CHECK PASS.
+Not verified: a run with the real model weights on a graphics card (the shape came from a test mesh here), Fyia itself,
+and a cancel during the real rig step (tested with a fake Blender that starts a helper).

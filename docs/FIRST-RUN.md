@@ -125,6 +125,13 @@ PC, Misa offers to tune again.
 
 # Changelog
 
+## New in 0.1.6
+- Other programs (Fyia's Godot plugin) can run Misa: `--jsonl` gives progress at least every 5 seconds and a last line
+  with the model's path or what went wrong. See `docs/ADDON.md`.
+- `./misa.sh --cancel` stops a running 3D job from another window. A cancel now also ends Blender and its helpers, and
+  leaves no half-made asset behind.
+- Exit codes: a 3D model that failed its check ends with 4 (it was 1), and Ctrl+C with 130 (it was 0).
+
 ## New in 0.1.4
 - Characters are rigged: next to the plain model Misa writes `exports/<id>_rigged.glb` with a clean quad mesh, a
   22-bone skeleton that uses Godot's humanoid bone names, skin weights, and looping idle, walk and run clips. The

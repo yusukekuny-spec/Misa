@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.1.4"
+MISA_VERSION = "0.1.6"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -145,9 +145,105 @@ class Runtime:
         self.update_note = ""        # set by the automatic update check, shown in the header
         self.overrides = {}          # this run only (command-line --steps / --size): never saved
         self.exit_code = 0           # a direct command (./misa.sh --yes 7) that failed ends with 1
+        self.events = None           # Events when another program runs Misa (--jsonl)
+        self.job = {}                # what config/misa.lock says about this process (read by --cancel)
+        self.asset = None            # the asset this run works on, and where its game file was sent
+        self.sent = None
 
 
 RT = Runtime()
+
+EVENTS_API = 1            # goes up only when a change would break a program that reads the events (docs/ADDON.md)
+EVENT_EVERY_S = 5         # a running job says so at least this often
+
+
+class Events:
+    """--jsonl: Misa for another program. Standard output carries one JSON object per line and nothing else: start,
+    progress (at least every EVENT_EVERY_S seconds), message, and one result as the last line. The text for people goes
+    to standard error. When nobody reads the events any more (the other program is gone), the job is cancelled."""
+    def __init__(self, fd, log):
+        self.fd = fd
+        self.out, self.log = LogText(log, self), LogText(log)
+        self.t0, self.seq, self.now, self.since = time.time(), 0, None, None
+        self.errors, self.open = [], False       # [{"code", "message", "help"}]; open = the last one still gets help lines
+        self.closed = False
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        threading.Thread(target=self._beat, daemon=True).start()
+
+    def emit(self, event, **data):
+        with self._lock:
+            if self.closed:
+                return
+            self.seq += 1
+            line = json.dumps({"event": event, "seq": self.seq, "elapsed_s": round(time.time() - self.t0, 1), **data})
+            self._write(line.encode("ascii") + b"\n")
+
+    def _write(self, data):
+        while data:
+            try:
+                data = data[os.write(self.fd, data):]
+            except BlockingIOError:
+                time.sleep(0.05)
+            except OSError:                      # nobody reads any more
+                self.closed = True
+                if not self._stop.is_set():
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return
+
+    def stage(self, name, message, since=None):
+        """since = size of the ComfyUI log when a job was queued: its step counter is reported too."""
+        with self._lock:
+            self.now, self.since = {"stage": name, "message": message}, since
+            self._progress()
+
+    def _progress(self):
+        steps = progress_from_log(self.since) if self.since is not None else None
+        self.emit("progress", **self.now, **({"step": steps[0], "steps": steps[1]} if steps else {}))
+
+    def _beat(self):
+        while not self._stop.wait(EVENT_EVERY_S):
+            with self._lock:
+                if self.now:
+                    self._progress()
+
+    def say(self, level, text, code=None):
+        self.open = level == "error"
+        if self.open:
+            self.errors.append({"code": code or "failed", "message": text, "help": ""})
+        self.emit("message", level=level, text=text)
+
+    def finish(self, **result):
+        self._stop.set()
+        self.emit("result", **result)
+        self.closed = True
+
+
+class LogText:
+    """Standard output/error while --jsonl is on: text for people. Lines printed after an error are its help text.
+    A reader that went away is not an error here (Events notices it)."""
+    def __init__(self, stream, events=None):
+        self.stream, self.events = stream, events
+
+    def write(self, text):
+        if self.events and self.events.open:
+            self.events.errors[-1]["help"] += text
+        with contextlib.suppress(OSError, ValueError):
+            self.stream.write(text)
+        return len(text)
+
+    def flush(self):
+        with contextlib.suppress(OSError, ValueError):
+            self.stream.flush()
+
+    def isatty(self):
+        return False
+
+
+def stage(name, message, since=None):
+    """What a job does now, for the program that runs Misa (--jsonl); nothing otherwise."""
+    if RT.events:
+        RT.events.stage(name, message, since)
 
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
@@ -349,11 +445,17 @@ def is_uint(text):
     return isinstance(text, str) and text.isascii() and text.isdigit() and len(text) <= 15
 
 
-def _say(sym, col):
-    return lambda msg: print(c(f"  {sym} ", col) + clean_text(msg))
+def _say(sym, col, level):
+    def say(msg, code=None):
+        """code: a short fixed name of an error, for the program that runs Misa (--jsonl)."""
+        if RT.events:
+            RT.events.say(level, clean_text(msg), code)
+        print(c(f"  {sym} ", col) + clean_text(msg), file=RT.events.log if RT.events else None)
+    return say
 
 
-info, ok, warn, err = _say("»", "cyn"), _say("✔", "grn"), _say("!", "yel"), _say("✘", "red")
+info, ok, warn, err = (_say("»", "cyn", "info"), _say("✔", "grn", "info"), _say("!", "yel", "warning"),
+                       _say("✘", "red", "error"))
 
 
 def dbg(what, exc=None):
@@ -1640,7 +1742,7 @@ def download(url, dest, digest=None, limit=MAX_DOWNLOAD, ask_unverified=True, qu
                 raise DownloadCut("the download was cut off before the end; run it again to continue.")
             if total and done > total:
                 raise RuntimeError("the server sent more data than it announced; the download was discarded.")
-        except (DownloadCut, OSError, http.client.HTTPException, KeyboardInterrupt) as e:
+        except (DownloadCut, OSError, http.client.HTTPException, KeyboardInterrupt, SystemExit) as e:
             if total and sys.stdout.isatty() and not quiet:
                 print()
             if isinstance(e, OSError) and getattr(e, "errno", None) == errno.ENOSPC:
@@ -1651,7 +1753,7 @@ def download(url, dest, digest=None, limit=MAX_DOWNLOAD, ask_unverified=True, qu
                                    "file). Free some space (Manual Settings -> Free disk space, or delete models "
                                    "you do not use in menu 5) and try again.") from e
             if done:                    # keep what arrived; the next try continues it
-                if isinstance(e, (KeyboardInterrupt, DownloadCut)):
+                if isinstance(e, (KeyboardInterrupt, SystemExit, DownloadCut)):
                     raise
                 raise DownloadCut(f"the download stopped at {human_mb(done / 2**20)}"
                                   + (f" of {human_mb(total / 2**20)}" if total else "")
@@ -1980,7 +2082,7 @@ def run_logged(cmd, env=None, cwd=None, timeout=7200, label=""):
                     print("\r  " + c(clean_text(line.strip())[:max(20, shutil.get_terminal_size((100, 20)).columns - 4)],
                                      "dim") + "\033[K", end="", flush=True)
         rc = p.wait()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit):
         kill_all()                  # its own session does not get the terminal's Ctrl+C, so stop it here
         raise
     finally:
@@ -2775,10 +2877,15 @@ def _stop_own_server_at_exit():
 
 def install_exit_hooks():
     atexit.register(_stop_own_server_at_exit)
-    if not IS_WIN:
-        import signal
+    install_signal_handlers()
 
+
+def install_signal_handlers():
+    if not IS_WIN:
         def _term(signum, frame):
+            with contextlib.suppress(ValueError, OSError):      # a second signal must not cut the clean-up short
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                signal.signal(signal.SIGHUP, signal.SIG_IGN)
             raise SystemExit(128 + signum)
         with contextlib.suppress(ValueError, OSError):
             signal.signal(signal.SIGTERM, _term)
@@ -2874,6 +2981,7 @@ def start_with_recovery(settings, hw, plan, quiet=False):
                 return None
             warn(f"Port {port} is used by another program (not Misa's ComfyUI); using port {alt} this time.")
             port = alt
+        stage("start_engine", "Starting ComfyUI")
         if not quiet:
             info(f"Starting ComfyUI on {server_url(settings, port)} ...")
         start_server_background(settings, hw, plan, port)
@@ -2884,7 +2992,7 @@ def start_with_recovery(settings, hw, plan, quiet=False):
             return port
         stop_server(settings, quiet=True)
         kind, msg, line = classify_failure(log)
-        err(f"ComfyUI did not start: {msg}." + (f"\n    {line}" if line else ""))
+        err(f"ComfyUI did not start: {msg}." + (f"\n    {line}" if line else ""), code="engine_start")
         if kind == "port":
             port = _free_port(settings.get("host"), port) or port
             continue
@@ -3056,8 +3164,19 @@ def log_size():
 
 
 def wait_result(settings, prompt_id, port=None, timeout=3600, show=True, since=None):
-    """Wait for a queued prompt. Returns the history entry; raises RuntimeError with ComfyUI's error.
+    """Wait for a queued prompt. Returns the history entry; raises RuntimeError with ComfyUI's error. When Misa is
+    cancelled meanwhile, ComfyUI drops the job too (it may go on running for other programs, menu 3).
     `since` = size of the ComfyUI log before the job was queued (progress is read from there on)."""
+    try:
+        return _wait_result(settings, prompt_id, port, timeout, show, since)
+    except (KeyboardInterrupt, SystemExit):
+        for path, body in (("/queue", {"delete": [prompt_id]}), ("/interrupt", {"prompt_id": prompt_id})):
+            with contextlib.suppress(ComfyError, *NET_ERRORS):
+                api(settings, path, body, timeout=5, port=port)
+        raise
+
+
+def _wait_result(settings, prompt_id, port, timeout, show, since):
     t0 = time.time()
     last = ""
     since = log_size() if since is None else since
@@ -3583,7 +3702,7 @@ def prepare_model(settings, hw, mi=None, quiet=False):
     mi = mi or current_model_info(settings)
     if not mi:
         err("No model is chosen. Put a model in models/checkpoints (or models/diffusion_models) and pick it "
-            "(Manual Settings -> Model, or menu 5).")
+            "(Manual Settings -> Model, or menu 5).", code="models_missing")
         return None, None
     why = model_problem(mi)
     if why:
@@ -3598,7 +3717,7 @@ def prepare_model(settings, hw, mi=None, quiet=False):
         return None, None
     comps, missing = companions(mi, settings, hw)
     if missing:
-        err(f"{mi['name']} ({family_spec(mi)['label']}) also needs:")
+        err(f"{mi['name']} ({family_spec(mi)['label']}) also needs:", code="models_missing")
         for r in missing:
             print("     - " + role_help(r))
         print("    Menu 5 (Models) can download the usual files.")
@@ -3670,6 +3789,7 @@ def generate_once(settings, hw, prompt, negative="", seed=None, count=1, graph=N
                     info(f"Picture {i + 1}/{count}, seed {s} ...")
                 t0 = time.time()
                 before = log_size()
+                stage("picture", f"Making picture {i + 1} of {count}", before)
                 pid = queue_prompt(settings, g, port)
                 entry = wait_result(settings, pid, port, show=not quiet, since=before)
                 dt = time.time() - t0
@@ -3724,7 +3844,7 @@ def generate_once(settings, hw, prompt, negative="", seed=None, count=1, graph=N
                     remember_fix(settings, key, value, why)
                     plan = None
                     continue
-            err(f"The picture failed: {e}")
+            err(f"The picture failed: {e}", code=kind if kind != "unknown" else None)
             if kind != "unknown":
                 print(f"    ({msg})")
             if kind == "gpu_fault":
@@ -4111,15 +4231,15 @@ def ready_3d(settings):
     """True when the engine and the 3D models are there; otherwise says what is missing and how to get it."""
     v = comfy_version_tuple()
     if not engine_installed():
-        err("ComfyUI is not installed yet: start ./misa.sh once (or ./misa.sh --yes 7).")
+        err("ComfyUI is not installed yet: start ./misa.sh once (or ./misa.sh --yes 7).", code="not_installed")
         return False
     if v and v < MIN_COMFY_3D:
         err(f"ComfyUI {comfy_version()} is too old for TRELLIS.2 (needs {'.'.join(map(str, MIN_COMFY_3D))} or newer): "
-            "menu 7 (Update) installs the newest release, tested.")
+            "menu 7 (Update) installs the newest release, tested.", code="engine_old")
         return False
     _, missing = models_3d(settings)
     if missing:
-        err("The 3D models are not all there. Missing:")
+        err("The 3D models are not all there. Missing:", code="models_missing")
         for r in missing:
             print(f"     - {ROLE_LABEL_3D[r]}")
         which = "Pixal3D 3D set" if set(missing) <= {"pixal3d", "moge"} else "TRELLIS.2 3D set"
@@ -4441,10 +4561,29 @@ def character_preset(settings):
 def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=None):
     """make_3d with the per-asset preset kept to this asset (RT.overrides is put back afterwards)."""
     saved = dict(RT.overrides)
+    RT.asset = None
     try:
         return _make_3d(settings, hw, picture, name=name, seed=seed, quiet=quiet, source=source)
+    except (KeyboardInterrupt, SystemExit):
+        drop_unfinished(RT.asset)
+        raise
     finally:
         RT.overrides = saved
+
+
+def drop_unfinished(aid):
+    """After a cancel: an asset without a model goes away again (only a copy of the picture is in it). One that has
+    its raw model stays, and --recheck finishes it; one that failed (qa.json says why) stays too."""
+    if not valid_asset_id(aid) or os.path.isfile(os.path.join(PATHS.assets, aid, "qa.json")):
+        return
+    adir = os.path.join(PATHS.assets, aid)
+    if not os.path.isfile(os.path.join(adir, "raw", f"{aid}_raw.glb")):
+        shutil.rmtree(adir, ignore_errors=True)
+        RT.asset = None
+        return
+    for f in glob.glob(os.path.join(glob.escape(adir), "exports", "*.tmp.glb")):
+        with contextlib.suppress(OSError):
+            os.remove(f)
 
 
 def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=None):
@@ -4453,6 +4592,7 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
     Returns the asset id, or None (the message says why and what to do)."""
     if not ready_3d(settings):
         return None
+    stage("prepare", "Reading the picture")
     models, _ = models_3d(settings)
     original = os.path.expanduser(picture)
     views = None
@@ -4460,7 +4600,7 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
     try:
         vs = view_set(original)
     except ValueError as e:
-        err(str(e))
+        err(str(e), code="bad_picture")
         return None
     if vs:                                    # name_front.png (+ _left/_back/_right), a folder or a zip of them
         base, found = vs
@@ -4475,7 +4615,7 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
                  "starter model -> Pixal3D 3D set and Pixal3D multi-view).")
     elif os.path.isdir(original) or original.lower().endswith(".zip"):
         err(f"No views found in {os.path.basename(original)}: name the pictures <name>_front.png, <name>_left.png, "
-            "<name>_back.png, <name>_right.png (the front is needed).")
+            "<name>_back.png, <name>_right.png (the front is needed).", code="bad_picture")
         return None
     elif os.path.isfile(original):
         picture, views = one_figure(settings, original, multiview=multiview)
@@ -4483,7 +4623,7 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
         image = stage_init_image(picture)
         staged_views = {v: stage_init_image(p) for v, p in (views or {}).items()}
     except (ValueError, OSError) as e:
-        err(str(e))
+        err(str(e), code="bad_picture")
         return None
     unet_role = "pixal3d_mv" if views else ("pixal3d" if engine_3d(settings, models) == "pixal3d" else "trellis2")
     forced_engine = RT.overrides.get("engine_3d") in ("pixal3d", "trellis2")
@@ -4507,6 +4647,8 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
             RT.overrides = dict(RT.overrides, character_3d=True, **preset)
     aid = new_asset_id(name or os.path.splitext(os.path.basename(original))[0])
     adir = os.path.join(PATHS.assets, aid)
+    RT.asset = aid
+    note_job(asset=aid)
     for sub in ("reference", "raw", "work", "previews", "exports"):
         os.makedirs(os.path.join(adir, sub), exist_ok=True)
     ref = os.path.join(adir, "reference", os.path.basename(original))
@@ -4548,6 +4690,7 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
              + f", up to {p3['faces']:,} triangles ...")
         t0 = time.time()
         before = log_size()
+        stage("generate", "Making the 3D model", before)
         try:
             with MemSampler(settings, port) as ms:
                 pid = queue_prompt(settings, g, port)
@@ -4588,7 +4731,7 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
                     unet_role, staged_views = "trellis2", {}
                 plan = None
                 continue
-            err(f"The 3D model failed: {e}")
+            err(f"The 3D model failed: {e}", code=kind if kind != "unknown" else None)
             if kind != "unknown":
                 print(f"    ({msg})")
             if kind == "gpu_fault":
@@ -5052,10 +5195,12 @@ def install_tool(settings, tool, quiet=False):
     archive = os.path.join(base, fname)
     try:
         digest = published_sum(sums, fname)
+        stage("install_tool", f"Downloading {TOOL_LABEL[tool]} {ver}")
         info(f"Downloading {TOOL_LABEL[tool]} {ver} ({fname}) ...")
         download(url, archive, ("sha512:" if len(digest) == 128 else "sha256:") + digest, quiet=quiet)
         tmp = os.path.join(base, f".extract-{ver}")
         shutil.rmtree(tmp, ignore_errors=True)
+        stage("install_tool", f"Unpacking {TOOL_LABEL[tool]} {ver}")
         info(f"Unpacking {TOOL_LABEL[tool]} ...")
         safe_extract(archive, tmp)
         dest = os.path.join(base, ver)
@@ -6612,6 +6757,29 @@ def write_tool_script(name, text):
     return p
 
 
+def kill_group(pid):
+    """End a program Misa started in its own process group, together with the helpers it started."""
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGTERM) if IS_WIN else os.killpg(pid, signal.SIGKILL)
+
+
+def run_tool(cmd, timeout):
+    """subprocess.run for Blender and Godot. A timeout or a cancel also ends what they started (the rig step runs
+    several Blenders side by side)."""
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         errors="replace", env=tool_env(), start_new_session=not IS_WIN)
+    try:
+        note_job(tool=p.pid)
+        out, errs = p.communicate(timeout=timeout)
+    except BaseException:
+        kill_group(p.pid)
+        p.communicate()
+        raise
+    finally:
+        note_job(tool=None)
+    return subprocess.CompletedProcess(cmd, p.returncode, out, errs)
+
+
 def run_blender(exe, job, log_path, timeout=1800, script=None):
     """Run a Misa Blender script (the clean-up unless told otherwise) on a job; returns (report dict or None, short
     error text or '')."""
@@ -6622,7 +6790,7 @@ def run_blender(exe, job, log_path, timeout=1800, script=None):
         os.remove(job["report"])
     cmd = [exe, "--background", "--factory-startup", "--python", script, "--", jobf]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=tool_env(), errors="replace")
+        r = run_tool(cmd, timeout)
         text = (r.stdout or "") + (r.stderr or "")
     except subprocess.TimeoutExpired:
         return None, f"Blender did not finish in {timeout // 60} min"
@@ -6679,7 +6847,7 @@ def godot_check(exe, glb, timeout=600, rigged=False):
     for step, args, t in (("import", ["--headless", "--path", proj, "--import"], timeout),
                           ("check", ["--headless", "--path", proj, "--script", "res://misa_check.gd"], 300)):
         try:
-            r = subprocess.run([exe] + args, capture_output=True, text=True, timeout=t, env=tool_env(), errors="replace")
+            r = run_tool([exe] + args, t)
         except subprocess.TimeoutExpired:
             out["errors"].append(f"Godot did not finish in {t} s")
             return out
@@ -6728,6 +6896,7 @@ def finish_asset(settings, hw, aid, quiet=False):
     exe = ensure_tool(settings, "blender", "to clean the model up, set its size and render previews")
     blend_ok = False
     if exe and qa["raw"]["ok"]:
+        stage("clean_up", "Blender: clean-up, size and previews")
         info("Blender: clean-up, size, previews ...")
         for f in glob.glob(os.path.join(adir, "previews", "*.png")):
             with contextlib.suppress(OSError):
@@ -6775,6 +6944,7 @@ def finish_asset(settings, hw, aid, quiet=False):
         qa["warnings"].append("the model has no texture although one was asked for")
     gexe = ensure_tool(settings, "godot", "to check that the model imports into a Godot game")
     if gexe and os.path.isfile(export):
+        stage("godot_check", "Godot: import check")
         info("Godot: import check ...")
         g = godot_check(gexe, export)
         qa["godot"] = g
@@ -6815,6 +6985,7 @@ def rig_asset(settings, hw, aid, quiet=False):
     spec = load_json(os.path.join(adir, "spec.json"), {})
     if spec.get("kind") == "object":
         warn(f"{aid} was made as an object. Rigging is for standing characters with two arms and two legs.")
+    stage("rig", "Blender: quad mesh, skeleton and animations")
     info("Blender: quad mesh, skeleton, skin, idle/walk/run (about a minute, longer on a slow processor) ...")
     rig = {"asset": aid, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "misa": MISA_VERSION, "fails": [], "warnings": [],
            "source_sha256": file_sha256(src)}
@@ -6843,6 +7014,7 @@ def rig_asset(settings, hw, aid, quiet=False):
     if not rig["fails"]:
         gexe = ensure_tool(settings, "godot", "to check the rig the way a game loads it")
         if gexe:
+            stage("rig_check", "Godot: rig check")
             info("Godot: rig check ...")
             g = rig["godot"] = godot_check(gexe, out, rigged=True)
             sk = g.get("skeleton") or {}
@@ -6990,9 +7162,11 @@ def send_to_godot(settings, aid, quiet=False):
     if not valid_asset_id(aid):
         err(f"'{clean_text(str(aid))[:60]}' is not an asset name (see menu 6 or assets/).")
         return None
-    why = godot_project_problem(settings.get("godot_project"))
+    project = RT.overrides.get("godot_project") or settings.get("godot_project")
+    why = godot_project_problem(project)
     if why:
-        err(f"Cannot send to Godot: {why}. Menu 6 -> Choose the Godot project folder (or --godot-project PATH).")
+        err(f"Cannot send to Godot: {why}. Menu 6 -> Choose the Godot project folder (or --godot-project PATH).",
+            code="no_project")
         return None
     src = os.path.join(PATHS.assets, aid, "exports", f"{aid}.glb")
     if not os.path.isfile(src):
@@ -7003,7 +7177,7 @@ def send_to_godot(settings, aid, quiet=False):
         fix = ("menu 6 -> Check an asset again (or --recheck " + aid + ")") if state != "fail" else \
               "fix it (assets/" + aid + "/qa.json lists why) or make it again"
         if RT.noninteractive:
-            err(f"Not sent: {aid} {why}. {fix[0].upper() + fix[1:]}.")
+            err(f"Not sent: {aid} {why}. {fix[0].upper() + fix[1:]}.", code="not_sent")
             return None
         warn(f"{aid}: {why}. Usually: {fix}.")
         if not yes(f"Send {aid} to the Godot project anyway?", False):
@@ -7013,25 +7187,32 @@ def send_to_godot(settings, aid, quiet=False):
         name, src = f"{aid}_rigged", rig_paths(aid)[0]
     elif rs[0] != "none":
         warn(f"{aid}: {rs[1]}; sending the model without a skeleton. To rig it again: --rig {aid} (or menu 6).")
-    proj = os.path.abspath(os.path.expanduser(settings.get("godot_project")))
+    proj = os.path.abspath(os.path.expanduser(project))
     sub = (settings.get("godot_folder") or "assets/misa").strip("/\\")
     dest_dir = os.path.abspath(os.path.join(proj, sub))
     if os.path.commonpath([dest_dir, proj]) != proj:
         err("The Godot folder must be inside the project.")
         return None
+    stage("send", "Copying the model into the Godot project")
     os.makedirs(dest_dir, exist_ok=True)
     dest = os.path.join(dest_dir, f"{name}.glb")
     if os.path.isfile(dest):
         if filecmp.cmp(src, dest, shallow=False):
             ok(f"Already in the project: res://{sub}/{name}.glb")
+            RT.sent = {"file": dest, "res_path": f"res://{sub}/{name}.glb"}
             return dest
         if not yes(f"res://{sub}/{name}.glb exists and is different. Replace it?", False):
             i = 2
             while os.path.exists(os.path.join(dest_dir, f"{name}_v{i}.glb")):
                 i += 1
             dest = os.path.join(dest_dir, f"{name}_v{i}.glb")
-    shutil.copy2(src, dest + ".tmp")
-    os.replace(dest + ".tmp", dest)
+    try:
+        shutil.copy2(src, dest + ".tmp")
+        os.replace(dest + ".tmp", dest)
+    except BaseException:                               # cancelled or a full disk: nothing half-copied stays in the game
+        with contextlib.suppress(OSError):
+            os.remove(dest + ".tmp")
+        raise
     rel = os.path.relpath(dest, proj).replace(os.sep, "/")
     if name != aid and not os.path.exists(dest + ".import"):     # never over import settings that are already there
         with open(dest + ".import", "w", encoding="utf-8") as f:
@@ -7039,6 +7220,7 @@ def send_to_godot(settings, aid, quiet=False):
     ok(f"Sent to Godot: res://{rel} (Godot imports it when the editor next has focus).")
     if name != aid:
         print("    Drag it into a scene; its AnimationPlayer has idle, walk and run.")
+    RT.sent = {"file": dest, "res_path": "res://" + rel}
     return dest
 
 
@@ -9438,6 +9620,9 @@ Command line
   ./misa.sh --recheck ASSET          run Blender, the Godot import check and QA again on an asset
   ./misa.sh --rig ASSET              a standing character -> exports/ASSET_rigged.glb: quad mesh, skeleton with Godot's
                                      humanoid bones, idle/walk/run (new characters get this by themselves)
+  ./misa.sh --cancel                 stop the 3D job that runs in this folder (from another window or program)
+  ... --jsonl                        for other programs: any 3D command above with one JSON object per line as its output
+                                     (progress, messages, and the result last); docs/ADDON.md
   ./misa.sh --install-tools          download (or update) Misa's own Blender and Godot
   ./misa.sh --generate "prompt" [--seed N] [--count N] [--steps N] [--size WxH] [--neg "..."] [--model FILE]
   ./misa.sh --generate "prompt" --init picture.png [--denoise 0.6]   change a picture (0.1 = a little, 1 = all)
@@ -9999,11 +10184,69 @@ def acquire_instance_lock():
     return True
 
 
+def note_job(**facts):
+    """Say in the lock file who holds it (pid, whether --cancel may end it, the Blender or Godot that runs now)."""
+    if RT.lock is None or IS_WIN:
+        return
+    RT.job.update(facts)
+    with contextlib.suppress(OSError, ValueError):
+        RT.lock.seek(0)
+        RT.lock.truncate()
+        RT.lock.write(json.dumps(RT.job))
+        RT.lock.flush()
+
+
+def read_job():
+    try:
+        job = json.loads(read_small(os.path.join(PATHS.conf, "misa.lock")) or "{}")
+        return job if isinstance(job, dict) else {}
+    except ValueError:
+        return {}
+
+
+def cancel_job(pid=None):
+    """--cancel [PID]: end the 3D job that runs in this folder and wait until it has cleaned up. Also clears up after a
+    job that was killed hard and could not do it itself. Returns the exit code: 0 = nothing runs any more."""
+    if not acquire_instance_lock():
+        job = {}
+        for _ in range(10):                      # a job that starts right now has not said who it is yet
+            job = read_job()
+            if job.get("pid") and any(os.path.basename(a) == "misa.py" for a in _cmdline(job["pid"]) or []):
+                break
+            job = {}
+            time.sleep(0.2)
+        if job and pid and job["pid"] != pid:
+            info("That job is over already. Another one is running; it was not touched.")
+            return 0
+        if job.get("job") != "3d":
+            err("Misa is open in another window and is not making a 3D model there; nothing was stopped.", code="busy")
+            return 3
+        info("Cancelling the running job ...")
+        with contextlib.suppress(OSError):
+            os.kill(job["pid"], signal.SIGTERM)
+        end = time.time() + 45
+        while not acquire_instance_lock():
+            if time.time() > end:
+                err("The job did not stop within 45 s.", code="cancel_failed")
+                return 1
+            time.sleep(0.2)
+        ok("Cancelled.")
+    tool = read_job().get("tool")
+    if tool and any(a.startswith(PATHS.data) for a in _cmdline(tool) or []):       # Misa's Blender or Godot, still busy
+        kill_group(tool)
+    drop_unfinished(read_job().get("asset"))
+    if own_server_alive() and not (load_state().get("server") or {}).get("keep"):
+        stop_server(load_settings(), quiet=True)
+        ok("Stopped the ComfyUI an earlier job left behind.")
+    return 0
+
+
+COMMANDS_3D = frozenset({"--make3d", "--prompt3d", "--send", "--recheck", "--rig", "--install-tools", "--godot-project"})
 FLAGS_WITH_VALUE = ("--generate", "--workflow", "--seed", "--count", "--steps", "--size", "--neg", "--model", "--out",
                     "--selftest", "--rollback", "--init", "--denoise", "--make3d", "--prompt3d", "--name", "--res", "--engine3d", "--kind",
-                    "--faces", "--texture-size", "--size-m", "--send", "--godot-project", "--recheck", "--rig")
+                    "--faces", "--texture-size", "--size-m", "--send", "--godot-project", "--recheck", "--rig", "--cancel")
 KNOWN_FLAGS = FLAGS_WITH_VALUE + ("--help", "-h", "--version", "--picture-prompt", "--report", "--status", "--scan", "--yes", "-y", "--json", "--upscale",
-                                  "--update", "--gpu-check", "--uninstall", "--no-texture", "--no-rig", "--install-tools")
+                                  "--update", "--gpu-check", "--uninstall", "--no-texture", "--no-rig", "--install-tools", "--jsonl")
 
 
 def parse_cli(args):
@@ -10020,7 +10263,7 @@ def parse_cli(args):
                 if i + 1 < len(args) and args[i + 1] not in KNOWN_FLAGS:
                     values[a] = args[i + 1]
                     i += 1
-                elif a not in ("--rollback", "--selftest", "--workflow", "--send"):
+                elif a not in ("--rollback", "--selftest", "--workflow", "--send", "--cancel"):
                     raise ValueError(f"{a} needs a value")
         else:
             pos.append(a)
@@ -10133,21 +10376,26 @@ def cli_generate(settings, hw, cli):
 
 
 def cli_3d(settings, hw, cli):
-    """--make3d / --prompt3d / --send / --recheck / --install-tools / --godot-project from the command line."""
+    """--make3d / --prompt3d / --send / --recheck / --install-tools / --godot-project from the command line.
+    Exit code 0 = done, 1 = could not do it, 2 = wrong command line, 4 = a model was made but failed its check."""
     v, fl = cli["values"], cli["flags"]
+    ov = {}
     if "--godot-project" in v:
         why = godot_project_problem(v["--godot-project"])
         if why:
-            err(why)
+            err(why, code="no_project")
             return 2
-        settings["godot_project"] = os.path.abspath(os.path.expanduser(v["--godot-project"]))
-        save_settings(settings)
-        ok(f"Godot project: {settings['godot_project']}")
+        project = os.path.abspath(os.path.expanduser(v["--godot-project"]))
+        if RT.events:                            # another program's project is for this run only, not the owner's choice
+            ov["godot_project"] = project
+        else:
+            settings["godot_project"] = project
+            save_settings(settings)
+        ok(f"Godot project: {project}")
     if "--install-tools" in fl:
         good = bool(install_tool(settings, "blender")) & bool(install_tool(settings, "godot"))
         if not fl & {"--make3d", "--prompt3d", "--send", "--recheck", "--rig"}:
             return 0 if good else 1
-    ov = {}
     try:
         if "--engine3d" in v:
             if v["--engine3d"] not in SETTING_CHOICES["engine_3d"][1:]:
@@ -10192,13 +10440,15 @@ def cli_3d(settings, hw, cli):
             if not os.path.isfile(os.path.join(PATHS.assets, aid, "raw", f"{aid}_raw.glb")):
                 err(f"No asset {v['--recheck']} with a raw model in assets/.")
                 return 1
+            RT.asset = aid
             recheck_asset(settings, hw, aid)
-            return 0 if qa_state(aid)[0] == "ok" else 1
+            return 0 if qa_state(aid)[0] == "ok" else QA_EXIT
         if "--rig" in v:
             aid = v["--rig"] if valid_asset_id(v["--rig"]) else asset_slug(v["--rig"])
             if not os.path.isfile(os.path.join(PATHS.assets, aid, "exports", f"{aid}.glb")):
                 err(f"No asset {v['--rig']} with a game file in assets/.")
                 return 1
+            RT.asset = aid
             rig_asset(settings, hw, aid)
             if rig_state(aid)[0] != "ok":
                 return 1
@@ -10206,7 +10456,7 @@ def cli_3d(settings, hw, cli):
             return 0 if "--send" not in fl or send_to_godot(settings, aid) else 1
         if fl & {"--make3d", "--prompt3d"}:
             if not engine_installed():
-                err("ComfyUI is not installed yet: start ./misa.sh once (or ./misa.sh --yes 7).")
+                err("ComfyUI is not installed yet: start ./misa.sh once (or ./misa.sh --yes 7).", code="not_installed")
                 return 1
             if "--make3d" in v:
                 aid = make_3d(settings, hw, v["--make3d"], name=v.get("--name"), seed=seed)
@@ -10218,9 +10468,10 @@ def cli_3d(settings, hw, cli):
             if not aid:
                 return 1
             print(os.path.join(PATHS.assets, aid, "exports", f"{aid}.glb"))
-            if "--send" in fl and not send_to_godot(settings, aid):
+            passed = qa_state(aid)[0] == "ok"
+            if "--send" in fl and not send_to_godot(settings, aid) and passed:
                 return 1
-            return 0 if qa_state(aid)[0] == "ok" else 1
+            return 0 if passed else QA_EXIT
         if "--send" in fl:
             if not v.get("--send"):
                 items = list_assets()
@@ -10228,6 +10479,7 @@ def cli_3d(settings, hw, cli):
                     err("No assets yet.")
                     return 1
                 v["--send"] = items[0][0]
+            RT.asset = v["--send"] if valid_asset_id(v["--send"]) else None
             return 0 if send_to_godot(settings, v["--send"]) else 1
         return 0
     finally:
@@ -10273,9 +10525,14 @@ def main():
     try:
         cli = parse_cli(args)
     except ValueError as e:
+        if RT.events:
+            RT.events.say("error", str(e), "usage")
         print(f"{e}\nUse --help to see what Misa understands.")
         sys.exit(2)
     fl, vals = cli["flags"], cli["values"]
+    if RT.events and not fl & (COMMANDS_3D | {"--cancel"}):
+        err("--jsonl works with the 3D commands: " + ", ".join(sorted(COMMANDS_3D | {"--cancel"})) + ".", code="usage")
+        sys.exit(2)
     if "--version" in fl:
         print(f"Misa {MISA_VERSION}")
         return
@@ -10293,9 +10550,8 @@ def main():
         RT.json_out, sys.stdout = sys.stdout, sys.stderr
     read_only = bool(fl & {"--status", "--report", "--scan"})
     RT.read_only = read_only
-    RT.noninteractive = bool(fl & {"--yes", "-y", "--status", "--report", "--scan", "--json", "--generate", "--workflow",
-                                   "--update", "--selftest", "--gpu-check", "--make3d", "--prompt3d", "--send", "--recheck", "--rig",
-                                   "--install-tools", "--godot-project"})
+    RT.noninteractive = bool(fl & ({"--yes", "-y", "--status", "--report", "--scan", "--json", "--generate", "--workflow",
+                                   "--update", "--selftest", "--gpu-check", "--cancel"} | COMMANDS_3D))
     if not read_only:
         ensure_dirs()
     settings = load_settings()
@@ -10304,15 +10560,24 @@ def main():
             print("Misa is open in another window; close it first.")
             sys.exit(3)
         sys.exit(0 if act_uninstall(settings, confirmed=bool(fl & {"--yes", "-y"})) else 1)
+    if "--cancel" in fl:
+        n = vals.get("--cancel")
+        if n is not None and not is_uint(n):
+            err("--cancel takes the pid from the job's start event, or nothing.", code="usage")
+            sys.exit(2)
+        sys.exit(cancel_job(int(n) if n else None))
     if "--rollback" in fl:
         n = vals.get("--rollback", "1")
         act_rollback_misa(pick=int(n) if is_uint(n) else 1)
         return
     if not read_only and not acquire_instance_lock():
+        if RT.events:
+            RT.events.say("error", "Misa is already open for this folder (another window or a running job).", "busy")
         print("Misa is already open for this folder (another window or a running job).\n"
               "Close it first, or use --status / --report, which can run alongside it.")
         sys.exit(3)
     install_exit_hooks()
+    note_job(pid=os.getpid(), job="3d" if fl & COMMANDS_3D else "")
     hw = scan_hardware(quiet=read_only or RT.noninteractive)
     if "--status" in fl:
         if "--json" in fl:
@@ -10347,11 +10612,11 @@ def main():
     if "--selftest" in fl:
         passed = act_selftest(settings, hw, vals.get("--selftest") or "quick", confirmed=True)
         sys.exit(0 if passed in (True, None) else 1)
-    if fl & {"--make3d", "--prompt3d", "--send", "--recheck", "--rig", "--install-tools", "--godot-project"}:
+    if fl & COMMANDS_3D:
         sys.exit(cli_3d(settings, hw, cli))     # the exit hook stops Misa's ComfyUI unless it runs for others (menu 3)
     if fl & {"--generate", "--workflow"}:
         if not engine_installed():
-            err("ComfyUI is not installed yet: start ./misa.sh once (or ./misa.sh --yes 7).")
+            err("ComfyUI is not installed yet: start ./misa.sh once (or ./misa.sh --yes 7).", code="not_installed")
             sys.exit(1)
         sys.exit(cli_generate(settings, hw, cli))
     direct = next((a for a in cli["positional"] if is_uint(a)), None)
@@ -10373,17 +10638,88 @@ def main():
 
 
 CRASH_EXIT = 70     # an unexpected error (a bug); misa.sh offers --rollback only for this
+QA_EXIT = 4         # a model was made, but it failed its check
+CANCELLED = (129, 130, 143)     # ended by a closed terminal, Ctrl+C, or a termination signal (--cancel)
+
+
+def job_result(code):
+    """The facts of the last --jsonl line: what this run made, where it is, and what went wrong."""
+    status = {0: "done", 2: "usage", 3: "busy", QA_EXIT: "quality_failed", CRASH_EXIT: "crashed"}.get(
+        code, "cancelled" if code in CANCELLED else "failed")
+    out = {"ok": code == 0, "status": status, "exit_code": code, "asset": RT.asset, "asset_dir": None, "glb": None,
+           "rigged_glb": None, "previews": [], "qa": None, "rig": None, "godot": RT.sent, "error": None}
+    if RT.asset:
+        adir = os.path.join(PATHS.assets, RT.asset)
+        glb = os.path.join(adir, "exports", f"{RT.asset}.glb")
+        brief = {n: load_json(os.path.join(adir, n + ".json"), {}) for n in ("qa", "rig")}
+        out.update({"asset_dir": adir, "glb": glb if os.path.isfile(glb) else None,
+                    "rigged_glb": rig_paths(RT.asset)[0] if rig_state(RT.asset)[0] == "ok" else None,
+                    "previews": sorted(glob.glob(os.path.join(glob.escape(adir), "previews", "*.png"))),
+                    **{n: {k: q.get(k) for k in ("verdict", "fails", "warnings")} if q else None for n, q in brief.items()}})
+    if code:
+        e = dict(RT.events.errors[-1]) if RT.events.errors else {"code": "failed", "message": "Misa stopped.", "help": ""}
+        if status == "cancelled":
+            e = {"code": "cancelled", "message": "Cancelled.",
+                 "help": f"The model is there but not checked: --recheck {RT.asset} finishes it." if RT.asset and qa_state(RT.asset)[0] != "ok" else ""}
+        elif status == "quality_failed":
+            e = {"code": "quality_failed", "message": "The model was made but failed its check: "
+                 + "; ".join((out["qa"] or {}).get("fails") or ["see qa.json"]), "help": ""}
+        elif status in ("usage", "busy") and e["code"] == "failed":
+            e["code"] = status
+        e["help"] = "\n".join(ln.strip() for ln in clean_text(e["help"]).splitlines() if ln.strip())
+        out["error"] = e
+    return out
+
+
+def end_events(code):
+    """The end of a --jsonl run: ComfyUI is stopped first, so that the graphics card is free when the result arrives."""
+    if not IS_WIN:
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(sig, signal.SIG_IGN)
+    if RT.server_proc is not None:
+        stage("finish", "Stopping ComfyUI")
+        _stop_own_server_at_exit()
+    try:
+        result = job_result(code)
+    except Exception as e:  # noqa: BLE001 - the last line must come whatever happens
+        dbg("job_result", e)
+        result = {"ok": False, "status": "crashed", "exit_code": code,
+                  "error": {"code": "crash", "message": f"{type(e).__name__}: {e}", "help": ""}}
+    RT.events.finish(**result)
+
+
+def run():
+    """main() and its exit code. With --jsonl the last line on standard output is always the result."""
+    if "--jsonl" in sys.argv[1:]:
+        for stream in (sys.stdout, sys.stderr):
+            with contextlib.suppress(AttributeError, ValueError, OSError):
+                stream.reconfigure(errors="replace")
+        install_signal_handlers()
+        RT.events = Events(sys.stdout.fileno(), sys.stderr)
+        sys.stdout, sys.stderr = RT.events.out, RT.events.log
+        RT.events.emit("start", api=EVENTS_API, misa=MISA_VERSION, pid=os.getpid())
+    code = 0
+    try:
+        main()
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else int(e.code is not None)
+    except KeyboardInterrupt:
+        print()
+        code = 130
+    except Exception as e:   # noqa: BLE001 - last resort: say what happened and where the details are
+        import traceback
+        code = CRASH_EXIT
+        traceback.print_exc()
+        dbg("crash", e)
+        print(f"\nMisa {MISA_VERSION} hit an unexpected error (a bug). The details are above and in "
+              "logs/misa-debug.log; please send them.", file=sys.stderr)
+        if RT.events:
+            RT.events.say("error", f"Misa hit an unexpected error (a bug): {type(e).__name__}: {e}", "crash")
+            RT.events.errors[-1]["help"] = "The details are in logs/misa-debug.log in the Misa folder."
+    if RT.events:
+        end_events(code)
+    sys.exit(code)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print()
-    except Exception:   # noqa: BLE001 - last resort: say what happened and where the details are
-        import traceback
-        traceback.print_exc()
-        dbg("crash", sys.exc_info()[1])
-        print(f"\nMisa {MISA_VERSION} hit an unexpected error (a bug). The details are above and in "
-              "logs/misa-debug.log; please send them.", file=sys.stderr)
-        sys.exit(CRASH_EXIT)
+    run()
