@@ -11,7 +11,7 @@ Misa is the sister of [Airi](https://github.com/yusukekuny-spec/Airi), [Nana](ht
 and [Aria](https://github.com/yusukekuny-spec/Aria): one file, standard-library Python, a numbered menu, a planner, Tune,
 self-updates with rollback. It started as a copy of Aria 1.1.0, whose ComfyUI engine it shares.
 
-Version **0.1.3.** Target: Linux with an AMD Radeon (ROCm), reference PC RX 7900 XTX 24 GB; NVIDIA and CPU-only
+Version **0.1.4.** Target: Linux with an AMD Radeon (ROCm), reference PC RX 7900 XTX 24 GB; NVIDIA and CPU-only
 second. Godot 4.8 or newer. Windows and macOS are not goals for now.
 
 ## What it does
@@ -27,7 +27,9 @@ Give Misa a picture of one object (menu 1, or `./misa.sh --make3d chest.png`). I
    metres, origin at the bottom centre, Y-up for Godot), renders front/right/back/three-quarter previews and saves a
    `.blend`,
 4. imports the game file into a scratch project with Misa's own **Godot** (headless) and loads it the way a game does,
-5. writes `qa.json` with the verdict **pass**, **pass with notes** or **fail**, and copies the GLB into your Godot
+5. gives a **standing character** a skeleton: a second game file, `<id>_rigged.glb`, with a clean quad mesh, Godot's
+   humanoid bones, skin weights and idle, walk and run clips (also for older assets: `--rig ASSET`, or menu 6),
+6. writes `qa.json` with the verdict **pass**, **pass with notes** or **fail**, and copies the GLB into your Godot
    project when you want (`res://assets/misa/<id>.glb`, never overwriting a different file without asking).
 
 On a 24 GB card Misa starts at TRELLIS.2's highest template resolution (1536) with 2048 px textures; on smaller cards
@@ -44,7 +46,8 @@ assets/wooden_chest_001/
   raw/                 TRELLIS.2's untouched GLB
   work/                the .blend, Blender's report and log
   previews/            4 PNG renders
-  exports/             wooden_chest_001.glb  <- the game file
+  exports/             wooden_chest_001.glb  <- the game file (characters: also <id>_rigged.glb)
+  rig.json             characters: the rig's own verdict, bones, clips, notes
   qa.json              verdict, triangles, size in metres, textures, what Godot saw
 ```
 
@@ -56,7 +59,7 @@ assets/wooden_chest_001/
 | 3 | **Server**: ComfyUI in the background as an API (`http://127.0.0.1:8188`) |
 | 4 | **Pictures**: prompt to 3D (makes reference pictures, you pick one, then 3D), make pictures, run saved workflows |
 | 5 | **Models**: the TRELLIS.2 3D set and picture models: pick, check, download (SHA256-checked) |
-| 6 | **Godot and Blender**: send an asset to your Godot project, choose the project, open it in Godot, check an asset again, install/update or go back |
+| 6 | **Godot and Blender**: send an asset to your Godot project, choose the project, open it in Godot, check an asset again, install/update or go back, rig a character |
 | 7 | **Update**: ComfyUI (tested, rolled back if it fails), PyTorch, custom nodes, Misa itself |
 | 8 | **Manual Settings**: 3D resolution, triangle budget, textures, size in metres, Godot project ... and every engine option; custom nodes |
 | 9 | **Help**, and P = the prompt for image AIs (3D-ready pictures, also `--picture-prompt` and `docs/PICTURE-PROMPT.md`) |
@@ -70,6 +73,7 @@ Command line:
                    [--texture-size 512|1024|2048|4096] [--no-texture] [--size-m METRES] [--send] [--godot-project PATH]
 ./misa.sh --prompt3d "a wooden treasure chest" [--count N] [...same options]   (needs a picture model)
 ./misa.sh --send [ASSET] [--godot-project PATH]     ./misa.sh --recheck ASSET     ./misa.sh --install-tools
+./misa.sh --rig ASSET [--send]                      (new characters are rigged by themselves; --no-rig skips it)
 ```
 `--make3d` prints the path of the game GLB and exits 0 when QA did not fail.
 

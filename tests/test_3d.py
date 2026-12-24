@@ -843,11 +843,14 @@ class Flow3D(unittest.TestCase):
                          ("character", 60000, "height", 1.8))
         self.assertEqual(self.last_graph()["30"]["inputs"]["resolution"], 1024)
         self.assertNotIn("kind_3d", self.read_settings())                  # nothing saved: per asset only
+        self.assertIn("Rig PASS", out)                                     # characters get their skeleton by themselves
+        self.assertTrue(os.path.isfile(os.path.join(self.root, "assets", "knight_001", "exports", "knight_001_rigged.glb")))
         crate = os.path.join(self.tmp, "Crate.png")
         draw(crate, "crate")
         rc, out = self.misa("--make3d", crate, "--res", "1024")
         self.assertEqual(rc, 0, out)
         self.assertNotIn("Character settings", out)
+        self.assertNotIn("Rig ", out)
         with open(os.path.join(self.root, "assets", "crate_001", "spec.json")) as f:
             spec = json.load(f)
         self.assertEqual((spec["kind"], spec["triangle_budget"]), ("object", 20000))
@@ -859,8 +862,9 @@ class Flow3D(unittest.TestCase):
         self.assertNotIn("Real-ESRGAN", out)                                # no upscaler: nothing to do
         L.write_st(os.path.join(self.root, "models", "upscale_models", "RealESRGAN_x4plus.safetensors"),
                    {"model.0.weight": ("F32", [64, 3, 3, 3])})
-        rc, out = self.misa("--make3d", hero)
+        rc, out = self.misa("--make3d", hero, "--no-rig")
         self.assertEqual(rc, 0, out)
+        self.assertNotIn("Rig ", out)
         self.assertIn("Real-ESRGAN draws it 4x larger", out)                # a 520 px knight: upscaled first
         g = self.last_graph()
         self.assertEqual((g["4"]["inputs"]["images"], g["45"]["inputs"]["model_name"]),

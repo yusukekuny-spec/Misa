@@ -20,6 +20,22 @@ job = json.load(open(argv[argv.index("--") + 1]))
 if mode.get("crash"):
     print("Segmentation fault (core dumped)")
     sys.exit(139)
+if "misa_rig" in argv[argv.index("--python") + 1]:            # the rig step: {"rig_error": "text"}, {"rig_warn": "text"}, {"rig_bones": [...]}
+    rep = {"ok": not mode.get("rig_error"), "finished": True, "errors": [mode["rig_error"]] if mode.get("rig_error") else [],
+           "warnings": [mode["rig_warn"]] if mode.get("rig_warn") else [], "skin": {"bones": 22}, "triangles": 12,
+           "quads": {"faces": 6, "triangles": 12, "quad_share": 1.0}}
+    if rep["ok"]:
+        side = ("Shoulder", "UpperArm", "LowerArm", "Hand", "UpperLeg", "LowerLeg", "Foot", "Toes")
+        glb_tools.make_glb(job["output"], size=(1.0, 1.8, 0.4), bones=mode.get("rig_bones") or
+                           ["Hips", "Spine", "Chest", "UpperChest", "Neck", "Head"] + [s + b for s in ("Left", "Right") for b in side])
+        if job.get("previews_dir"):
+            with open(os.path.join(job["previews_dir"], f"{job['name']}_rig_walk.png"), "wb") as f:
+                f.write(glb_tools.png_bytes())
+        with open(job["blend"], "wb") as f:
+            f.write(b"BLENDER-v500 fake rig")
+    with open(job["report"], "w") as f:
+        json.dump(rep, f)
+    sys.exit(0 if rep["ok"] else 1)
 rep = {"ok": True, "errors": [], "warnings": [], "steps": ["import", "join", "clean", "decimate", "scale", "export"],
        "blender": mode.get("version", "5.3.1"), "render_device": "CPU"}
 if mode.get("error"):

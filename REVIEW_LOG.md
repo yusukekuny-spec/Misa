@@ -168,3 +168,19 @@ remesh 1024; crate -> object, 20,000, 768; `--kind object --faces 25000` wins); 
 Proof: `test_character.Upscale` (rule, graph wiring, no node without background removal); the real-process flow
 (no upscaler: nothing; with it: nodes 45/46 feed the crop, spec records it); full suite 275 pass;
 `tests/real/validate_graphs.py` with `3d-pixal3d-512-upscaled` against the real ComfyUI: bad 0.
+
+## Round 11 (2026-12-23, owner chose "Game characters": rigging and a clean quad mesh first)
+1. `RIG_SCRIPT` + `rig_asset`: quad mesh (QuadriFlow, best of 6 measured attempts), textures baked over, joints from the
+   shape, Godot humanoid bones, heat weights, idle/walk/run; `rig.json`/`rig_state` fail closed; menu 6, `--rig`,
+   `--no-rig`, setting `rig_3d`; `send_to_godot` sends the passed rig with its BoneMap `.import`.
+2. **Found on the way, older bug:** `do_clean` split the mesh at UV seams and took small UV patches for floaters. On
+   three test bodies the 0.1.3 script removed 574-1,203 patches from one closed body (holes; QA still said pass).
+   Pieces are now joined by position: 1 part, 0 removed.
+3. Found by the real runs and fixed: QuadriFlow refusing edges under 0.1 mm; pinched limbs; a sword moving the pivot
+   44 cm off the feet; skin jumping on flat sides (decimated heat mesh); triangles opening at UV seams.
+Proof: `python3 tests/run_tests.py misa.py` all pass (test_rig.py 7 new). `tests/real/run_rig.py` with real Blender 5.3.1 + Godot 4.8:
+RIG CHECK PASS for figures t/sword and ten parametric human bodies (T, A, arms down, sword, long hair, robe, child,
+heavy, tall), then robe, child and the figures a, t and down again on the final code or after the seam fix. Joints on the
+measured figures at most 4.4 cm off; Godot: 22 bones, none missing, 3 looping clips, no lost tracks, bone map applied.
+Robe: no quads (all attempts lost parts), rigged as triangles, hem looks rough when running.
+Not verified: a real Pixal3D/TRELLIS.2 character (none available here), and how it looks in the Godot editor.

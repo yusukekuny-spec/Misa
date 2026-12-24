@@ -26,6 +26,16 @@
      clean-up + preview render and Godot's import of the result, saved to one log file.
 5. It ends in menu 1, Picture to 3D. From then on everything works offline.
 
+## Making a character you can animate
+- Best picture: standing, facing you, arms 30-45 degrees away from the body, legs a little apart (the prompt in
+  `docs/PICTURE-PROMPT.md` asks for this). Arms pressed against the body cannot be separated afterwards.
+- Look at `previews/<id>_rig_walk.png` and `_rig_run.png`: that is the skin in motion.
+- In Godot: drag `<id>_rigged.glb` into a scene; its AnimationPlayer has `idle`, `walk` and `run` (they run on the
+  spot; your script moves the character). Animations made for another humanoid work too: import them with Godot's
+  humanoid bone map and add them as an AnimationLibrary.
+- What it does not do: finger bones, face bones, tails, wings, animals, cloth that swings. A robe or long skirt moves
+  as one piece with small steps. A weapon in the hand is part of the hand.
+
 ## Making your first asset
 - **The picture:** one object, all of it in view, on a plain background, nothing cut off at the edges; a three-quarter
   view shows the most. A PNG with a transparent background is perfect (switch *3D: remove the background* off to use
@@ -114,6 +124,16 @@ PC, Misa offers to tune again.
   The new version must pass its own tests first; `./misa.sh --rollback` brings the previous one back.
 
 # Changelog
+
+## New in 0.1.4
+- Characters are rigged: next to the plain model Misa writes `exports/<id>_rigged.glb` with a clean quad mesh, a
+  22-bone skeleton that uses Godot's humanoid bone names, skin weights, and looping idle, walk and run clips. The
+  editable file (quads and skeleton) is `work/<id>_rigged.blend`. New characters get it by themselves; for an older
+  one use menu 6 -> Rig a character, or `./misa.sh --rig ASSET`. `--no-rig`, or *3D: rig characters* = off in Manual
+  Settings (advanced), skips it. Nothing new to download.
+- Sending a rigged character to Godot sets up Godot's humanoid bone map, so characters can share animations.
+- Fixed: the Blender clean-up could take small texture patches for loose bits and cut tiny holes into a model.
+  *Check an asset again* (menu 6) repairs an asset made before.
 
 ## New in 0.1.3
 - Small pictures get sharper models: when the subject is under 900 px tall, Misa first draws it 4x larger with

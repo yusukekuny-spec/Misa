@@ -21,7 +21,7 @@ It is Airi's design with ComfyUI as the engine; where the two match, the same ru
 | Workflows | `build_graph` (API-format graph per family), `graph_problems`, `load_user_workflow`, `fill_workflow` |
 | PNG | `png_read`/`png_write` (stdlib), `image_is_blank`, `psnr` |
 | Generating | `prepare_model`, `generate_once` (self-adjusts once per failure kind, remembers fixes), `memory_fallback` |
-| 3D layer (before "Menu actions") | `ROLES_3D`/`info_3d`/`scan_3d`/`models_3d` (TRELLIS.2 set by header keys), `compute_plan3d` (pure), `build_graph3d` (mirrors ComfyUI's `3d_pixal3d_trellis2_image_to_model` template, TRELLIS.2 branch; node ids 1-41), `memory_fallback3d`, `ready_3d`, `make_3d` (retry loop: memory ladder, hipBLASLt off, INT8 -> bf16; `remember_fix(scope="3d")`), `glb_info` (stdlib GLB reader), Blender/Godot install (`latest_blender`, `latest_godot`, `install_tool`, `rollback_tool`, `tool_env`), `BLENDER_SCRIPT` / `GODOT_CHECK_SCRIPT` (embedded, written to `data/`), `run_blender`, `godot_check`, `finish_asset` (QA verdict), `send_to_godot`, `prompt_to_3d`, `act_make3d`/`act_pictures`/`act_godot` |
+| 3D layer (before "Menu actions") | `ROLES_3D`/`info_3d`/`scan_3d`/`models_3d` (TRELLIS.2 set by header keys), `compute_plan3d` (pure), `build_graph3d` (mirrors ComfyUI's `3d_pixal3d_trellis2_image_to_model` template, TRELLIS.2 branch; node ids 1-41), `memory_fallback3d`, `ready_3d`, `make_3d` (retry loop: memory ladder, hipBLASLt off, INT8 -> bf16; `remember_fix(scope="3d")`), `glb_info` (stdlib GLB reader), Blender/Godot install (`latest_blender`, `latest_godot`, `install_tool`, `rollback_tool`, `tool_env`), `BLENDER_SCRIPT` / `RIG_SCRIPT` / `GODOT_CHECK_SCRIPT` (embedded, written to `data/`), `run_blender`, `godot_check`, `finish_asset` (QA verdict), `rig_asset`/`rig_state` (characters), `send_to_godot`, `prompt_to_3d`, `act_make3d`/`act_pictures`/`act_godot` |
 | Menu actions | generate, GUI, server, workflows, models (+ starter downloads, `download_starter`), custom nodes |
 | Updates | `update_engine` (test, speed check, rollback), `update_misa` (git origin, `gate_candidate`), versions/rollback, `check_updates_background` |
 | Tune | `tune_candidates`, `tune_measure`, `act_tune` |
@@ -70,6 +70,8 @@ It is Airi's design with ComfyUI as the engine; where the two match, the same ru
   hipBLASLt off, INT8 -> bf16, broken GLB not sent, missing models, prompt to 3D, turnaround sheets (first figure,
   and Pixal3D multi-view), Pixal3D roles/graph/INT8 fallback. `Figures` runs FIGURES_SCRIPT with this Python's
   Pillow (skipped without it); flows that need it put a `.pth` to it into the fake venv.
+- `test_rig.py`: the rig script's bones match the Godot bone map, `rig_state` fails closed (changed file, changed model,
+  missing result), what is sent and its `.import`, a failed rig leaves the model alone, `--rig`.
 - `test_character.py`: FIGURES_SCRIPT's shape check on drawn pictures (characters with legs and in a robe, on white
   and transparent; crate, sword, bottle, tree are not), the preset filling only default values, remesh 1024 only at
   resolution 1024+, the upscale rule and its graph (nodes 45/46 feed the cut-out and crop); the real-process flow is `test_3d.Flow3D.test_a_standing_character_gets_the_character_settings`.
@@ -101,7 +103,11 @@ Unit tests and fakes hide real bugs. After a change to the engine, server, API o
    normal + AO bake, texture, SaveGLB) for real on the CPU from a dense test mesh (`misa_test_mesh.py`, copied into
    `custom_nodes/` for the run and removed after), then `finish_asset` with the real Blender and Godot. Takes about
    3 minutes; must print `QA PASS`. This proves the combo values the validator cannot.
-6. Blender/Godot downloads: `install_tool` in a scratch folder (see WORKLOG 0.1.0 for the exact call) downloads the
+6. After changes to `RIG_SCRIPT`: `BLENDER=<blender> GODOT=<godot> python3 tests/real/run_rig.py misa.py <scratch dir>`
+   makes figures in four poses with known joints, rigs them through `rig_asset`, and measures joints, maps and skin
+   stretch; must end with `RIG CHECK PASS` (about a minute per pose on 4 cores). Give it `.glb` files to try others, and
+   look at `previews/*_rig_*.png`.
+7. Blender/Godot downloads: `install_tool` in a scratch folder (see WORKLOG 0.1.0 for the exact call) downloads the
    newest of each, checks the published sum, and proves the program starts.
 
 ## How to add things
