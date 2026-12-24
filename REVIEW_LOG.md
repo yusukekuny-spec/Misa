@@ -184,3 +184,14 @@ heavy, tall), then robe, child and the figures a, t and down again on the final 
 measured figures at most 4.4 cm off; Godot: 22 bones, none missing, 3 looping clips, no lost tracks, bone map applied.
 Robe: no quads (all attempts lost parts), rigged as triangles, hem looks rough when running.
 Not verified: a real Pixal3D/TRELLIS.2 character (none available here), and how it looks in the Godot editor.
+
+## Round 12 (2026-12-23, owner asked for scripts that automate the tests on the PC with the graphics card)
+1. `tests/pc/`: a kit (`make_kit.py`) with a resumable background run (`pc_test.py`) and the prompt for Claude Code there.
+   Covers what is unproven on the card: the update, the GPU check with Pixal3D, a Pixal3D character (single picture and
+   sheet) with its rig, 1024 against 1536, TRELLIS.2 on the same picture and seed. No change to `misa.py`.
+2. Found by rehearsing it and fixed: `zipfile` drops the program bit, so the new version's own tests failed; the list of
+   published versions was empty, which would have refused every update from the kit.
+Proof: `test_pc.py` (2), full suite pass. Rehearsals with the real 0.1.4 kit, real Blender 5.3.1 + Godot 4.8, the fake ComfyUI
+and a human figure as its model: a 0.1.0 ZIP folder and a 0.1.3 git copy, neither able to reach the origin, both reached
+0.1.4 with its full test suite passing; both rigs pass; stop in the middle of a model leaves nothing running.
+Not verified: the run on the real card (that is what it is for), and the model downloads (the files were there already).

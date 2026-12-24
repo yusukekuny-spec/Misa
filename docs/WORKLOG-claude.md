@@ -54,3 +54,4 @@
   Godot bone map on send; clean-up no longer drops UV patches as floaters. Checks: `tests/run_tests.py`,
   `tests/real/run_rig.py` (new) with real Blender 5.3.1 + Godot 4.8. The test bodies came from the `anny` package on
   PyPI (Apache 2.0), not kept in the repository; the four built-in figures are made by `tests/real/rig_figure.py`.
+- 2026-12-23: review round 12. PC test kit in `tests/pc/` (no version change). Checks: full suite; two rehearsals with real Blender + Godot.
