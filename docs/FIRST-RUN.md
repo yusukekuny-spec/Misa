@@ -125,6 +125,15 @@ PC, Misa offers to tune again.
 
 # Changelog
 
+## New in 0.1.5
+- Rigged characters can have fingers: when a hand's fingers stand apart, each gets its bones (Godot's names), and the
+  hands close a little in the idle, walk and run clips.
+- Arms that touch the body are cut free along the crease and move properly. The rig says so; look at the armpits in the
+  previews. An arm with no visible crease still needs a picture with the arms held away.
+- Robes and skirts get a clean quad mesh and swing smoothly, with no more rough hem.
+- Fixed: small dark spots in the baked textures, mostly between fingers.
+- For a character made before: `./misa.sh --rig ASSET`, or menu 6 -> Rig a character.
+
 ## New in 0.1.4
 - Characters are rigged: next to the plain model Misa writes `exports/<id>_rigged.glb` with a clean quad mesh, a
   22-bone skeleton that uses Godot's humanoid bone names, skin weights, and looping idle, walk and run clips. The

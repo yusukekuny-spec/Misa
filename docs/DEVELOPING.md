@@ -71,7 +71,7 @@ It is Airi's design with ComfyUI as the engine; where the two match, the same ru
   and Pixal3D multi-view), Pixal3D roles/graph/INT8 fallback. `Figures` runs FIGURES_SCRIPT with this Python's
   Pillow (skipped without it); flows that need it put a `.pth` to it into the fake venv.
 - `test_rig.py`: the rig script's bones match the Godot bone map, `rig_state` fails closed (changed file, changed model,
-  missing result), what is sent and its `.import`, a failed rig leaves the model alone, `--rig`.
+  missing result), what is sent and its `.import`, finger bones only where they exist, a failed rig leaves the model alone, `--rig`.
 - `test_character.py`: FIGURES_SCRIPT's shape check on drawn pictures (characters with legs and in a robe, on white
   and transparent; crate, sword, bottle, tree are not), the preset filling only default values, remesh 1024 only at
   resolution 1024+, the upscale rule and its graph (nodes 45/46 feed the cut-out and crop); the real-process flow is `test_3d.Flow3D.test_a_standing_character_gets_the_character_settings`.
@@ -104,7 +104,7 @@ Unit tests and fakes hide real bugs. After a change to the engine, server, API o
    `custom_nodes/` for the run and removed after), then `finish_asset` with the real Blender and Godot. Takes about
    3 minutes; must print `QA PASS`. This proves the combo values the validator cannot.
 6. After changes to `RIG_SCRIPT`: `BLENDER=<blender> GODOT=<godot> python3 tests/real/run_rig.py misa.py <scratch dir>`
-   makes figures in four poses with known joints, rigs them through `rig_asset`, and measures joints, maps and skin
+   makes figures in six poses (one with its arms grown to the body, one in a robe) with known joints, rigs them through `rig_asset`, and measures joints, maps and skin
    stretch; must end with `RIG CHECK PASS` (about a minute per pose on 4 cores). Give it `.glb` files to try others, and
    look at `previews/*_rig_*.png`.
 7. Blender/Godot downloads: `install_tool` in a scratch folder (see WORKLOG 0.1.0 for the exact call) downloads the

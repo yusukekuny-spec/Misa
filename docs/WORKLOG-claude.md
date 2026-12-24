@@ -14,6 +14,11 @@
   exactly like the owner's (backtracking into pydantic) before and resolved after; new real-pip test
   RocmMetadataAfterOneCard; `python3 tests/run_tests.py misa.py` all pass.
 
+## 0.1.5
+- 2026-12-24: review round 12. Rigging: quads and smooth cloth for robes and skirts, arms that touch the body are cut
+  free, finger bones (15 per hand, 12 with four fingers), cleaner baked maps. Checks: full suite passes; real Blender
+  5.3.1 + Godot 4.8 rig check passes for 22 test figures (details and what ran on which build: REVIEW_LOG round 12).
+
 ## 0.1.3
 - 2026-12-19: review round 10. Small subjects upscaled 4x (Real-ESRGAN) before 3D. Checks: full suite 275 pass;
   real ComfyUI graph check bad 0.

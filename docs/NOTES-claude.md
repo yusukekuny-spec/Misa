@@ -73,13 +73,23 @@
   -> heat weights -> clips. Looked at instead: **UniRig / SkinTokens** (VAST-AI, MIT; SkinTokens is the successor,
   1.13 + 0.49 GB, asks for an NVIDIA card with 14 GB, flash-attn and `cuda` autocast in the code). Its attention calls could be
   replaced by PyTorch's own, but its weights could not be downloaded here (Hugging Face's file host is blocked), so
-  nothing could be tested; it stays the next step for creatures and fingers. **AutoRemesher** (MIT) not tried:
+  nothing could be tested; it stays the next step for creatures. **AutoRemesher** (MIT) not tried:
   another program to download, QuadriFlow is already in Blender.
 - **QuadriFlow facts.** It refuses meshes with edges under 0.1 mm ("needs to be manifold"): run it at 100x size. It
   pinches fingers or arms shut in a good part of its runs, and the same seed can differ between runs, so: 6 attempts
   in separate Blenders (1.2 GB each, limited by free memory), scored by the distance from the model, first clean one wins.
 - **Heat weights need evenly spread points:** on a decimated solid, flat sides had no points in the middle and the skin
   jumped there. The solid is remeshed to height/180 instead.
+- **Arms that touch the body (0.1.5).** Two steps, because each alone failed on test bodies: `split_arms` follows the
+  thinnest line between trunk and arm down the slices (several angles), a rough cut that shows how the arm runs; then
+  `part_voxels` floods from both sides, thick places first, so the border falls exactly into the crease. The solid is
+  cut there (boolean) and remeshed finer than the gap: at height/300 the voxel remesher closed a gap of 1.8 voxels again.
+  Near the cut a 1.2 cm voxel can't tell arm from body, so the side of the sheet a point lies on decides (`nearest_voxels`).
+- **Hands are remeshed 1.7x bigger** (`grow_hands`, `to_real`): QuadriFlow's quads are one size, and on a robe they were
+  too coarse for fingers; that, not the robe, was why robes had no quads in 0.1.4.
+- **Fingers** (`find_fingers`): peaks of the distance from the wrist along the skin. Joint places use the proportions of a
+  hand (`FINGER_SHARES`, taken from the test bodies), since fused fingers show too little of their length.
+- **Cloth weights depend on the place only**, not on heat: no tear between the legs. A skirt counts from its hem up.
 - **Rig state is separate from QA** (`rig.json`, `rig_state`): tied to the SHA-256 of the rigged file AND of the plain
   model it came from. A failed rig never makes the asset fail.
 - **Godot import:** the `.import` written next to a sent rig holds the BoneMap and "fix silhouette" (T-pose rest);

@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.1.4"
+MISA_VERSION = "0.1.5"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -5471,6 +5471,8 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 from mathutils.bvhtree import BVHTree
+from mathutils.geometry import barycentric_transform
+from mathutils.kdtree import KDTree
 
 job = json.load(open(sys.argv[sys.argv.index("--") + 1], encoding="utf-8"))
 rep = {"blender": bpy.app.version_string, "errors": [], "warnings": [], "steps": {}}
@@ -5604,7 +5606,115 @@ def free_gb():
         return 4.0
 
 
-def make_quads(solid, src, height, tris):
+def ramp(a):
+    """0 to 1 without corners."""
+    a = np.clip(a, 0, 1)
+    return a * a * (3 - 2 * a)
+
+
+def kd_of(points):
+    kd = KDTree(len(points))
+    for i, p in enumerate(points):
+        kd.insert(Vector(p), i)
+    kd.balance()
+    return kd
+
+
+def nearest_voxels(body, P):
+    """The filled voxel nearest to each point: (n, 3) indices. The voxels taken out by a cut still count; and close to
+    a cut, where a voxel is too coarse to tell arm from body, the side of the cut that a point lies on decides."""
+    occ = np.argwhere(body.whole)
+    kd = kd_of(body.pos(occ))
+    vox = occ[[kd.find(Vector(p))[1] for p in P]]
+    for n, pts, out in body.sheets:
+        kd = kd_of(pts)
+        hit = [kd.find(Vector(p)) for p in P]
+        near = np.array([h[2] for h in hit]) < 2 * body.s
+        at = np.array([h[1] for h in hit])
+        arm = ((P - pts[at]) * out[at]).sum(1) < 0
+        is_arm = body.label[tuple(vox.T)] == n
+        for want in (True, False):
+            wrong = np.where(near & (arm == want) & (is_arm != want))[0]
+            side = np.argwhere(body.label == n if want else body.whole & (body.label != n))
+            if len(wrong) and len(side):
+                kd = kd_of(body.pos(side))
+                vox[wrong] = side[[kd.find(Vector(P[i]))[1] for i in wrong]]
+    return vox
+
+
+def edges_np(me):
+    e = np.empty(len(me.edges) * 2, dtype=np.int64)
+    me.edges.foreach_get("vertices", e)
+    return e.reshape(-1, 2)
+
+
+def hand_points(P, e, vox, side, J, marks):
+    """Which points of a mesh belong to a hand. A finger can be thinner than a voxel, and beside a leg or a robe its
+    points would count as that; so the hand spreads along the mesh, from the wrist outward."""
+    has = marks["arm"][(side, "hand")][tuple(vox.T)].copy()
+    axis = J[side + "HandEnd"] - J[side + "Hand"]
+    d = P - J[side + "Hand"]
+    free = (d @ (axis / np.linalg.norm(axis)) > 0.01 * marks["nz"]) & (np.linalg.norm(d, axis=1) < 0.17 * marks["nz"])
+    e, wide = e[free[e].all(1)], has.copy()
+    while True:
+        new = e[wide[e[:, 0]] != wide[e[:, 1]]]
+        if not len(new):
+            return wide
+        wide[new.ravel()] = True
+        if wide.sum() > 1.6 * has.sum() + 50:            # it ran into the body: they are one piece there
+            return has
+
+
+def grow_hands(P, e, body, J, marks, by=1.7):
+    """The same points with bigger hands. All quads of a mesh are one size, about 1 cm: too coarse for fingers, and on
+    a wide robe coarser still. So the remesher gets a model with big hands, and to_real takes its result back."""
+    out = P.copy()
+    vox = None
+    for side, _sd in SIDES:
+        if (side, "hand") not in marks["arm"] or marks["arm_m"][side] > 0.66 * marks["nz"]:
+            continue                                     # no hand found, or it holds something
+        if vox is None:
+            vox = nearest_voxels(body, P)
+        axis = J[side + "HandEnd"] - J[side + "Hand"]
+        d = P - J[side + "Hand"]
+        far = d @ (axis / np.linalg.norm(axis))
+        out += d * ((by - 1) * ramp(far / (0.035 * marks["nz"])) * hand_points(P, e, vox, side, J, marks))[:, None]
+    return out
+
+
+def to_real(me, grown, real, quads):
+    """Points of a quad mesh made on the model with big hands, taken back to the real one (through the solid's faces)."""
+    tris = np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])
+    tree = BVHTree.FromPolygons([Vector(p) for p in grown], tris.tolist())
+
+    def back(hit):
+        a, b, c = tris[hit[2]]
+        return np.array(barycentric_transform(hit[0], *(Vector(grown[k]) for k in (a, b, c)), *(Vector(real[k]) for k in (a, b, c))))
+    out = np.array([back(tree.find_nearest(v.co)) for v in me.vertices])
+    # a big hand can dip into the thigh or the robe beside it, and a point there lands on the wrong one: its edges are
+    # far too long. Of all places nearby, it belongs to the one next to its neighbours.
+    e = edges_np(me)
+    reach = float(np.ptp(real[:, 2])) * 0.03
+    for _i in range(4):
+        long = np.linalg.norm(out[e[:, 0]] - out[e[:, 1]], axis=1)
+        off = e[long > 4 * np.median(long)]
+        if not len(off):
+            break
+        wrong = np.bincount(off.ravel(), minlength=len(out)) * 2 >= np.bincount(e.ravel(), minlength=len(out))
+        wrong[off[~wrong[off].any(1)].ravel()] = True
+        around = {}
+        for a, b in e[wrong[e].any(1)]:
+            for p, q in ((int(a), int(b)), (int(b), int(a))):
+                if wrong[p] and not wrong[q]:
+                    around.setdefault(p, []).append(out[q])
+        for p, near in around.items():
+            goal = np.mean(near, axis=0)
+            spots = [back(h) for h in tree.find_nearest_range(me.vertices[p].co, reach)]
+            out[p] = min(spots, key=lambda c: np.linalg.norm(c - goal)) if spots else goal
+    return out
+
+
+def make_quads(solid, src, height, tris, body, J, marks):
     """QuadriFlow makes a good mesh most of the time, but now and then it pinches a finger or an arm shut. So several
     attempts run side by side, each is measured against the model, and the best one is kept (or none)."""
     tmp = tempfile.mkdtemp(prefix="quads-", dir=os.path.dirname(job["report"]))
@@ -5613,7 +5723,9 @@ def make_quads(solid, src, height, tris):
         f = np.array([tuple(p.vertices) if len(p.vertices) == 4 else tuple(p.vertices) + (-1,) for p in solid.data.polygons])
         if (f < 0).any():
             raise RuntimeError("the solid copy is not all quads")
-        np.savez(os.path.join(tmp, "solid.npz"), v=verts_np(solid.data), f=f)
+        real = verts_np(solid.data)
+        grown = grow_hands(real, edges_np(solid.data), body, J, marks)
+        np.savez(os.path.join(tmp, "solid.npz"), v=grown, f=f)
         faces = max(500, tris // 2)
         n = int(job.get("quad_tries", 6))
         waiting = [{"seed": i, "faces": int(faces * (1.0, 1.0, 1.1, 0.9, 1.0, 1.05)[i % 6])} for i in range(n)]
@@ -5640,6 +5752,9 @@ def make_quads(solid, src, height, tris):
                     continue
                 d = np.load(w["out"])
                 me = quad_mesh("try", d["v"], d["f"])
+                w["v"], w["f"] = to_real(me, grown, real, f), d["f"]
+                me.vertices.foreach_set("co", w["v"].ravel())
+                me.update()
                 tree = bvh_of(me)
                 off = np.array([tree.find_nearest(p)[3] for p in samples]) / height
                 me_n = len(me.polygons)
@@ -5655,8 +5770,7 @@ def make_quads(solid, src, height, tris):
         lost, worst = best["score"]
         if lost > 0.004 * len(samples) or worst > 0.035:
             raise RuntimeError(f"the best of {len(rep['quad_tries'])} quad meshes loses parts (up to {worst * height * 1000:.0f} mm off)")
-        d = np.load(best["out"])
-        me = quad_mesh(job["name"], d["v"], d["f"])
+        me = quad_mesh(job["name"], best["v"], best["f"])
     finally:
         for w in runs:
             if w["proc"].poll() is None:
@@ -5669,15 +5783,100 @@ def make_quads(solid, src, height, tris):
     # back onto the original surface, without the solid copy's small rounding
     m = ob.modifiers.new("fit", "SHRINKWRAP")
     m.target, m.wrap_method = src, "NEAREST_SURFACEPOINT"
+    before = verts_np(ob.data)
     bpy.ops.object.modifier_apply(modifier=m.name)
+    # where an arm was cut free the model has no surface to go back to
+    shape, inner = verts_np(ob.data), np.zeros(len(before), dtype=bool)
+    if marks["cuts"]:
+        sheet = np.concatenate(marks["cuts"])
+        kd = kd_of(sheet)
+        inner = np.array([kd.find(Vector(p))[2] < 0.008 * height for p in before])
+    shape[inner] = before[inner]
     ob.data.polygons.foreach_set("use_smooth", [True] * len(ob.data.polygons))
     quads = sum(1 for p in ob.data.polygons if len(p.vertices) == 4)
     rep["quads"] = {"faces": len(ob.data.polygons), "quad_share": round(quads / len(ob.data.polygons), 4),
                     "triangles": tri_count(ob.data), "worst_mm": round(worst * height * 1000, 1), "spots": lost}
-    return ob
+    ob.data.vertices.foreach_set("co", shape.ravel())
+    ob.data.update()
+    return ob, inner
 
 
-def bake_textures(src, dst, height):
+def paint_inner(me, img, inner, flat):
+    """The faces of a cut (see split_arms) have nothing to bake from: they get the colours next to the cut."""
+    w, h = img.size
+    px = np.empty(w * h * 4, dtype=np.float32)
+    img.pixels.foreach_get(px)
+    px = px.reshape(h, w, 4)
+    loops = np.empty(len(me.loops), dtype=np.int64)
+    me.loops.foreach_get("vertex_index", loops)
+    uv = np.empty(len(loops) * 2, dtype=np.float32)
+    me.uv_layers.active.data.foreach_get("uv", uv)
+    uv = uv.reshape(-1, 2) * (w, h)
+    P = verts_np(me)
+    polys = [list(p.loop_indices) for p in me.polygons]
+    todo = [ls for ls in polys if inner[loops[ls]].any()]
+    unsafe = inner.copy()                                # the baked colour is only sure in faces away from the cut
+    for ls in todo:
+        unsafe[loops[ls]] = True
+    kd = KDTree(int((~unsafe).sum()))
+    for i in np.where(~unsafe)[0]:
+        kd.insert(Vector(P[i]), int(i))
+    kd.balance()
+    first = {int(v): i for i, v in enumerate(loops)}
+    color = {}
+    for v in {int(v) for ls in todo for v in loops[ls]}:
+        near = [uv[first[i]] for _co, i, _d in kd.find_n(Vector(P[v]), 6)]
+        color[v] = np.mean([px[min(h - 1, int(b)), min(w - 1, int(a))] for a, b in near], axis=0)
+    for ls in todo:
+        for tri in ((0, k, k + 1) for k in range(1, len(ls) - 1)):
+            q = np.array([uv[ls[k]] for k in tri], dtype=float)
+            c = np.array([color[int(loops[ls[k]])] for k in tri])
+            x0, y0 = np.maximum(np.floor(q.min(0)).astype(int) - 2, 0)
+            x1, y1 = np.minimum(np.ceil(q.max(0)).astype(int) + 3, (w, h))
+            det = (q[1, 0] - q[0, 0]) * (q[2, 1] - q[0, 1]) - (q[2, 0] - q[0, 0]) * (q[1, 1] - q[0, 1])
+            if abs(det) < 1e-9:
+                continue
+            X, Y = np.meshgrid(np.arange(x0, x1) + 0.5 - q[0, 0], np.arange(y0, y1) + 0.5 - q[0, 1])
+            b1 = (X * (q[2, 1] - q[0, 1]) - Y * (q[2, 0] - q[0, 0])) / det
+            b2 = (Y * (q[1, 0] - q[0, 0]) - X * (q[1, 1] - q[0, 1])) / det
+            size = max(1.0, float(np.ptp(q, axis=0).max()))
+            m = np.minimum(np.minimum(b1, b2), 1 - b1 - b2) > -1.5 / size     # a little over the edge, against seams
+            t1, t2 = b1[m][:, None], b2[m][:, None]
+            px[y0:y1, x0:x1][m] = (0.5, 0.5, 1, 1) if flat else (1 - t1 - t2) * c[0] + t1 * c[1] + t2 * c[2]
+    img.pixels.foreach_set(px.ravel())
+    img.update()
+
+
+def fill_gaps(img, normal):
+    """In a fold, such as between two fingers, some baked pixels find no surface and stay black. Fill them, and all
+    around the patches, from the nearest colours: average down to one pixel, then back up where something is missing."""
+    w, h = img.size
+    a = np.empty(w * h * 4, dtype=np.float32)
+    img.pixels.foreach_get(a)
+    a = a.reshape(h, w, 4)
+    if normal:                                          # there, a normal that points into the surface: make it flat
+        a[a[..., 2] < 0.55] = (0.5, 0.5, 1, 1)
+        img.pixels.foreach_set(a.ravel())
+        img.update()
+        return
+    a[..., 3] = a[..., 3] > 0.5
+    a[..., :3] *= a[..., 3:]
+    steps = [a]
+    while min(steps[-1].shape[:2]) > 1:
+        b = steps[-1]
+        b = b[:b.shape[0] // 2 * 2, :b.shape[1] // 2 * 2]
+        b = b[::2, ::2] + b[1::2, ::2] + b[::2, 1::2] + b[1::2, 1::2]
+        b /= np.maximum(b[..., 3:], 1)
+        steps.append(b)
+    a[..., 3] = np.where(a[..., 3] > 0, 1, 0)
+    for fine, coarse in zip(steps[-2::-1], steps[:0:-1]):
+        y, x = np.where(fine[..., 3] == 0)
+        fine[y, x] = coarse[np.minimum(y // 2, coarse.shape[0] - 1), np.minimum(x // 2, coarse.shape[1] - 1)]
+    img.pixels.foreach_set(a.ravel())
+    img.update()
+
+
+def bake_textures(src, dst, height, inner):
     """New UVs for the quad mesh, then colour, metallic/roughness/occlusion and normals baked from the source."""
     select_only(dst)
     bpy.ops.object.mode_set(mode="EDIT")
@@ -5727,7 +5926,7 @@ def bake_textures(src, dst, height):
     select_only(src, dst)
     nodes = {}
     for name, kind, space in jobs:
-        img = bpy.data.images.new(f"{job['name']}_{name}", px, px, alpha=False)
+        img = bpy.data.images.new(f"{job['name']}_{name}", px, px, alpha=True)
         img.colorspace_settings.name = space
         tex = nt.nodes.new("ShaderNodeTexImage")
         tex.image = img
@@ -5744,6 +5943,9 @@ def bake_textures(src, dst, height):
             t.links.new((bs if name == "normal" else em).outputs[0], out.inputs["Surface"])
         bpy.ops.object.bake(type=kind, use_selected_to_active=True, cage_extrusion=height * 0.008,
                             max_ray_distance=height * 0.03, margin=max(4, px // 128))
+        fill_gaps(img, name == "normal")
+        if inner.any():
+            paint_inner(dst.data, img, inner, flat=name == "normal")
         img.pack()
         nodes[name] = tex
     nt.links.new(nodes["color"].outputs[0], bsdf.inputs["Base Color"])
@@ -5798,6 +6000,8 @@ class Body:
                     ja, jb = int(math.floor((a - self.org[1]) / self.s)), int(math.floor((b - self.org[1]) / self.s))
                     self.occ[i, ja:jb + 1, k] = True
         self.n = n
+        self.whole = self.occ                           # as modelled; `occ` can lose voxels where an arm is cut free
+        self.label, self.sheets = None, []              # and what joints() found out about that cut
         # clearance: how many voxels deep inside the body (paths run through the middle of a limb)
         self.depth = np.zeros(n, dtype=np.int16)
         cur = self.occ.copy()
@@ -5943,6 +6147,9 @@ def find_joints(body):
             crotch = k
     zcrotch = float(body.pos((0, 0, crotch))[2]) if crotch else 0.0
     robe = seen < 0.45 * tried * 0.6
+    cloth = None                                        # a skirt, robe or coat: from which height up it hides the legs
+    if robe or zcrotch - base < 0.36 * nz:
+        cloth = crotch + 1 if crotch else 0
     if robe or not 0.36 * nz < zcrotch - base < 0.68 * nz:
         if robe:
             notes.append("the legs are hidden (robe, skirt or long coat); leg bones are placed by normal proportions")
@@ -5975,6 +6182,8 @@ def find_joints(body):
                 leg_vox[sd][p[:, 0], p[:, 1], k] = True
         else:
             for p in parts(k):                          # feet or a hem: everything near the middle line belongs to the legs
+                if k > body.kz(base + 0.15 * nz) and abs(p[:, 0] - x0).min() * s > 0.10 * nz:
+                    continue                            # a hand beside a robe
                 near = p[abs(p[:, 0] - x0) * s < 0.24 * nz]
                 if len(near) * 2 > len(p):
                     for sd in (1, -1):
@@ -6051,8 +6260,9 @@ def find_joints(body):
             cut = (abs(rel @ nrm) < 1.2 * s) & (np.linalg.norm(rel, axis=1) < 0.09 * nz)
             free = allowed.copy()
             free[tuple(i0[cut].T)] = False
-            seed = tuple(int(i) for i in np.round((arm[-1] - body.org) / s - 0.5))
-            if free[seed] and not (part == "arm" and cut.sum() == 0):
+            left = np.argwhere(free)                    # the smoothed fingertip can lie just outside
+            seed = tuple(int(i) for i in left[np.linalg.norm(body.pos(left) - arm[-1], axis=1).argmin()])
+            if not (part == "arm" and cut.sum() == 0):
                 reach, _ = body.walk([seed], free)
                 got = np.isfinite(reach)
                 if not got[start]:                      # the cut really separated it
@@ -6111,13 +6321,282 @@ def find_joints(body):
         J[n][1] = y
     J["Head"] = np.array([x0m, (J["Neck"][1] + trunk_y(zneck + 0.03 * nz)) / 2, zneck + 0.035 * nz])
     J["HeadEnd"] = np.array([x0m, J["Head"][1], base + h * 0.995])
-    rep["body"] = {"height_m": round(h, 3), "neck": round(nz / h, 3), "crotch": round((zcrotch - base) / h, 3),
-                   "legs_visible": not robe, "arm_m": {k: round(v, 3) for k, v in lens.items()}}
-    rep["warnings"] += notes
-    return J, {"leg": leg_vox, "arm": armset, "kc": kc, "robe": robe, "nz": nz}
+    measured = {"height_m": round(h, 3), "neck": round(nz / h, 3), "crotch": round((zcrotch - base) / h, 3),
+             "legs_visible": not robe, "arm_m": {k: round(v, 3) for k, v in lens.items()}}
+    return J, {"leg": leg_vox, "arm": armset, "kc": kc, "robe": robe, "cloth": cloth, "nz": nz, "arm_m": lens, "notes": notes, "body": measured}
 
 
-def stand_on_origin(src, solid, body, J):
+CUT_GAP = 0.007                              # between a freed arm and the body, times the height
+
+
+def split_arms(solid, body, J, marks):
+    """Arms that touch the body are one lump with it in a generated model, but the crease between them is still there:
+    along the right line, the body is thinner between trunk and arm. In every slice, try lines at several angles, and
+    follow the thinnest one down each side. Returns the cuts; nothing is changed here. A cut is a sheet: its lines
+    (rows of height, angle, distance from the middle, start and end along the line), the middle and the side."""
+    nz, base = marks["nz"], body.lo[2]
+    dx, mid = body.h / 300, np.array([J["Hips"][0], J["Chest"][1]])
+    tree = bvh_of(solid.data)
+    zs = np.arange(base + 0.87 * nz, base + 0.42 * nz, -body.s)     # from the armpit down to the fingertips
+    xs = np.arange(0.04 * nz, 0.30 * nz, dx)
+    angles = np.radians(np.arange(-45, 46, 15))
+    first, lobe = int(0.04 * nz / dx), int(0.13 * nz / dx)          # not nearer the middle; an arm is not wider
+    far = 0.20 * nz
+    cuts = {}
+    for side, sd in SIDES:
+        if marks["arm_m"][side] > 0.42 * nz:
+            continue                                                # this arm is free already
+        thick = np.zeros((len(zs), len(angles), len(xs)))
+        lo, hi = thick.copy(), thick.copy()
+        for q, ang in enumerate(angles):
+            n, t = np.array([math.cos(ang) * sd, math.sin(ang)]), np.array([-math.sin(ang) * sd, math.cos(ang)])
+            for i, z in enumerate(zs):
+                for j, x in enumerate(xs):
+                    a = mid + n * x - t * far
+                    inside, y, was = False, 0.0, 0.0
+                    while y < 2 * far:
+                        hit = tree.ray_cast(Vector((*(a + t * y), z)), Vector((*t, 0)), 2 * far - y)
+                        if hit[0] is None:
+                            break
+                        y += hit[3]
+                        inside = hit[1].dot(Vector((*t, 0))) < 0
+                        if inside:
+                            was = y
+                            lo[i, q, j] = lo[i, q, j] or y - far
+                        else:
+                            thick[i, q, j] += y - was
+                            hi[i, q, j] = y - far
+                        y += 1e-5
+        cost = np.ones_like(thick)
+        for j in range(first, len(xs) - 2):
+            low = np.minimum(thick[:, :, :j].max(2), thick[:, :, j + 1:j + 1 + lobe].max(2))
+            real = low > 0.03 * nz                                  # something on both sides of the line
+            cost[real, j] = np.minimum(1, thick[real, j] / low[real])
+        cost[:, :, :first] = 9
+        # the cheapest way from top to bottom that shifts and turns only a little per row
+        moves = [(b, m) for b in (-1, 0, 1) for m in range(-3, 4)]
+        total, way = cost.copy(), np.zeros(cost.shape, dtype=int)
+        for i in range(len(zs) - 2, -1, -1):
+            wide = np.pad(total[i + 1], ((1, 1), (3, 3)), constant_values=99.0)
+            near = np.stack([wide[1 + b:1 + b + len(angles), 3 + m:3 + m + len(xs)] + 0.05 * abs(b) + 0.02 * abs(m) for b, m in moves])
+            way[i] = near.argmin(0)
+            total[i] += near.min(0)
+        at = [np.unravel_index(total[0].argmin(), total[0].shape)]
+        for i in range(len(zs) - 1):
+            b, m = moves[way[i][at[-1]]]
+            at.append((at[-1][0] + b, at[-1][1] + m))
+        sel = (np.arange(len(zs)), np.array([p[0] for p in at]), np.array([p[1] for p in at]))
+        joined = np.where((cost[sel] < 0.88) & (thick[sel] > 0))[0]
+        if len(joined) < 3:
+            continue
+        a, b = joined[0], joined[-1] + 1
+        f, k, none = lo[sel][a:b], hi[sel][a:b], thick[sel][a:b] <= 0
+        f[none], k[none] = np.median(f[~none]), np.median(k[~none])
+        cuts[side] = {"mid": mid.copy(), "side": sd, "rows": np.stack([
+            zs[a:b], smooth(angles[sel[1]], 2)[a:b], smooth(xs[sel[2]], 2)[a:b], f - 0.02 * nz, k + 0.02 * nz], 1)}
+    return cuts
+
+
+def beside_cut(P, cut):
+    """How far each point lies outside a cut, on the arm's side (negative: on the body's side); nan where the cut does
+    not reach."""
+    z, ang, x, f, k = cut["rows"][::-1].T
+    d = P[:, :2] - cut["mid"]
+    d[:, 0] *= cut["side"]
+    a = np.interp(P[:, 2], z, ang)
+    across, along = d[:, 0] * np.cos(a) + d[:, 1] * np.sin(a), d[:, 1] * np.cos(a) - d[:, 0] * np.sin(a)
+    reach = z[1] - z[0]
+    on = ((P[:, 2] > z[0] - reach) & (P[:, 2] < z[-1] + reach) & (along > np.interp(P[:, 2], z, f)) & (along < np.interp(P[:, 2], z, k)))
+    return np.where(on, across - np.interp(P[:, 2], z, x), np.nan)
+
+
+def part_voxels(solid, body, J, cuts, top):
+    """Which voxels belong to an arm (1 left, 2 right) and which to the rest (3): a flood from the bones outward, the
+    thick places first, so the areas meet in the crease between them, wherever it runs. Only below height index `top`:
+    through the shoulder they are one, and the flood must not come down the other way there."""
+    tree = bvh_of(solid.data)
+    occ = body.occ.copy()
+    occ[:, :, top + 1:] = False
+    vox = np.argwhere(occ)
+    pos = body.pos(vox)
+    depth = np.zeros(body.n)
+    depth[tuple(vox.T)] = [tree.find_nearest(Vector(p))[3] for p in pos]
+    label = np.zeros(body.n, dtype=np.int8)
+
+    def seed(a, b, n, reach=1.2 * body.s):
+        t = np.clip((pos - a) @ (b - a) / max(1e-9, (b - a) @ (b - a)), 0, 1)
+        hit = np.linalg.norm(pos - (a + t[:, None] * (b - a)), axis=1) < reach
+        label[tuple(vox[hit].T)] = n
+    for a, b in (("Hips", "Spine"), ("Spine", "Chest"), ("Chest", "UpperChest"), ("UpperChest", "Neck"), ("Neck", "Head"),
+                 ("LeftUpperLeg", "LeftLowerLeg"), ("RightUpperLeg", "RightLowerLeg"), ("LeftUpperLeg", "RightUpperLeg")):
+        seed(J[a], J[b], 3)
+    for side, cut in cuts.items():
+        up, lo = J[side + "UpperArm"], J[side + "LowerArm"]
+        n = 1 if side == "Left" else 2
+        seed(up + (lo - up) * 0.35, lo, n)
+        seed(lo, J[side + "Hand"], n)
+        seed(J[side + "Hand"], J[side + "HandEnd"], n)
+        off = beside_cut(pos, cut) / body.s                 # the rough cut is right to a voxel or two
+        label[tuple(vox[(off > 2) & (off < 9)].T)] = n
+        label[tuple(vox[(off < -2.5) & (off > -9)].T)] = 3
+    heap = [(-depth[tuple(p)], 0, tuple(int(i) for i in p)) for p in np.argwhere(label > 0)]
+    heapq.heapify(heap)
+    order = 0
+    while heap:
+        _d, _o, p = heapq.heappop(heap)
+        for a, b, c_ in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+            q = (p[0] + a, p[1] + b, p[2] + c_)
+            if occ[q] and not label[q]:
+                label[q] = label[p]
+                order += 1
+                heapq.heappush(heap, (-depth[q], order, q))
+    return label
+
+
+def spread(lab):
+    """One more layer of voxels around the labelled ones, with the label of a neighbour."""
+    out = lab.copy()
+    for ax in range(3):
+        for way in (1, -1):
+            nb = np.roll(lab, way, ax)
+            out = np.where((out == 0) & (nb > 0), nb, out)
+    return out
+
+
+def cut_sheet(body, label, n, top):
+    """The surface between arm n and the rest below height index `top`, a little wider than the body: points,
+    quads, and at each point the way out of the arm."""
+    pad = 4
+    lab = np.pad(np.where(label == n, 1, np.where(label > 0, 2, 0)).astype(np.int8), pad)
+    for _i in range(3):
+        lab = spread(lab)
+    index, quads = {}, []
+    for ax in range(3):
+        nb = np.roll(lab, -1, ax)
+        for p in np.argwhere(((lab == 1) & (nb == 2)) | ((lab == 2) & (nb == 1))):
+            if p[2] - pad >= top:
+                continue
+            q = []
+            for a, b in ((0, 0), (1, 0), (1, 1), (0, 1)):   # the corners of the face between the two voxels
+                c = p.copy()
+                c[ax] += 1
+                c[(ax + 1) % 3] += a
+                c[(ax + 2) % 3] += b
+                q.append(index.setdefault(tuple(int(i) for i in c), len(index)))
+            quads.append(q if lab[tuple(p)] == 1 else q[::-1])
+    pts = body.org + (np.array(list(index), dtype=float) - pad) * body.s
+    e = np.array([(q[i], q[(i + 1) % 4]) for q in quads for i in range(4)])
+    deg = np.bincount(e.ravel(), minlength=len(pts))[:, None]
+    for _i in range(12):                                    # from voxel steps to an even sheet
+        acc = np.zeros_like(pts)
+        np.add.at(acc, e[:, 0], pts[e[:, 1]])
+        np.add.at(acc, e[:, 1], pts[e[:, 0]])
+        pts = 0.5 * pts + 0.5 * acc / deg
+    out = np.zeros_like(pts)                                # from the arm to the rest
+    q = np.array(quads)
+    face = np.cross(pts[q[:, 2]] - pts[q[:, 0]], pts[q[:, 3]] - pts[q[:, 1]])
+    for i in range(4):
+        np.add.at(out, q[:, i], face)
+    return pts, quads, out
+
+
+def cut_solid(solid, pts, quads, gap):
+    """Take a sheet of thickness `gap` out of the solid copy."""
+    me = bpy.data.meshes.new("cut")
+    me.from_pydata(pts.tolist(), [], quads)
+    ob = bpy.data.objects.new("cut", me)
+    bpy.context.scene.collection.objects.link(ob)
+    select_only(ob)
+    m = ob.modifiers.new("thick", "SOLIDIFY")
+    m.thickness, m.offset = gap, 0
+    bpy.ops.object.modifier_apply(modifier=m.name)
+    ob.data.remesh_voxel_size = gap / 4                     # closed and free of folds, as the solver needs it
+    bpy.ops.object.voxel_remesh()
+    select_only(solid)
+    whole = solid.data.copy()
+    for solver in ("MANIFOLD", "EXACT"):
+        m = solid.modifiers.new("cut", "BOOLEAN")
+        m.operation, m.object, m.solver = "DIFFERENCE", ob, solver
+        bpy.ops.object.modifier_apply(modifier=m.name)
+        if len(solid.data.vertices) > 0.8 * len(whole.vertices):
+            break
+        solid.data = whole.copy()
+    else:
+        raise RuntimeError("the arm could not be cut free")
+    bpy.data.objects.remove(ob, do_unlink=True)
+
+
+def joints(solid, body):
+    """find_joints, after cutting free any arm that is stuck to the body. When that does not work out, the arm stays
+    where it is, with the note find_joints makes about it."""
+    whole = solid.data.copy()
+    try:
+        J, marks = free_arms(solid, body, *find_joints(body))
+    except RuntimeError as e:
+        print("arms not cut free:", e)
+        solid.data = whole
+        body.occ, body.label, body.sheets = body.whole, None, []
+        J, marks = find_joints(body)
+        marks["cuts"] = []
+    rep["warnings"] += marks["notes"]
+    rep["body"] = marks["body"]
+    return J, marks
+
+
+def free_arms(solid, body, J, marks):
+    """Find the arms that are stuck to the body, and cut them free, in the voxels and in the solid copy."""
+    cuts, sheets = split_arms(solid, body, J, marks), []
+    occ = body.occ
+    while cuts:
+        # first a rough cut, good enough to see how the arm runs; from that the exact border, and a second look
+        body.occ = occ.copy()
+        vox = np.argwhere(occ)
+        for cut in cuts.values():
+            body.occ[tuple(vox[abs(beside_cut(body.pos(vox), cut)) < body.s].T)] = False
+        J2, marks2 = find_joints(body)
+        bad = [side for side in cuts if not 0.36 * marks2["nz"] < marks2["arm_m"][side] < 0.70 * marks2["nz"]]
+        if not bad:
+            body.occ = occ.copy()
+            top = max(max(body.kz(cut["rows"][0, 0]), body.kz(J2[side + "UpperArm"][2] - 0.045 * marks2["nz"])) for side, cut in cuts.items())
+            for cut in cuts.values():                       # both cuts up to the same height
+                more = np.arange(cut["rows"][0, 0] + body.s, body.pos((0, 0, top))[2] + body.s, body.s)[::-1]
+                cut["rows"] = np.vstack([np.column_stack([more, np.repeat(cut["rows"][:1, 1:], len(more), 0)]), cut["rows"]])
+            label = part_voxels(solid, body, J2, cuts, top)
+            sheets = []
+            for side in cuts:
+                n = 1 if side == "Left" else 2
+                arm = label == n
+                near = arm.copy()
+                for ax in range(3):                         # with the diagonal neighbours
+                    near |= np.roll(near, 1, ax) | np.roll(near, -1, ax)
+                near[:, :, top + 1:] = False
+                body.occ[near & ~arm] = False
+                sheets.append(cut_sheet(body, label, n, top))
+            J2, marks2 = find_joints(body)
+            bad = [side for side in cuts if not 0.36 * marks2["nz"] < marks2["arm_m"][side] < 0.70 * marks2["nz"]
+                   or (side, "arm") not in marks2["arm"]]
+            if not bad:
+                J, marks = J2, marks2
+                break
+        for side in bad:                                    # not an arm after all: leave this side as it is
+            del cuts[side]
+    if not cuts:
+        body.occ, sheets = occ, []
+    for side, (pts, quads, out) in zip(cuts, sheets):
+        body.sheets.append((1 if side == "Left" else 2, pts, out))
+        body.label = label
+        cut_solid(solid, pts, quads, CUT_GAP * body.h)
+        marks["notes"].append(f"the {side.lower()} arm lay against the body; it was cut free along the crease, so look at the armpit in the rig previews")
+    if cuts:
+        select_only(solid)
+        solid.data.remesh_voxel_size = CUT_GAP * body.h / 3.2    # a coarser remesh fills the gap again
+        bpy.ops.object.voxel_remesh()
+        rep["split"] = {side: len(q) for side, (_p, q, _o) in zip(cuts, sheets)}
+    marks["cuts"] = [p for p, _q, _o in sheets]
+    return J, marks
+
+
+def stand_on_origin(src, solid, body, J, marks):
     """A weapon or a cape shifts the middle of the model's box; a game character turns around its own hips."""
     move = np.array([-J["Hips"][0], -J["Hips"][1], 0.0])
     for ob in (src, solid):
@@ -6125,8 +6604,139 @@ def stand_on_origin(src, solid, body, J):
         ob.data.update()
     for a in [body.org, body.lo, body.hi] + list(J.values()):
         a += move
+    for pts in marks["cuts"]:
+        pts += move
     rep["joints"] = {k: [round(float(c_), 4) for c_ in v] for k, v in J.items()}
     rep["moved_m"] = [round(float(c_), 3) for c_ in move]
+
+
+FINGERS = ("Thumb", "Index", "Middle", "Ring", "Little")
+
+
+FINGER_SHARES = {"Thumb": (0.165, 0.375), "Index": (0.15, 0.285, 0.43), "Middle": (0.15, 0.305, 0.5), "Ring": (0.155, 0.3, 0.47),
+                 "Little": (0.115, 0.21, 0.335)}            # tip to each joint, over wrist to the longest tip
+
+
+def finger_bones(finger):
+    return ("Metacarpal", "Proximal", "Distal") if finger == "Thumb" else ("Proximal", "Intermediate", "Distal")
+
+
+def find_fingers(src, body, J, marks):
+    """Fingers as the places on a hand that are farthest from the wrist, along the skin. A hand where five stand out, or
+    four (drawn characters often have no more, or two are fused), gets finger bones; a fist or a mitten does not. Adds
+    the joints to J and returns, per hand, what the skin and the clips need."""
+    nz, P0 = marks["nz"], verts_np(src.data)
+    _u, one, same = np.unique(np.round(P0, 5), axis=0, return_index=True, return_inverse=True)
+    P, e = P0[one], same.ravel()[edges_np(src.data)]
+    found = {}
+    rep["fingers"] = {}
+    for side, sd in SIDES:
+        if (side, "hand") not in marks["arm"] or marks["arm_m"][side] > 0.66 * nz:
+            continue                                     # no hand found, or it holds something
+        wrist, near = J[side + "Hand"], np.linalg.norm(P - J[side + "Hand"], axis=1) < 0.20 * nz
+        idx = np.where(near)[0]
+        num = np.full(len(P), -1)
+        num[idx] = np.arange(len(idx))
+        ee = num[e[near[e].all(1)]]
+        Q = P[idx]
+        on = hand_points(Q, ee, nearest_voxels(body, Q), side, J, marks)
+        ee = ee[on[ee].all(1)]
+        links = [[] for _ in Q]
+        for a, b, w in zip(ee[:, 0].tolist(), ee[:, 1].tolist(), np.linalg.norm(Q[ee[:, 0]] - Q[ee[:, 1]], axis=1).tolist()):
+            links[a].append((b, w))
+            links[b].append((a, w))
+        axis = J[side + "HandEnd"] - wrist
+        axis /= np.linalg.norm(axis)
+        dist = np.full(len(Q), np.inf)
+        heap = [(0.0, int(i)) for i in np.where(on & (abs((Q - wrist) @ axis) < 0.012 * nz))[0]]
+        for _d, i in heap:
+            dist[i] = 0
+        while heap:
+            d, i = heapq.heappop(heap)
+            if d > dist[i]:
+                continue
+            for k, w in links[i]:
+                if d + w < dist[k]:
+                    dist[k] = d + w
+                    heapq.heappush(heap, (d + w, k))
+        # from the far end back to the wrist: every hill is a finger until it meets a higher one
+        order = [int(i) for i in np.argsort(-np.where(np.isfinite(dist), dist, -1)) if np.isfinite(dist[i])]
+        top, members, hills = {}, {}, []
+
+        def root(i):
+            while top[i] != i:
+                top[i] = top[top[i]]
+                i = top[i]
+            return i
+        for i in order:
+            top[i], members[i] = i, [i]
+            for k, _w in links[i]:
+                if k not in top:
+                    continue
+                a, b = root(i), root(k)
+                if a == b:
+                    continue
+                if dist[a] < dist[b]:
+                    a, b = b, a
+                if dist[b] - dist[i] > 0.005 * nz:       # b ends here, and so does a if it has not met another before
+                    for h in (a, b):
+                        if h not in [x[0] for x in hills]:
+                            hills.append((h, float(dist[i]), list(members[h])))
+                top[b] = a
+                members[a] += members.pop(b)
+        rep["fingers"][side] = len(hills)
+        hills = sorted(hills, key=lambda h: h[1] - dist[h[0]])[:5]
+        if len(hills) < 4:
+            continue
+        lines = []
+        for tip, level, pts in hills:
+            pts = np.array(pts)
+            rings = np.linspace(level, dist[tip], 7)
+            line = [Q[pts[(dist[pts] >= a) & (dist[pts] <= b)]].mean(0) for a, b in zip(rings, rings[1:])
+                    if ((dist[pts] >= a) & (dist[pts] <= b)).any()]
+            lines.append({"level": level, "line": np.array(line + [Q[tip]]), "pts": Q[pts]})
+        lines.sort(key=lambda f: float((f["line"][0] - wrist) @ axis))
+        thumb, rest = lines[0], lines[1:]                # the thumb branches off nearest to the wrist
+        base = np.array([f["line"][0] for f in rest])
+        across = np.linalg.svd(base - base.mean(0))[2][0]
+        if (base.mean(0) - thumb["line"][0]) @ across < 0:
+            across = -across
+        rest = [rest[i] for i in np.argsort(base @ across)]
+        ahead = np.mean([f["line"][-1] - f["line"][0] for f in rest], axis=0)
+        ahead /= np.linalg.norm(ahead)
+        palm = np.cross(across, ahead) * sd              # the way the fingers close
+        palm /= np.linalg.norm(palm)
+        size = max(float(np.linalg.norm(f["line"][-1] - wrist)) for f in rest)
+        hand = found[side] = {"across": across, "palm": palm, "fingers": {}, "size": size}
+        # joints by the proportions of a hand: how far a finger shows depends on how much its neighbours are fused to it
+        for name, f in zip(FINGERS, [thumb] + rest):
+            line = f["line"]
+            cum = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1))])
+            shares = FINGER_SHARES[name]
+            size_f = max(size, 1.1 * cum[-1] / shares[-1] if name != "Thumb" else size)
+            root_ = wrist + (line[0] - wrist) * 0.25
+            into = -0.7 * ahead + 0.3 * (wrist - line[0]) / np.linalg.norm(wrist - line[0]) if name != "Thumb" else root_ - line[0]
+            into /= np.linalg.norm(into)
+
+            def at(share, line=line, cum=cum, back=size_f, into=into):
+                """The point that far from the tip; where the finger does not show any more, straight on into the palm."""
+                left = cum[-1] - share * back
+                if left >= 0:
+                    return np.array([np.interp(left, cum, line[:, i]) for i in range(3)])
+                return line[0] - into * left
+            j = [root_] if name == "Thumb" else []
+            j += [at(x) for x in shares[::-1]]
+            for b, p in zip(finger_bones(name), j):
+                J[side + name + b] = p
+            J[side + name + "Tip"] = line[-1]
+            hand["fingers"][name] = f["pts"]
+    for side in found:
+        for name in found[side]["fingers"]:
+            b = [side + name + x for x in finger_bones(name)] + [side + name + "Tip"]
+            BONES.extend((b[i], b[i - 1] if i else side + "Hand", b[i + 1]) for i in range(3))
+    rep["bones"] = [b[0] for b in BONES]
+    rep["joints"].update({k: [round(float(c_), 4) for c_ in v] for k, v in J.items() if k not in rep["joints"]})
+    return found
 
 
 # ---- skeleton and skin ------------------------------------------------------------------------------------------
@@ -6157,16 +6767,69 @@ def make_armature(J):
     return ob
 
 
+def finger_weights(P, side, hand, J, col):
+    """Weights of the points P of a hand on the hand bone and its fingers: by the finger each point belongs to and
+    where along it the point lies, with soft joints."""
+    w = np.zeros((len(P), len(col)))
+    names = list(hand["fingers"])
+    kd = KDTree(sum(len(f) for f in hand["fingers"].values()))
+    for n, f in enumerate(hand["fingers"].values()):
+        for p in f:
+            kd.insert(Vector(p), n)
+    kd.balance()
+    size = hand["size"]
+    dist, share = np.empty((len(P), len(names))), []
+    for n, name in enumerate(names):
+        bones = [side + name + b for b in finger_bones(name)]
+        line = np.array([J[b] for b in bones] + [J[side + name + "Tip"]])
+        cum = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1))])
+        best, u = np.full(len(P), np.inf), np.zeros(len(P))
+        for i in range(3):
+            ab = line[i + 1] - line[i]
+            t = (P - line[i]) @ ab / (ab @ ab)
+            c = np.clip(t, 0, 1)
+            d = np.linalg.norm(P - (line[i] + c[:, None] * ab), axis=1)
+            t = np.where((i == 0) & (t < 0), t, c)       # before the first joint: how far into the palm
+            hit = d < best
+            best[hit], u[hit] = d[hit], cum[i] + t[hit] * (cum[i + 1] - cum[i])
+        dist[:, n] = best
+        wide = size * (0.11 if name == "Thumb" else 0.07)
+        soft = 0.045 * size
+        a = [ramp((u - cum[i]) / (2 * soft) + 0.5) for i in range(3)]
+        a[0] = ramp((u - cum[0]) / (4 * soft) + 0.5)
+        share.append((bones, a, ramp(2 - best / wide)))
+    near = [kd.find(Vector(p)) for p in P]
+    owner = np.array([n[1] if n[2] < 0.03 * size else -1 for n in near])
+    own = owner >= 0
+    owner = np.where(own, owner, dist.argmin(1))
+    for n, (bones, a, close) in enumerate(share):
+        m = owner == n
+        # points of the palm follow only right at the knuckle; past it, a finger that was not told apart goes along
+        on = np.where(own | ((a[0] > 0.9) & (names[n] != "Thumb")), 1.0, close) * a[0]
+        for bone, v in zip(bones, (on * (1 - a[1]), on * a[1] * (1 - a[2]), on * a[1] * a[2])):
+            w[m, col[bone]] = v[m]
+    w[:, col[side + "Hand"]] = 1 - w.sum(1)
+    return w
+
+
 def skin(obj, arm_ob, solid, body, marks, J):
     """Blender's heat weights, made on the closed solid copy (they need one), carried to the quad mesh; then the body
     parts found above keep every limb from pulling on what merely hangs next to it."""
     names = [b[0] for b in BONES]
     col = {n: i for i, n in enumerate(names)}
-    select_only(solid)
-    solid.data.remesh_voxel_size = body.h / 180      # even points: a decimated flat side has none in its middle
-    bpy.ops.object.voxel_remesh()
+    if rep.get("quads"):
+        solid.data = obj.data.copy()                 # closed and even already
+    else:
+        select_only(solid)                           # even points: a decimated flat side has none in its middle
+        solid.data.remesh_voxel_size = body.h * CUT_GAP / 3.2 if marks["cuts"] else body.h / 180
+        bpy.ops.object.voxel_remesh()
     select_only(solid, arm_ob)
+    thin = [b for b in arm_ob.data.bones if any(f in b.name for f in FINGERS)]
+    for b in thin:
+        b.use_deform = False                         # fingers get their own weights below
     bpy.ops.object.parent_set(type="ARMATURE_AUTO")
+    for b in thin:
+        b.use_deform = True
     W = np.zeros((len(solid.data.vertices), len(names)))
     gi = {g.index: col[g.name] for g in solid.vertex_groups if g.name in col}
     for v in solid.data.vertices:
@@ -6178,7 +6841,6 @@ def skin(obj, arm_ob, solid, body, marks, J):
     P = verts_np(obj.data)
     seg = [(np.array(J[n]), np.array(J[e])) for n, _p, e in BONES]
     if good.mean() > 0.5:
-        from mathutils.kdtree import KDTree
         idx = np.where(good)[0]
         kd = KDTree(len(idx))
         for i in idx:
@@ -6195,20 +6857,16 @@ def skin(obj, arm_ob, solid, body, marks, J):
         w = 1.0 / (d + 0.01) ** 6
     w /= w.sum(1, keepdims=True)
 
-    occ = np.argwhere(body.occ)
-    from mathutils.kdtree import KDTree
-    kd = KDTree(len(occ))
-    for i, p in enumerate(body.pos(occ)):
-        kd.insert(Vector(p), i)
-    kd.balance()
-    vox = occ[[kd.find(Vector(p))[1] for p in P]]
+    vox = nearest_voxels(body, P)
     at = tuple(vox.T)
     full = w.copy()
+    e = edges_np(obj.data)
+    hands = {s_: hand_points(P, e, vox, s_, J, marks) for s_, _sd in SIDES if (s_, "hand") in marks["arm"]}
     for s_, sd in SIDES:
         inarm = marks["arm"].get((s_, "arm"))
         lower = [col[s_ + "LowerArm"], col[s_ + "Hand"]]
         if inarm is not None:
-            inside = inarm[at]
+            inside = inarm[at] | hands.get(s_, False)
             w[np.ix_(~inside, lower)] = 0
             # the trunk follows the upper arm only close to the shoulder, not all along an arm that hangs beside it
             near = np.clip((0.19 * marks["nz"] - np.linalg.norm(P - J[s_ + "UpperArm"], axis=1)) / (0.09 * marks["nz"]), 0, 1)
@@ -6216,11 +6874,12 @@ def skin(obj, arm_ob, solid, body, marks, J):
             others = [i for i, n in enumerate(names) if n not in (s_ + "Shoulder", s_ + "UpperArm", s_ + "LowerArm", s_ + "Hand",
                                                                   "UpperChest", "Chest")]
             w[np.ix_(inside, others)] = 0
-        hand = marks["arm"].get((s_, "hand"))
-        if hand is not None:                           # the hand and what it holds move as one piece
-            inside = hand[at]
+        if s_ in hands:                                # the hand and what it holds move as one piece
+            inside = hands[s_]
             w[inside] = 0
             w[inside, col[s_ + "Hand"]] = 1
+            if s_ in marks["fingers"] and inside.any():
+                w[inside] = finger_weights(P[inside], s_, marks["fingers"][s_], J, col)
         if marks["robe"]:
             continue
         inleg = marks["leg"][-sd][at] & (vox[:, 2] < marks["kc"] - 2)
@@ -6228,28 +6887,45 @@ def skin(obj, arm_ob, solid, body, marks, J):
     lost = w.sum(1) < 1e-4
     w[lost] = full[lost]
     w /= w.sum(1, keepdims=True)
+    if marks["cloth"] is not None:
+        # a robe or skirt is one piece of cloth over two legs. Its weights follow from the place alone, changing evenly
+        # from leg to leg and from hip to hem, so that it swings as one piece instead of tearing in the middle
+        nz, x, z = marks["nz"], P[:, 0] - J["Hips"][0], P[:, 2]
+        zhip, zknee = J["LeftUpperLeg"][2], J["LeftLowerLeg"][2]
+        zhem = float(body.pos((0, 0, marks["cloth"]))[2]) - 2.5 * body.s      # the whole hem, also where it hangs lower
+        arms = np.zeros(len(P), dtype=bool)
+        for (_s, _part), inside in marks["arm"].items():
+            arms |= inside[at]
+        for inside in hands.values():
+            arms |= inside
+        cloth = ~arms & (z > zhem) & (z < zhip)
+        half = max(0.10 * nz, float(np.percentile(abs(x[cloth]), 98))) if cloth.any() else 0.2 * nz
+        if not marks["robe"]:
+            half = min(half, 0.13 * nz)                  # bare legs come out below: stay close to what they do
+        left = ramp(x / half / 2 + 0.5)
+        hips, shin = ramp((z - zhip + 0.18 * nz) / (0.22 * nz)), ramp((zknee + 0.12 * nz - z) / (0.24 * nz))
+        c = np.zeros_like(w)
+        c[:, col["Hips"]] = hips
+        for s_, share in (("Left", left), ("Right", 1 - left)):
+            c[:, col[s_ + "UpperLeg"]] = (1 - hips) * share * (1 - shin)
+            c[:, col[s_ + "LowerLeg"]] = (1 - hips) * share * shin
+        mix = np.where(arms | (z < zhem), 0, 1 - ramp((z - zhip) / (0.08 * nz)))[:, None]
+        w = mix * c + (1 - mix) * w
     # a few rounds of smoothing over the edges, then the 4 strongest bones
-    e = np.empty(len(obj.data.edges) * 2, dtype=np.int64)
-    obj.data.edges.foreach_get("vertices", e)
     # points split along texture seams are one point here, or the skin opens at the seams
     _u, one, same = np.unique(np.round(P, 5), axis=0, return_index=True, return_inverse=True)
     same = same.ravel()
-    e = same[e.reshape(-1, 2)]
+    e = same[e]
     many = np.bincount(same)[:, None]
     joined = np.zeros((len(one), len(names)))
     np.add.at(joined, same, w)
     w = joined / many
     deg = np.bincount(e.ravel(), minlength=len(w))[:, None].clip(1)
-    # a robe or skirt is one piece of cloth over two legs: blend it much further, or it tears between them
-    cloth = (vox[one, 2] < marks["kc"] + 6)[:, None] if marks["robe"] else None
-    for i in range(60 if marks["robe"] else 4):
-        was = w
+    for _i in range(4):
         acc = np.zeros_like(w)
         np.add.at(acc, e[:, 0], w[e[:, 1]])
         np.add.at(acc, e[:, 1], w[e[:, 0]])
         w = 0.5 * w + 0.5 * acc / deg
-        if i >= 4:
-            w = np.where(cloth, w, was)
     drop = np.argsort(w, axis=1)[:, :-4]
     np.put_along_axis(w, drop, 0, axis=1)
     w[w < 0.01] = 0
@@ -6268,7 +6944,7 @@ def skin(obj, arm_ob, solid, body, marks, J):
 
 
 # ---- clips --------------------------------------------------------------------------------------------------------
-def make_clips(arm_ob, J, robe):
+def make_clips(arm_ob, J, marks):
     """idle, walk and run, in place, looping: rotations in the character's own axes so they fit any proportions."""
     scene = bpy.context.scene
     scene.render.fps = 30
@@ -6291,6 +6967,19 @@ def make_clips(arm_ob, J, robe):
         lo = Vector(J[side + "Hand"] - J[side + "LowerArm"]).normalized()
         return hang(side, sd, 9).inverted() @ R(X, -bend) @ hang(side, sd, 9) @ lo.rotation_difference(up).to_matrix()
 
+    def curl(amount):
+        """Both hands closed by so much: 0 as modelled, 1 a fist."""
+        p = {}
+        for side, hand in marks["fingers"].items():
+            palm, across = Vector(hand["palm"]), Vector(hand["across"])
+            for name in hand["fingers"]:
+                b = [side + name + x for x in finger_bones(name)]
+                ahead = Vector(J[b[1]] - J[b[0]]).normalized()
+                goal, turns = (palm, (70, 85, 50)) if name != "Thumb" else (palm + across, (12, 30, 35))
+                for bone, deg in zip(b, turns):
+                    p[bone] = R(ahead.cross(goal).normalized(), deg * amount)
+        return p
+
     # +X turns lift the front of a downward limb backwards; forward swing is a negative turn about X
     def idle(t):
         b = math.sin(2 * math.pi * t)
@@ -6298,13 +6987,14 @@ def make_clips(arm_ob, J, robe):
         for side, sd in SIDES:
             p[side + "UpperArm"] = R(Y, -sd * 0.8 * b) @ hang(side, sd, 9)
             p[side + "LowerArm"] = straight(side, sd, 12)
+        p.update(curl(0.16 + 0.02 * b))
         return p, Vector((0, 0, -0.002 * leg * (1 + b)))
 
     def gait(t, stride, knee, armsw, elbow, lean, bob, push):
         p = {}
         a = 2 * math.pi * t
-        if robe:                                          # small steps: the cloth follows both legs
-            stride, knee = stride * 0.5, knee * 0.35
+        if marks["cloth"] is not None:                    # smaller steps: the cloth follows both legs
+            stride, knee = (stride * 0.5, knee * 0.35) if marks["robe"] else (stride * 0.75, knee * 0.8)
         for side, sd in SIDES:
             ph = a + (0 if sd > 0 else math.pi)
             sw = math.sin(ph)
@@ -6319,6 +7009,7 @@ def make_clips(arm_ob, J, robe):
         p["Spine"] = R(Z, 3 * s1) @ R(X, lean * 0.3)
         p["UpperChest"] = R(Z, 5 * s1) @ R(X, lean * 0.3)
         p["Head"] = R(Z, -4 * s1) @ R(X, -lean * 0.8)
+        p.update(curl(0.75 if elbow > 45 else 0.22))
         return p, Vector((0, 0, leg * (bob * abs(math.cos(a)) - bob - 0.012)))
 
     clips = (("idle-loop", 90, idle), ("walk-loop", 32, lambda t: gait(t, 24, 48, 20, 14, 3, 0.02, 0)),
@@ -6359,9 +7050,7 @@ def make_clips(arm_ob, J, robe):
 def pose_stretch(obj, arm_ob):
     """How far the skin stretches in the walk and run: long edges mean parts that stick to the wrong bone."""
     dg = bpy.context.evaluated_depsgraph_get
-    e = np.empty(len(obj.data.edges) * 2, dtype=np.int64)
-    obj.data.edges.foreach_get("vertices", e)
-    e = e.reshape(-1, 2)
+    e = edges_np(obj.data)
 
     def lengths():
         ev = obj.evaluated_get(dg())
@@ -6467,23 +7156,26 @@ try:
     tris = int(job.get("max_triangles") or 0) or tri_count(src.data)
     solid = step("solid", solid_copy, src, height)
     body = step("voxels", Body, solid)
-    J, marks = step("joints", find_joints, body)
-    step("stand", stand_on_origin, src, solid, body, J)
+    J, marks = step("joints", joints, solid, body)
+    step("stand", stand_on_origin, src, solid, body, J, marks)
+    marks["fingers"] = step("fingers", find_fingers, src, body, J, marks, needed=False) or {}
     if not job.get("joints_only"):
         obj = None
         if job.get("quads", True):
-            obj = step("quads", make_quads, solid, src, height, tris, needed=False)
+            obj = step("quads", make_quads, solid, src, height, tris, body, J, marks, needed=False)
         if obj is not None:
-            step("textures", bake_textures, src, obj, height)
+            obj, inner = obj
+            step("textures", bake_textures, src, obj, height, inner)
             bpy.data.objects.remove(src, do_unlink=True)
         else:
             if job.get("quads", True):
-                rep["warnings"].append("no clean quad mesh for this model; the original triangles are rigged instead")
+                rep["warnings"].append("no clean quad mesh for this model; the original triangles are rigged instead"
+                                       + (", and there the arms still stick to the body" if marks["cuts"] else ""))
             obj = src
             obj.name = obj.data.name = job["name"]
         arm = step("skeleton", make_armature, J)
         step("skin", skin, obj, arm, solid, body, marks, J)
-        step("clips", make_clips, arm, J, marks["robe"])
+        step("clips", make_clips, arm, J, marks)
         step("stretch", pose_stretch, obj, arm)
         rep["triangles"] = tri_count(obj.data)
         step("export", do_export, obj, arm)
@@ -6643,14 +7335,28 @@ def run_blender(exe, job, log_path, timeout=1800, script=None):
     return rep, "; ".join(rep.get("errors") or [])
 
 
+FINGER_BONES = tuple(s + f + b for s in ("Left", "Right") for f in ("Thumb", "Index", "Middle", "Ring", "Little")
+                     for b in (("Metacarpal", "Proximal", "Distal") if f == "Thumb" else ("Proximal", "Intermediate", "Distal")))
 HUMANOID_BONES = ("Hips", "Spine", "Chest", "UpperChest", "Neck", "Head") + tuple(
     s + b for s in ("Left", "Right") for b in ("Shoulder", "UpperArm", "LowerArm", "Hand", "UpperLeg", "LowerLeg", "Foot", "Toes"))
 
 
-def godot_rig_import(res_path):
+def glb_bones(path):
+    """The names in a GLB that are bones of Godot's humanoid, fingers included; just the 22 body bones if unreadable."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(20)
+            nodes = json.loads(f.read(struct.unpack("<I", head[12:16])[0]))["nodes"]
+        names = {n.get("name") for n in nodes}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, struct.error):
+        names = set()
+    return HUMANOID_BONES + tuple(b for b in FINGER_BONES if b in names)
+
+
+def godot_rig_import(res_path, names=HUMANOID_BONES):
     """The .import file for a rigged GLB: Godot's humanoid bone map plus the T-pose fix, so animations made for any
     humanoid (another Misa character, Mixamo, an animation library) fit. Godot adds every other option itself."""
-    bones = ",".join(f'"bone_map/{b}":&"{b}"' for b in HUMANOID_BONES)
+    bones = ",".join(f'"bone_map/{b}":&"{b}"' for b in names)
     return ('[remap]\n\nimporter="scene"\nimporter_version=1\ntype="PackedScene"\n\n[deps]\n\n'
             f'source_file="{res_path}"\n\n[params]\n\n_subresources={{\n"nodes": {{\n"PATH:Armature/Skeleton3D": {{\n'
             '"retarget/rest_fixer/fix_silhouette/enable": true,\n'
@@ -6673,7 +7379,7 @@ def godot_check(exe, glb, timeout=600, rigged=False):
     shutil.copy2(glb, os.path.join(proj, "asset.glb"))
     if rigged:
         with open(os.path.join(proj, "asset.glb.import"), "w", encoding="utf-8") as f:
-            f.write(godot_rig_import("res://asset.glb"))
+            f.write(godot_rig_import("res://asset.glb", glb_bones(glb)))
     out = {"ok": False, "errors": []}
     logs, codes = [], []
     for step, args, t in (("import", ["--headless", "--path", proj, "--import"], timeout),
@@ -6871,7 +7577,8 @@ def print_rig_summary(aid, rig):
     rep = rig.get("blender") or {}
     q = rep.get("quads")
     clips = ((rig.get("godot") or {}).get("skeleton") or {}).get("clips") or {}
-    line = (f"{(rep.get('skin') or {}).get('bones', 0)} bones, "
+    hands = sum(b.endswith("ThumbDistal") for b in rep.get("bones") or [])
+    line = (f"{(rep.get('skin') or {}).get('bones', 0)} bones{('', ' (fingers on one hand)', ' (with fingers)')[hands]}, "
             + (f"{q['faces']:,} quads ({q['triangles']:,} triangles in the game)" if q else f"{rep.get('triangles', 0):,} triangles, no quads")
             + (f", clips: {', '.join(clips)}" if clips else ""))
     print()
@@ -7035,7 +7742,7 @@ def send_to_godot(settings, aid, quiet=False):
     rel = os.path.relpath(dest, proj).replace(os.sep, "/")
     if name != aid and not os.path.exists(dest + ".import"):     # never over import settings that are already there
         with open(dest + ".import", "w", encoding="utf-8") as f:
-            f.write(godot_rig_import("res://" + rel))
+            f.write(godot_rig_import("res://" + rel, glb_bones(dest)))
     ok(f"Sent to Godot: res://{rel} (Godot imports it when the editor next has focus).")
     if name != aid:
         print("    Drag it into a scene; its AnimationPlayer has idle, walk and run.")

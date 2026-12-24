@@ -1,6 +1,7 @@
 """Runs inside Blender: a plain test figure (1.8 m, capsule limbs, known joints) as a textured GLB with colour, normal
 and occlusion/roughness/metallic maps, like Misa's own exports. blender -b --python rig_figure.py -- out.glb pose
-pose: t (arms level), a (45 degrees), down (15 degrees from the body), sword (a, with a long blade in the right hand)."""
+pose: t (arms level), a (45 degrees), down (15 degrees from the body), sword (a, with a long blade in the right hand),
+close (straight down and grown together with the body), robe (a, in a robe down to the feet)."""
 import json, math, sys
 import bpy
 import numpy as np
@@ -8,7 +9,7 @@ from mathutils import Vector
 
 out, pose = sys.argv[sys.argv.index("--") + 1:]
 bpy.ops.wm.read_factory_settings(use_empty=True)
-ang = math.radians({"t": 0, "a": 45, "down": 72, "sword": 40}[pose])
+ang = math.radians({"t": 0, "a": 45, "down": 72, "sword": 40, "close": 88, "robe": 45}[pose])
 J = {"Neck": (0, 0, 1.52), "Head": (0, 0, 1.58)}
 tubes = [((0, 0, 0.98), (0, 0, 1.40), 0.135), ((0, 0, 1.40), (0, 0, 1.60), 0.055)]
 balls = [((0, -0.01, 1.68), 0.12)]
@@ -29,6 +30,9 @@ for a, b, r in tubes:
                                         rotation=(b - a).to_track_quat("Z", "Y").to_euler())
     objs.append(bpy.context.object)
     balls += [(a, r), (b, r)]
+if pose == "robe":
+    bpy.ops.mesh.primitive_cone_add(vertices=48, radius1=0.32, radius2=0.14, depth=1.02, location=(0, 0, 0.55))
+    objs.append(bpy.context.object)
 for p, r in balls:
     bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=12, radius=r, location=p)
     objs.append(bpy.context.object)
