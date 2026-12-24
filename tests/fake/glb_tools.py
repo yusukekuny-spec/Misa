@@ -33,7 +33,7 @@ def box(sx=0.6, sy=1.0, sz=0.4, min_y=0.0):
 
 
 def make_glb(path=None, size=(0.6, 1.0, 0.4), min_y=0.0, textured=True, uv=True, nan=False, bad_index=False,
-             scale_node=None, truncate=0):
+             scale_node=None, truncate=0, bones=()):
     pos, nor, uvs, idx = box(*size, min_y=min_y)
     if nan:
         pos[0] = (float("nan"), pos[0][1], pos[0][2])
@@ -77,6 +77,11 @@ def make_glb(path=None, size=(0.6, 1.0, 0.4), min_y=0.0, textured=True, uv=True,
         gl["images"] = [{"bufferView": bv, "mimeType": "image/png"}]
         gl["textures"] = [{"source": 0}]
         gl["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = {"index": 0}
+    if bones:                                       # a skeleton in name only: enough for the fake Godot
+        gl["nodes"] += [{"name": b} for b in bones]
+        gl["nodes"].append({"name": "Armature", "children": list(range(1, len(bones) + 1))})
+        gl["scenes"][0]["nodes"].append(len(gl["nodes"]) - 1)
+        gl["skins"] = [{"joints": list(range(1, len(bones) + 1))}]
     bin_ = b"".join(blobs)
     gl["bufferViews"], gl["accessors"], gl["buffers"] = views, accs, [{"byteLength": len(bin_)}]
     js = json.dumps(gl, separators=(",", ":")).encode()

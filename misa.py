@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.1.3"
+MISA_VERSION = "0.1.4"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -195,6 +195,7 @@ DEFAULT_SETTINGS = {
     # --- 3D (picture -> TRELLIS.2 -> Blender -> GLB for Godot)
     "model_3d": "",               # TRELLIS.2 diffusion model under models/ (blank = the INT8 file, else any)
     "engine_3d": "auto",          # auto | pixal3d | trellis2   (auto = Pixal3D when its files are there)
+    "rig_3d": "auto",             # auto | off   (auto = give characters a skeleton, skin and idle/walk/run clips)
     "kind_3d": "auto",            # auto | character | object   (character = more triangles, size by height, gentle clean-up)
     "res3d": "auto",              # auto | 512 | 1024 | 1536 | 2048   (TRELLIS.2 voxel resolution: detail vs memory)
     "faces_3d": 20000,            # triangle budget of the game model (ComfyUI decimates to it; Blender checks it)
@@ -228,6 +229,7 @@ SETTING_CHOICES = {
     "res3d": ("auto", "512", "1024", "1536", "2048"),
     "engine_3d": ("auto", "pixal3d", "trellis2"),
     "kind_3d": ("auto", "character", "object"),
+    "rig_3d": ("auto", "off"),
     "texture_size_3d": ("auto", "512", "1024", "2048", "4096"),
     "size_axis_3d": ("longest", "height"),
     "hipblaslt": ("auto", "off"),
@@ -4619,6 +4621,8 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
     history_add({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "kind": "3d", "asset": aid, "seed": seed,
                  "seconds": round(dt, 1), "files": [rel_to_root(raw)]})
     finish_asset(settings, hw, aid, quiet=quiet)
+    if kind == "character" and RT.overrides.get("rig_3d", settings.get("rig_3d")) == "auto" and qa_state(aid)[0] == "ok":
+        rig_asset(settings, hw, aid, quiet=quiet)
     return aid
 
 
@@ -5213,7 +5217,12 @@ def do_clean(obj):
     loose = [v for v in bm.verts if not v.link_faces]
     bmesh.ops.delete(bm, geom=loose, context="VERTS")
     # floaters: separate pieces much smaller than the main body (generators leave crumbs around the object)
+    # a GLB splits its vertices along UV seams, so pieces are joined by position: a small UV patch is not a floater
     bm.faces.ensure_lookup_table()
+    at = {}
+    for f in bm.faces:
+        for v in f.verts:
+            at.setdefault((round(v.co.x, 6), round(v.co.y, 6), round(v.co.z, 6)), []).append(f)
     seen, parts = set(), []
     for f in bm.faces:
         if f.index in seen:
@@ -5223,8 +5232,8 @@ def do_clean(obj):
         while stack:
             cur = stack.pop()
             part.append(cur)
-            for e in cur.edges:
-                for nb in e.link_faces:
+            for v in cur.verts:
+                for nb in at.pop((round(v.co.x, 6), round(v.co.y, 6), round(v.co.z, 6)), ()):
                     if nb.index not in seen:
                         seen.add(nb.index)
                         stack.append(nb)
@@ -5449,6 +5458,1049 @@ save_report()
 sys.exit(0 if rep["ok"] else 1)
 '''
 
+RIG_SCRIPT = r'''# Misa's rig step (runs inside Blender: blender --background --factory-startup --python this.py -- job.json).
+# Written out by misa.py; do not edit the copy in data/ (it is replaced on every run).
+# Job: take a finished standing character (game GLB: metres, base at the origin, facing -Y in Blender), rebuild it as
+# a clean quad mesh with its textures baked over, find the joints from the body's shape, build a skeleton with
+# Godot's humanoid bone names, skin it, add idle/walk/run clips, export the rigged GLB and an editable .blend, and
+# render test poses. Steps that fail are reported, never hidden.
+import contextlib, heapq, json, math, os, shutil, subprocess, sys, tempfile, time, traceback
+
+import bmesh
+import bpy
+import numpy as np
+from mathutils import Matrix, Quaternion, Vector
+from mathutils.bvhtree import BVHTree
+
+job = json.load(open(sys.argv[sys.argv.index("--") + 1], encoding="utf-8"))
+rep = {"blender": bpy.app.version_string, "errors": [], "warnings": [], "steps": {}}
+SIDES = (("Left", 1), ("Right", -1))         # the character's own left is +X when it faces -Y
+
+
+class Stop(Exception):
+    """A step the rest depends on failed; it is in the report already."""
+
+
+def save_report():
+    tmp = job["report"] + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(rep, f, indent=1)
+    os.replace(tmp, job["report"])
+
+
+def step(name, fn, *a, needed=True):
+    t0 = time.time()
+    try:
+        out = fn(*a)
+        rep["steps"][name] = round(time.time() - t0, 2)
+        return out
+    except Exception as e:    # noqa: BLE001 - every failure goes into the report
+        rep["errors" if needed else "warnings"].append(f"{name}: {type(e).__name__}: {e}")
+        rep["steps"][name] = "failed"
+        traceback.print_exc()
+        if needed:
+            raise Stop from e
+        return None
+
+
+def select_only(*objs):
+    bpy.ops.object.select_all(action="DESELECT")
+    for o in objs:
+        o.select_set(True)
+    bpy.context.view_layer.objects.active = objs[-1]
+
+
+def verts_np(me):
+    a = np.empty(len(me.vertices) * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", a)
+    return a.reshape(-1, 3).astype(np.float64)
+
+
+def tri_count(me):
+    return sum(len(p.vertices) - 2 for p in me.polygons)
+
+
+def bvh_of(me):
+    return BVHTree.FromPolygons([v.co for v in me.vertices], [tuple(p.vertices) for p in me.polygons])
+
+
+def do_import():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.import_scene.gltf(filepath=job["input"])
+    scene = bpy.context.scene
+    if any(o.type == "ARMATURE" for o in scene.objects):
+        raise RuntimeError("the model already has a skeleton")
+    meshes = [o for o in scene.objects if o.type == "MESH"]
+    if not meshes:
+        raise RuntimeError("the GLB has no mesh")
+    for o in meshes:
+        mw = o.matrix_world.copy()
+        o.parent = None
+        o.matrix_world = mw
+    select_only(*meshes)
+    if len(meshes) > 1:
+        bpy.ops.object.join()
+    obj = bpy.context.view_layer.objects.active
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+    for o in list(scene.objects):
+        if o is not obj:
+            bpy.data.objects.remove(o, do_unlink=True)
+    obj.name = obj.data.name = "source"
+    return obj
+
+
+# ---- quad mesh --------------------------------------------------------------------------------------------------
+def solid_copy(src, height):
+    """A closed, single-surface copy: what the quad remesher, the voxel grid and the skinning all need."""
+    ob = bpy.data.objects.new("solid", src.data.copy())
+    bpy.context.scene.collection.objects.link(ob)
+    ob.data.materials.clear()
+    bm = bmesh.new()                              # weld the UV seams and close small holes: the solid must not leak
+    bm.from_mesh(ob.data)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=height * 1e-5)
+    rep["open_edges"] = sum(1 for e in bm.edges if e.is_boundary)
+    if rep["open_edges"]:
+        bmesh.ops.holes_fill(bm, edges=[e for e in bm.edges if e.is_boundary], sides=0)
+    bmesh.ops.triangulate(bm, faces=[f for f in bm.faces if len(f.verts) > 4])
+    bm.to_mesh(ob.data)
+    bm.free()
+    select_only(ob)
+    ob.data.remesh_voxel_size = height / 300
+    bpy.ops.object.voxel_remesh()
+    if not ob.data.polygons:
+        raise RuntimeError("the solid copy is empty")
+    return ob
+
+
+def quad_worker():
+    """One attempt at the quad mesh, in its own Blender (see make_quads): npz in, npz out."""
+    d = np.load(job["solid"])
+    me = bpy.data.meshes.new("q")
+    me.from_pydata((d["v"] * 100).tolist(), [], d["f"].tolist())    # QuadriFlow calls edges under 0.1 mm "not manifold"
+    ob = bpy.data.objects.new("q", me)
+    bpy.context.scene.collection.objects.link(ob)
+    select_only(ob)
+    res = bpy.ops.object.quadriflow_remesh(mode="FACES", target_faces=job["faces"], use_mesh_symmetry=False,
+                                           use_preserve_sharp=False, use_preserve_boundary=False, seed=job["seed"])
+    if "FINISHED" not in res:
+        raise RuntimeError("the quad remesher refused the mesh")
+    f = np.array([(list(p.vertices) + [-1])[:4] for p in ob.data.polygons], dtype=np.int32)
+    np.savez(job["out"] + ".tmp.npz", v=verts_np(ob.data) / 100, f=f)
+    os.replace(job["out"] + ".tmp.npz", job["out"])
+
+
+def quad_mesh(name, v, f):
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(v.tolist(), [], [tuple(int(i) for i in q if i >= 0) for q in f])
+    me.update()
+    return me
+
+
+def free_gb():
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            return next(int(ln.split()[1]) for ln in f if ln.startswith("MemAvailable")) / 1048576
+    except (OSError, StopIteration, ValueError):
+        return 4.0
+
+
+def make_quads(solid, src, height, tris):
+    """QuadriFlow makes a good mesh most of the time, but now and then it pinches a finger or an arm shut. So several
+    attempts run side by side, each is measured against the model, and the best one is kept (or none)."""
+    tmp = tempfile.mkdtemp(prefix="quads-", dir=os.path.dirname(job["report"]))
+    runs = []
+    try:
+        f = np.array([tuple(p.vertices) if len(p.vertices) == 4 else tuple(p.vertices) + (-1,) for p in solid.data.polygons])
+        if (f < 0).any():
+            raise RuntimeError("the solid copy is not all quads")
+        np.savez(os.path.join(tmp, "solid.npz"), v=verts_np(solid.data), f=f)
+        faces = max(500, tris // 2)
+        n = int(job.get("quad_tries", 6))
+        waiting = [{"seed": i, "faces": int(faces * (1.0, 1.0, 1.1, 0.9, 1.0, 1.05)[i % 6])} for i in range(n)]
+        workers = max(1, min(6, os.cpu_count() or 1, int(free_gb() / 1.5)))    # an attempt takes about 1.2 GB
+        samples = [Vector(p) for p in verts_np(src.data)[::max(1, len(src.data.vertices) // 15000)]]
+        best = None
+        running, t_end = [], time.time() + float(job.get("quad_timeout", 600))
+        while (waiting or running) and time.time() < t_end:
+            while waiting and len(running) < workers:
+                w = waiting.pop(0)
+                w.update(worker=True, solid=os.path.join(tmp, "solid.npz"), out=os.path.join(tmp, f"q{w['seed']}.npz"),
+                         report=os.path.join(tmp, f"q{w['seed']}.json"))
+                with open(w["report"] + ".job", "w", encoding="utf-8") as fh:
+                    json.dump(w, fh)
+                w["proc"] = subprocess.Popen([bpy.app.binary_path, "--background", "--factory-startup", "--python",
+                                              os.path.abspath(__file__), "--", w["report"] + ".job"],
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                runs.append(w)
+                running.append(w)
+            time.sleep(0.2)
+            for w in [w for w in running if w["proc"].poll() is not None]:
+                running.remove(w)
+                if not os.path.isfile(w["out"]):
+                    continue
+                d = np.load(w["out"])
+                me = quad_mesh("try", d["v"], d["f"])
+                tree = bvh_of(me)
+                off = np.array([tree.find_nearest(p)[3] for p in samples]) / height
+                me_n = len(me.polygons)
+                bpy.data.meshes.remove(me)
+                w["score"] = (int((off > 0.007).sum()), float(off.max()))
+                if me_n >= 200 and (best is None or w["score"] < best["score"]):
+                    best = w
+            if best and best["score"][1] < 0.007:
+                break                                    # nothing lost anywhere: no need for the other attempts
+        if not best:
+            raise RuntimeError("the quad remesher gave no mesh")
+        rep["quad_tries"] = {str(w["seed"]): [w["score"][0], round(w["score"][1] * height * 1000, 1)] for w in runs if "score" in w}
+        lost, worst = best["score"]
+        if lost > 0.004 * len(samples) or worst > 0.035:
+            raise RuntimeError(f"the best of {len(rep['quad_tries'])} quad meshes loses parts (up to {worst * height * 1000:.0f} mm off)")
+        d = np.load(best["out"])
+        me = quad_mesh(job["name"], d["v"], d["f"])
+    finally:
+        for w in runs:
+            if w["proc"].poll() is None:
+                w["proc"].kill()
+                w["proc"].wait()
+        shutil.rmtree(tmp, ignore_errors=True)
+    ob = bpy.data.objects.new(job["name"], me)
+    bpy.context.scene.collection.objects.link(ob)
+    select_only(ob)
+    # back onto the original surface, without the solid copy's small rounding
+    m = ob.modifiers.new("fit", "SHRINKWRAP")
+    m.target, m.wrap_method = src, "NEAREST_SURFACEPOINT"
+    bpy.ops.object.modifier_apply(modifier=m.name)
+    ob.data.polygons.foreach_set("use_smooth", [True] * len(ob.data.polygons))
+    quads = sum(1 for p in ob.data.polygons if len(p.vertices) == 4)
+    rep["quads"] = {"faces": len(ob.data.polygons), "quad_share": round(quads / len(ob.data.polygons), 4),
+                    "triangles": tri_count(ob.data), "worst_mm": round(worst * height * 1000, 1), "spots": lost}
+    return ob
+
+
+def bake_textures(src, dst, height):
+    """New UVs for the quad mesh, then colour, metallic/roughness/occlusion and normals baked from the source."""
+    select_only(dst)
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.uv.smart_project(angle_limit=math.radians(66), island_margin=0.003, area_weight=0.0)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    sizes = [max(i.size) for i in bpy.data.images if i.size[0]]
+    if not sizes or not src.data.uv_layers:
+        dst.data.materials.clear()
+        for m in src.data.materials:
+            dst.data.materials.append(m)
+        rep["textures"] = 0
+        return
+    px = min(4096, max(sizes))
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    scene.cycles.samples = 1
+    mat = bpy.data.materials.new(job["name"])
+    mat.use_nodes = True
+    nt = mat.node_tree
+    bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+    dst.data.materials.clear()
+    dst.data.materials.append(mat)
+    has_orm = has_ao = has_nrm = False
+    restore = []
+    for m in {m for m in src.data.materials if m and m.node_tree}:
+        t = m.node_tree
+        bs = next((n for n in t.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        out = next((n for n in t.nodes if n.type == "OUTPUT_MATERIAL"), None)
+        if not bs or not out:
+            continue
+        em = t.nodes.new("ShaderNodeEmission")
+        orm = t.nodes.new("ShaderNodeCombineColor")
+        ao = next((n for g in t.nodes if g.type == "GROUP" for n in g.inputs if n.name == "Occlusion" and n.is_linked), None)
+        for sock, ch in ((ao, 0), (bs.inputs["Roughness"], 1), (bs.inputs["Metallic"], 2)):
+            if sock is not None and sock.is_linked:
+                t.links.new(sock.links[0].from_socket, orm.inputs[ch])
+                has_orm = True
+                has_ao = has_ao or ch == 0
+            else:
+                orm.inputs[ch].default_value = 1.0 if sock is None else sock.default_value
+        has_nrm = has_nrm or bs.inputs["Normal"].is_linked
+        restore.append((t, bs, out, em, orm))
+    # what the quads cannot hold (the finer source's shape) goes into a normal map even if the source had none
+    jobs = [("color", "EMIT", "sRGB"), ("normal", "NORMAL", "Non-Color")] + ([("orm", "EMIT", "Non-Color")] if has_orm else [])
+    select_only(src, dst)
+    nodes = {}
+    for name, kind, space in jobs:
+        img = bpy.data.images.new(f"{job['name']}_{name}", px, px, alpha=False)
+        img.colorspace_settings.name = space
+        tex = nt.nodes.new("ShaderNodeTexImage")
+        tex.image = img
+        nt.nodes.active = tex
+        for t, bs, out, em, orm in restore:
+            if name == "color":
+                c = bs.inputs["Base Color"]
+                if c.is_linked:
+                    t.links.new(c.links[0].from_socket, em.inputs["Color"])
+                else:
+                    em.inputs["Color"].default_value = c.default_value
+            elif name == "orm":
+                t.links.new(orm.outputs[0], em.inputs["Color"])
+            t.links.new((bs if name == "normal" else em).outputs[0], out.inputs["Surface"])
+        bpy.ops.object.bake(type=kind, use_selected_to_active=True, cage_extrusion=height * 0.008,
+                            max_ray_distance=height * 0.03, margin=max(4, px // 128))
+        img.pack()
+        nodes[name] = tex
+    nt.links.new(nodes["color"].outputs[0], bsdf.inputs["Base Color"])
+    nm = nt.nodes.new("ShaderNodeNormalMap")
+    nt.links.new(nodes["normal"].outputs[0], nm.inputs["Color"])
+    nt.links.new(nm.outputs[0], bsdf.inputs["Normal"])
+    if has_orm:
+        sep = nt.nodes.new("ShaderNodeSeparateColor")
+        nt.links.new(nodes["orm"].outputs[0], sep.inputs[0])
+        nt.links.new(sep.outputs[1], bsdf.inputs["Roughness"])
+        nt.links.new(sep.outputs[2], bsdf.inputs["Metallic"])
+        if has_ao:
+            grp = bpy.data.node_groups.new("glTF Material Output", "ShaderNodeTree")   # the exporter's name for AO
+            grp.interface.new_socket("Occlusion", in_out="INPUT", socket_type="NodeSocketFloat")
+            g = nt.nodes.new("ShaderNodeGroup")
+            g.node_tree = grp
+            nt.links.new(sep.outputs[0], g.inputs["Occlusion"])
+    else:
+        bs = restore[0][1] if restore else None
+        for k in ("Roughness", "Metallic"):
+            bsdf.inputs[k].default_value = bs.inputs[k].default_value if bs else (1.0 if k == "Roughness" else 0.0)
+    rep["textures"] = px
+    rep["maps"] = sorted(nodes)
+
+
+# ---- where the joints are ---------------------------------------------------------------------------------------
+class Body:
+    """The character as filled voxels, and what can be measured on them. Indices are (x, y, z)."""
+
+    def __init__(self, solid):
+        v = verts_np(solid.data)
+        self.lo, self.hi = v.min(0), v.max(0)
+        self.h = float(self.hi[2] - self.lo[2])
+        self.s = self.h / 150
+        self.org = self.lo - 1.5 * self.s
+        n = np.ceil((self.hi - self.org) / self.s).astype(int) + 2
+        self.occ = np.zeros(n, dtype=bool)
+        tree = bvh_of(solid.data)
+        up, y0 = Vector((0, 1, 0)), float(self.lo[1]) - self.s
+        for i in range(n[0]):
+            x = self.org[0] + (i + 0.5) * self.s
+            for k in range(n[2]):
+                z = self.org[2] + (k + 0.5) * self.s
+                hits, y = [], y0
+                while len(hits) < 64:
+                    loc = tree.ray_cast(Vector((x, y, z)), up)[0]
+                    if loc is None:
+                        break
+                    hits.append(loc.y)
+                    y = loc.y + 1e-5
+                for a, b in zip(hits[::2], hits[1::2]):
+                    ja, jb = int(math.floor((a - self.org[1]) / self.s)), int(math.floor((b - self.org[1]) / self.s))
+                    self.occ[i, ja:jb + 1, k] = True
+        self.n = n
+        # clearance: how many voxels deep inside the body (paths run through the middle of a limb)
+        self.depth = np.zeros(n, dtype=np.int16)
+        cur = self.occ.copy()
+        while cur.any():
+            self.depth += cur
+            e = cur.copy()
+            for ax in range(3):
+                e &= np.roll(cur, 1, ax) & np.roll(cur, -1, ax)
+            cur = e
+        if self.depth.max() * self.s < 0.025 * self.h:
+            raise RuntimeError("the model is hollow or has large holes, so no skeleton fits inside")
+
+    def pos(self, idx):
+        return self.org + (np.asarray(idx, dtype=float) + 0.5) * self.s
+
+    def kz(self, z):
+        return int(np.clip((z - self.org[2]) / self.s, 0, self.n[2] - 1))
+
+    def ix(self, x):
+        return (x - self.org[0]) / self.s - 0.5
+
+    def parts(self, k):
+        """The separate areas of the slice at height index k: list of (n, 2) arrays of (x, y), biggest first."""
+        todo = {(int(a), int(b)) for a, b in np.argwhere(self.occ[:, :, k])}
+        out = []
+        while todo:
+            st = [todo.pop()]
+            part = []
+            while st:
+                a, b = st.pop()
+                part.append((a, b))
+                for da in (-1, 0, 1):
+                    for db in (-1, 0, 1):
+                        q = (a + da, b + db)
+                        if q in todo:
+                            todo.remove(q)
+                            st.append(q)
+            out.append(np.array(part))
+        out.sort(key=len, reverse=True)
+        return [p for p in out if len(p) >= 4]
+
+    def walk(self, starts, allowed, centred=False):
+        """Shortest ways through the body from `starts`: (cost array, previous-voxel dict). centred = prefer the
+        middle of the limb over the skin."""
+        steps = [(a, b, c_, math.sqrt(a * a + b * b + c_ * c_)) for a in (-1, 0, 1) for b in (-1, 0, 1) for c_ in (-1, 0, 1)
+                 if (a, b, c_) != (0, 0, 0)]
+        cost = np.full(self.n, np.inf)
+        prev = {}
+        heap = []
+        for p in starts:
+            p = tuple(int(i) for i in p)
+            cost[p] = 0
+            heap.append((0.0, p))
+        heapq.heapify(heap)
+        while heap:
+            d, p = heapq.heappop(heap)
+            if d > cost[p]:
+                continue
+            for a, b, c_, w in steps:
+                q = (p[0] + a, p[1] + b, p[2] + c_)
+                if not allowed[q]:
+                    continue
+                nd = d + (w * (1 + 6.0 / float(self.depth[q]) ** 2) if centred else w)
+                if nd < cost[q]:
+                    cost[q] = nd
+                    prev[q] = p
+                    heapq.heappush(heap, (nd, q))
+        return cost, prev
+
+
+def smooth(a, r=3):
+    k = np.ones(2 * r + 1) / (2 * r + 1)
+    return np.convolve(np.pad(a, r, mode="edge"), k, mode="valid")
+
+
+def find_joints(body):
+    """Joint positions (metres) from the shape: legs and crotch, neck, then the arms as the farthest reach from the
+    chest. Anything that cannot be seen falls back to normal proportions, and says so."""
+    h, s, notes = body.h, body.s, []
+    base = body.lo[2]
+    slices = {}
+
+    def parts(k):
+        if k not in slices:
+            slices[k] = body.parts(k)
+        return slices[k]
+
+    # the trunk, followed from the head down: in each slice the area that continues the one above
+    top = body.kz(base + h * 0.985)
+    trunk, last = {}, None
+    for k in range(top, body.kz(base + h * 0.30), -1):
+        ps = parts(k)
+        if not ps:
+            continue
+        if last is None:
+            best = ps[0]
+        else:
+            keys = {(int(a), int(b)) for a, b in last}
+            best = max(ps, key=lambda p: sum((int(a), int(b)) in keys for a, b in p))
+        trunk[k] = last = best
+    zs = np.array(sorted(trunk))
+    width = smooth(np.array([np.ptp(trunk[k][:, 0]) + 1.0 for k in zs], dtype=float), 1) * s
+    area = smooth(np.array([len(trunk[k]) for k in zs], dtype=float), 1)
+    mid = np.array([trunk[k][:, 0].mean() for k in zs])
+
+    # neck: the slimmest place between a head above it and shoulders below it
+    best, neck = 0.0, None
+    for i, k in enumerate(zs):
+        f = (body.pos((0, 0, k))[2] - base) / h
+        if not 0.5 < f < 0.93:
+            continue
+        above, below = area[i:].max(), area[max(0, i - int(0.14 * h / s)):i + 1].max()
+        score = min(above, below) / max(area[i], 1.0)
+        if score > best * 1.001:
+            best, neck = score, k
+    if neck is None or best < 1.25:
+        neck = body.kz(base + h * 0.84)
+        notes.append("the neck is hidden (hair, hood or armour); its height is a guess from normal proportions")
+    zneck = float(body.pos((0, 0, neck))[2])
+    nz = zneck - base                                  # floor to neck: the scale for everything below the head
+    x0 = float(np.median(mid[(zs >= neck - 0.02 * h / s)]))
+    x0m = body.org[0] + (x0 + 0.5) * s
+
+    # legs: two areas, one on each side of the middle, up to where they join
+    def legs(k):
+        found = {}
+        reach = (0.24 if k > body.kz(base + 0.25 * nz) else 0.36) * nz      # feet may stand wide
+        for p in parts(k):
+            if len(p) > 0.004 * (nz / s) ** 2 and p[:, 0].min() < x0 - 0.03 * nz / s and p[:, 0].max() > x0 + 0.03 * nz / s:
+                return None                             # one area across the middle: the trunk or a robe
+            cx = p[:, 0].mean() - x0
+            sd = 1 if cx > 0 else -1
+            if abs(cx) * s < reach and len(p) > 0.0012 * (nz / s) ** 2 and p[:, 0].min() - 1 <= x0 + (reach - 0.07 * nz) / s \
+                    and p[:, 0].max() + 1 >= x0 - (reach - 0.07 * nz) / s:
+                found.setdefault(sd, p)
+        return found if len(found) == 2 else None
+
+    crotch, seen, tried = None, 0, 0
+    for k in range(body.kz(base + 0.10 * nz), body.kz(base + 0.68 * nz)):
+        tried += 1
+        if legs(k):
+            seen += 1
+            crotch = k
+    zcrotch = float(body.pos((0, 0, crotch))[2]) if crotch else 0.0
+    robe = seen < 0.45 * tried * 0.6
+    if robe or not 0.36 * nz < zcrotch - base < 0.68 * nz:
+        if robe:
+            notes.append("the legs are hidden (robe, skirt or long coat); leg bones are placed by normal proportions")
+        zcrotch = base + 0.555 * nz
+    zhip = max(zcrotch + 0.045 * nz, base + 0.56 * nz)
+    J = {}
+
+    def trunk_y(z):
+        p = trunk.get(body.kz(z))
+        if p is None:
+            p = trunk[int(zs[np.argmin(abs(zs - body.kz(z)))])]
+        core = p[abs(p[:, 0] - x0) < 0.06 * nz / s]
+        core = core if len(core) else p
+        return body.org[1] + ((core[:, 1].min() + core[:, 1].max()) / 2 + 0.5) * s
+
+    # the trunk's half width without the arms: the narrow waist-to-chest slices
+    a, b = body.kz(zhip + 0.25 * (zneck - zhip)), body.kz(zhip + 0.65 * (zneck - zhip))
+    half = float(np.median(width[(zs >= a) & (zs <= b)])) / 2
+    shx = float(np.clip(half * 1.12, 0.10 * nz, 0.16 * nz))
+
+    # arms: from the chest, the farthest point on each side that is neither head nor leg
+    allowed = body.occ.copy()
+    allowed[:, :, neck:] = False
+    kc = body.kz(zcrotch)
+    leg_vox = {1: np.zeros(body.n, dtype=bool), -1: np.zeros(body.n, dtype=bool)}
+    for k in range(0, kc + 1):
+        lg = None if robe else legs(k)
+        if lg:
+            for sd, p in lg.items():
+                leg_vox[sd][p[:, 0], p[:, 1], k] = True
+        else:
+            for p in parts(k):                          # feet or a hem: everything near the middle line belongs to the legs
+                near = p[abs(p[:, 0] - x0) * s < 0.24 * nz]
+                if len(near) * 2 > len(p):
+                    for sd in (1, -1):
+                        q = p[(p[:, 0] - x0) * sd > 0]
+                        leg_vox[sd][q[:, 0], q[:, 1], k] = True
+    allowed &= ~(leg_vox[1] | leg_vox[-1])
+    zchest = zneck - 0.13 * nz
+    kch = body.kz(zchest)
+    ych = int(round((trunk_y(zchest) - body.org[1]) / s - 0.5))
+    seeds = np.argwhere(allowed[:, :, kch])
+    if not len(seeds):
+        raise RuntimeError("no chest found: is this a standing character?")
+    start = seeds[np.argmin((seeds[:, 0] - x0) ** 2 + (seeds[:, 1] - ych) ** 2)]
+    start = (int(start[0]), int(start[1]), kch)
+    dist, _ = body.walk([start], allowed)
+    _, prev = body.walk([start], allowed, centred=True)
+    arms = {}
+    for name, sd in SIDES:
+        side = (np.arange(body.n[0])[:, None, None] - x0) * sd > shx / s
+        d = np.where(np.isfinite(dist) & side, dist, -1.0)
+        tip = tuple(int(i) for i in np.unravel_index(np.argmax(d), d.shape))
+        path = [tip]
+        while path[-1] in prev:
+            path.append(prev[path[-1]])
+        pts = np.array([body.pos(p) for p in reversed(path)])
+        for ax in range(3):
+            pts[:, ax] = smooth(pts[:, ax], 3) if len(pts) > 7 else pts[:, ax]
+        out = np.where((pts[:, 0] - x0m) * sd < shx)[0]
+        arm = pts[out[-1] + 1 if len(out) else 0:]
+        if len(arm) > 2:                                # the joint sits just under the top of the shoulder, not in the armpit
+            i = int(round((x0 * s + sd * shx) / s))
+            cols = np.argwhere(allowed[i - 1:i + 2, :, body.kz(zneck - 0.30 * nz):])
+            if len(cols):
+                topz = float(body.pos((0, 0, cols[:, 2].max() + body.kz(zneck - 0.30 * nz)))[2])
+                cy = body.org[1] + (np.median(cols[cols[:, 2] >= cols[:, 2].max() - 3][:, 1]) + 0.5) * s
+                sh = np.array([x0m + sd * shx, cy, topz - 0.05 * nz])
+                arm = np.vstack([sh, arm[np.linalg.norm(arm - sh, axis=1).argmin():]])
+                far = np.linalg.norm(arm - sh, axis=1) > 0.09 * nz
+                arm = np.vstack([sh, arm[np.argmax(far):]]) if far.any() else arm
+        length = float(np.linalg.norm(np.diff(arm, axis=0), axis=1).sum()) if len(arm) > 2 else 0.0
+        arms[name] = (sd, arm, length)
+    want = 0.53 * nz                                    # shoulder to fingertips on a normal body
+    lens = {n: a_[2] for n, a_ in arms.items()}
+    armset = {}
+    for name, (sd, arm, length) in arms.items():
+        other = lens["Right" if name == "Left" else "Left"]
+        if length < 0.30 * nz:
+            notes.append(f"the {name.lower()} arm is not separate from the body; its bones are a guess, and it will not "
+                         "move cleanly. A picture with the arms held away from the body fixes that")
+            y = trunk_y(zchest)
+            sh = np.array([x0m + sd * shx, y, zneck - 0.035 * nz])
+            J[name + "UpperArm"] = sh
+            J[name + "LowerArm"] = sh + (sd * 0.05 * nz, 0, -0.20 * nz)
+            J[name + "Hand"] = sh + (sd * 0.075 * nz, -0.02 * nz, -0.38 * nz)
+            J[name + "HandEnd"] = sh + (sd * 0.08 * nz, -0.03 * nz, -0.48 * nz)
+            continue
+        use = length
+        if length > 0.66 * nz:                          # reaches farther than an arm: a weapon, staff or long sleeve
+            use = other if 0.36 * nz < other < 0.62 * nz else want
+            notes.append(f"the {name.lower()} hand seems to hold something (it moves with the hand)")
+        cum = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(arm, axis=0), axis=1))])
+
+        def at(d, arm=arm, cum=cum):
+            return np.array([np.interp(d, cum, arm[:, i]) for i in range(3)])
+        J[name + "UpperArm"], J[name + "LowerArm"] = at(0), at(use * 0.42)
+        J[name + "Hand"], J[name + "HandEnd"] = at(use * 0.755), at(use * 0.97)
+        # everything beyond the shoulder / the wrist, so that a hand never drags the thigh next to it
+        for part, frac in (("arm", 0.10), ("hand", 0.74)):
+            c0 = at(use * frac)
+            nrm = at(use * min(1, frac + 0.1)) - at(max(0, use * (frac - 0.1)))
+            nrm /= np.linalg.norm(nrm) + 1e-9
+            i0 = np.argwhere(body.occ)
+            rel = body.pos(i0) - c0
+            cut = (abs(rel @ nrm) < 1.2 * s) & (np.linalg.norm(rel, axis=1) < 0.09 * nz)
+            free = allowed.copy()
+            free[tuple(i0[cut].T)] = False
+            seed = tuple(int(i) for i in np.round((arm[-1] - body.org) / s - 0.5))
+            if free[seed] and not (part == "arm" and cut.sum() == 0):
+                reach, _ = body.walk([seed], free)
+                got = np.isfinite(reach)
+                if not got[start]:                      # the cut really separated it
+                    armset[(name, part)] = got
+
+    # shoulders: collar bones start next to the neck
+    for name, sd in SIDES:
+        up = J[name + "UpperArm"]
+        J[name + "Shoulder"] = np.array([x0m + sd * 0.02 * nz, trunk_y(zchest), min(zneck - 0.03 * nz, up[2] + 0.03 * nz)])
+
+    # legs
+    turned = 0
+    for name, sd in SIDES:
+        def leg_at(z, sd=sd):
+            lg = None if robe else legs(body.kz(z))
+            if lg:
+                p = lg[sd]
+                return np.array([body.org[0] + (p[:, 0].mean() + 0.5) * s,
+                                 body.org[1] + ((p[:, 1].min() + p[:, 1].max()) / 2 + 0.5) * s, z])
+            return None
+        zk, za = base + (zhip - base) * 0.53, base + 0.055 * nz
+        thigh = leg_at(zcrotch - 0.04 * nz)
+        knee, ank = leg_at(zk), leg_at(za)
+        hx = float(np.clip(abs((thigh[0] if thigh is not None else x0m + sd * 0.062 * nz) - x0m), 0.045 * nz, 0.085 * nz))
+        J[name + "UpperLeg"] = np.array([x0m + sd * hx, trunk_y(zhip), zhip])
+        J[name + "LowerLeg"] = knee if knee is not None else np.array([x0m + sd * hx, trunk_y(zhip), zk])
+        if ank is None:
+            ank = np.array([J[name + "LowerLeg"][0], J[name + "LowerLeg"][1], za])
+        foot = np.argwhere(leg_vox[sd][:, :, :body.kz(base + 0.045 * nz) + 1])
+        if len(foot) > 5 and not robe:
+            fy = body.org[1] + (foot[:, 1].min() + 0.5) * s
+            front = foot[foot[:, 1] <= foot[:, 1].min() + 3]
+            tx = body.org[0] + (front[:, 0].mean() + 0.5) * s
+            heel = body.org[1] + (foot[:, 1].max() + 0.5) * s
+            if ank[1] - fy < 0.55 * (heel - ank[1]):
+                turned += 1
+            fy = max(fy, heel - 0.24 * nz)
+            ank[1] = heel + (fy - heel) * 0.27
+        else:
+            tx, fy = ank[0], ank[1] - 0.12 * nz
+        J[name + "Foot"] = ank
+        toe = np.array([tx, fy, base + 0.012 * nz])
+        J[name + "Toes"] = ank + (toe - ank) * 0.68
+        J[name + "Toes"][2] = base + 0.02 * nz
+        J[name + "ToesEnd"] = toe
+
+    if turned == 2:
+        notes.append("the feet point backwards: the model may face away from the front, and would walk backwards")
+    # spine: an even curve from the hips to the neck, through the middle of the trunk
+    zh = zhip + 0.02 * nz
+    for i, n in enumerate(("Hips", "Spine", "Chest", "UpperChest", "Neck")):
+        z = zh + (zneck - zh) * (0, 0.16, 0.38, 0.62, 0.97)[i]
+        J[n] = np.array([x0m, trunk_y(z), z])
+    ys = smooth(np.array([J[n][1] for n in ("Hips", "Spine", "Chest", "UpperChest", "Neck")]), 1)
+    for n, y in zip(("Hips", "Spine", "Chest", "UpperChest", "Neck"), ys):
+        J[n][1] = y
+    J["Head"] = np.array([x0m, (J["Neck"][1] + trunk_y(zneck + 0.03 * nz)) / 2, zneck + 0.035 * nz])
+    J["HeadEnd"] = np.array([x0m, J["Head"][1], base + h * 0.995])
+    rep["body"] = {"height_m": round(h, 3), "neck": round(nz / h, 3), "crotch": round((zcrotch - base) / h, 3),
+                   "legs_visible": not robe, "arm_m": {k: round(v, 3) for k, v in lens.items()}}
+    rep["warnings"] += notes
+    return J, {"leg": leg_vox, "arm": armset, "kc": kc, "robe": robe, "nz": nz}
+
+
+def stand_on_origin(src, solid, body, J):
+    """A weapon or a cape shifts the middle of the model's box; a game character turns around its own hips."""
+    move = np.array([-J["Hips"][0], -J["Hips"][1], 0.0])
+    for ob in (src, solid):
+        ob.data.transform(Matrix.Translation(Vector(move)))
+        ob.data.update()
+    for a in [body.org, body.lo, body.hi] + list(J.values()):
+        a += move
+    rep["joints"] = {k: [round(float(c_), 4) for c_ in v] for k, v in J.items()}
+    rep["moved_m"] = [round(float(c_), 3) for c_ in move]
+
+
+# ---- skeleton and skin ------------------------------------------------------------------------------------------
+BONES = [("Hips", None, "Spine"), ("Spine", "Hips", "Chest"), ("Chest", "Spine", "UpperChest"),
+         ("UpperChest", "Chest", "Neck"), ("Neck", "UpperChest", "Head"), ("Head", "Neck", "HeadEnd")]
+for _s in ("Left", "Right"):
+    BONES += [(_s + "Shoulder", "UpperChest", _s + "UpperArm"), (_s + "UpperArm", _s + "Shoulder", _s + "LowerArm"),
+              (_s + "LowerArm", _s + "UpperArm", _s + "Hand"), (_s + "Hand", _s + "LowerArm", _s + "HandEnd"),
+              (_s + "UpperLeg", "Hips", _s + "LowerLeg"), (_s + "LowerLeg", _s + "UpperLeg", _s + "Foot"),
+              (_s + "Foot", _s + "LowerLeg", _s + "Toes"), (_s + "Toes", _s + "Foot", _s + "ToesEnd")]
+
+
+def make_armature(J):
+    arm = bpy.data.armatures.new("Armature")
+    ob = bpy.data.objects.new("Armature", arm)
+    bpy.context.scene.collection.objects.link(ob)
+    select_only(ob)
+    bpy.ops.object.mode_set(mode="EDIT")
+    for name, parent, end in BONES:
+        b = arm.edit_bones.new(name)
+        b.head, b.tail = Vector(J[name]), Vector(J[end])
+        if b.length < 1e-3:
+            b.tail = b.head + Vector((0, 0, 0.01))
+        b.align_roll(Vector((0, -1, 0)) if abs(b.vector.normalized().y) < 0.8 else Vector((0, 0, 1)))
+        if parent:
+            b.parent = arm.edit_bones[parent]
+    bpy.ops.object.mode_set(mode="OBJECT")
+    return ob
+
+
+def skin(obj, arm_ob, solid, body, marks, J):
+    """Blender's heat weights, made on the closed solid copy (they need one), carried to the quad mesh; then the body
+    parts found above keep every limb from pulling on what merely hangs next to it."""
+    names = [b[0] for b in BONES]
+    col = {n: i for i, n in enumerate(names)}
+    select_only(solid)
+    solid.data.remesh_voxel_size = body.h / 180      # even points: a decimated flat side has none in its middle
+    bpy.ops.object.voxel_remesh()
+    select_only(solid, arm_ob)
+    bpy.ops.object.parent_set(type="ARMATURE_AUTO")
+    W = np.zeros((len(solid.data.vertices), len(names)))
+    gi = {g.index: col[g.name] for g in solid.vertex_groups if g.name in col}
+    for v in solid.data.vertices:
+        for g in v.groups:
+            if g.group in gi:
+                W[v.index, gi[g.group]] = g.weight
+    good = W.sum(1) > 1e-4
+    rep["heat_share"] = round(float(good.mean()), 4)
+    P = verts_np(obj.data)
+    seg = [(np.array(J[n]), np.array(J[e])) for n, _p, e in BONES]
+    if good.mean() > 0.5:
+        from mathutils.kdtree import KDTree
+        idx = np.where(good)[0]
+        kd = KDTree(len(idx))
+        for i in idx:
+            kd.insert(solid.data.vertices[int(i)].co, int(i))
+        kd.balance()
+        w = np.zeros((len(P), len(names)))
+        for i, p in enumerate(P):
+            for _co, j, d in kd.find_n(Vector(p), 4):
+                w[i] += W[j] / (d + 1e-4)
+    else:
+        rep["warnings"].append("Blender's heat weights failed; simple distance weights were used")
+        d = np.stack([np.linalg.norm(P - (a + np.clip(((P - a) @ (b - a)) / max(1e-9, (b - a) @ (b - a)), 0, 1)[:, None] * (b - a)), axis=1)
+                      for a, b in seg], 1)
+        w = 1.0 / (d + 0.01) ** 6
+    w /= w.sum(1, keepdims=True)
+
+    occ = np.argwhere(body.occ)
+    from mathutils.kdtree import KDTree
+    kd = KDTree(len(occ))
+    for i, p in enumerate(body.pos(occ)):
+        kd.insert(Vector(p), i)
+    kd.balance()
+    vox = occ[[kd.find(Vector(p))[1] for p in P]]
+    at = tuple(vox.T)
+    full = w.copy()
+    for s_, sd in SIDES:
+        inarm = marks["arm"].get((s_, "arm"))
+        lower = [col[s_ + "LowerArm"], col[s_ + "Hand"]]
+        if inarm is not None:
+            inside = inarm[at]
+            w[np.ix_(~inside, lower)] = 0
+            # the trunk follows the upper arm only close to the shoulder, not all along an arm that hangs beside it
+            near = np.clip((0.19 * marks["nz"] - np.linalg.norm(P - J[s_ + "UpperArm"], axis=1)) / (0.09 * marks["nz"]), 0, 1)
+            w[~inside, col[s_ + "UpperArm"]] *= near[~inside]
+            others = [i for i, n in enumerate(names) if n not in (s_ + "Shoulder", s_ + "UpperArm", s_ + "LowerArm", s_ + "Hand",
+                                                                  "UpperChest", "Chest")]
+            w[np.ix_(inside, others)] = 0
+        hand = marks["arm"].get((s_, "hand"))
+        if hand is not None:                           # the hand and what it holds move as one piece
+            inside = hand[at]
+            w[inside] = 0
+            w[inside, col[s_ + "Hand"]] = 1
+        if marks["robe"]:
+            continue
+        inleg = marks["leg"][-sd][at] & (vox[:, 2] < marks["kc"] - 2)
+        w[np.ix_(inleg, [col[s_ + b] for b in ("UpperLeg", "LowerLeg", "Foot", "Toes")])] = 0
+    lost = w.sum(1) < 1e-4
+    w[lost] = full[lost]
+    w /= w.sum(1, keepdims=True)
+    # a few rounds of smoothing over the edges, then the 4 strongest bones
+    e = np.empty(len(obj.data.edges) * 2, dtype=np.int64)
+    obj.data.edges.foreach_get("vertices", e)
+    # points split along texture seams are one point here, or the skin opens at the seams
+    _u, one, same = np.unique(np.round(P, 5), axis=0, return_index=True, return_inverse=True)
+    same = same.ravel()
+    e = same[e.reshape(-1, 2)]
+    many = np.bincount(same)[:, None]
+    joined = np.zeros((len(one), len(names)))
+    np.add.at(joined, same, w)
+    w = joined / many
+    deg = np.bincount(e.ravel(), minlength=len(w))[:, None].clip(1)
+    # a robe or skirt is one piece of cloth over two legs: blend it much further, or it tears between them
+    cloth = (vox[one, 2] < marks["kc"] + 6)[:, None] if marks["robe"] else None
+    for i in range(60 if marks["robe"] else 4):
+        was = w
+        acc = np.zeros_like(w)
+        np.add.at(acc, e[:, 0], w[e[:, 1]])
+        np.add.at(acc, e[:, 1], w[e[:, 0]])
+        w = 0.5 * w + 0.5 * acc / deg
+        if i >= 4:
+            w = np.where(cloth, w, was)
+    drop = np.argsort(w, axis=1)[:, :-4]
+    np.put_along_axis(w, drop, 0, axis=1)
+    w[w < 0.01] = 0
+    w /= w.sum(1, keepdims=True)
+    w = w[same]
+    obj.vertex_groups.clear()
+    for i, n in enumerate(names):
+        g = obj.vertex_groups.new(name=n)
+        for v in np.where(w[:, i] > 0)[0]:
+            g.add([int(v)], float(w[v, i]), "REPLACE")
+    mod = obj.modifiers.new("Armature", "ARMATURE")
+    mod.object = arm_ob
+    obj.parent = arm_ob
+    rep["skin"] = {"vertices": len(P), "bones": len(names), "unused_bones": [n for i, n in enumerate(names) if not (w[:, i] > 0.05).any()]}
+    bpy.data.objects.remove(solid, do_unlink=True)
+
+
+# ---- clips --------------------------------------------------------------------------------------------------------
+def make_clips(arm_ob, J, robe):
+    """idle, walk and run, in place, looping: rotations in the character's own axes so they fit any proportions."""
+    scene = bpy.context.scene
+    scene.render.fps = 30
+    pb = arm_ob.pose.bones
+    rest = {b.name: b.bone.matrix_local.to_3x3() for b in pb}
+    leg = float(J["LeftUpperLeg"][2])
+    X, Y, Z = Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1))
+
+    def R(ax, deg):
+        return Matrix.Rotation(math.radians(deg), 3, ax)
+
+    def hang(side, sd, out):
+        """The turn that brings an arm from its modelled pose to hanging at the side."""
+        d = Vector(J[side + "LowerArm"] - J[side + "UpperArm"]).normalized()
+        t = Vector((sd * math.sin(math.radians(out)), 0, -math.cos(math.radians(out))))
+        return d.rotation_difference(t).to_matrix()
+
+    def straight(side, sd, bend):
+        up = Vector(J[side + "LowerArm"] - J[side + "UpperArm"]).normalized()
+        lo = Vector(J[side + "Hand"] - J[side + "LowerArm"]).normalized()
+        return hang(side, sd, 9).inverted() @ R(X, -bend) @ hang(side, sd, 9) @ lo.rotation_difference(up).to_matrix()
+
+    # +X turns lift the front of a downward limb backwards; forward swing is a negative turn about X
+    def idle(t):
+        b = math.sin(2 * math.pi * t)
+        p = {"Spine": R(X, 0.6 * b), "UpperChest": R(X, -1.0 * b), "Head": R(X, 0.5 * b) @ R(Z, 1.5 * math.sin(2 * math.pi * t + 0.8))}
+        for side, sd in SIDES:
+            p[side + "UpperArm"] = R(Y, -sd * 0.8 * b) @ hang(side, sd, 9)
+            p[side + "LowerArm"] = straight(side, sd, 12)
+        return p, Vector((0, 0, -0.002 * leg * (1 + b)))
+
+    def gait(t, stride, knee, armsw, elbow, lean, bob, push):
+        p = {}
+        a = 2 * math.pi * t
+        if robe:                                          # small steps: the cloth follows both legs
+            stride, knee = stride * 0.5, knee * 0.35
+        for side, sd in SIDES:
+            ph = a + (0 if sd > 0 else math.pi)
+            sw = math.sin(ph)
+            p[side + "UpperLeg"] = R(X, -stride * sw - push)
+            lift = max(0.0, math.cos(ph)) ** 1.5              # the leg swings forward while cos > 0
+            p[side + "LowerLeg"] = R(X, knee * lift + 5 + 0.25 * push)
+            p[side + "Foot"] = R(X, (stride * sw * 0.55 if sw > 0 else stride * sw * 0.2) + (-10 * lift) + 0.5 * push)
+            p[side + "UpperArm"] = R(X, armsw * sw) @ hang(side, sd, 10)
+            p[side + "LowerArm"] = straight(side, sd, elbow + 8 * max(0.0, -sw))
+        s1 = math.sin(a)
+        p["Hips"] = R(Z, -4 * s1) @ R(X, lean * 0.4)
+        p["Spine"] = R(Z, 3 * s1) @ R(X, lean * 0.3)
+        p["UpperChest"] = R(Z, 5 * s1) @ R(X, lean * 0.3)
+        p["Head"] = R(Z, -4 * s1) @ R(X, -lean * 0.8)
+        return p, Vector((0, 0, leg * (bob * abs(math.cos(a)) - bob - 0.012)))
+
+    clips = (("idle-loop", 90, idle), ("walk-loop", 32, lambda t: gait(t, 24, 48, 20, 14, 3, 0.02, 0)),
+             ("run-loop", 20, lambda t: gait(t, 40, 85, 38, 75, 12, 0.05, 6)))
+    arm_ob.animation_data_create()
+    made = []
+    for name, frames, fn in clips:
+        act = bpy.data.actions.new(name)
+        act.use_fake_user = True
+        arm_ob.animation_data.action = act
+        last = {}
+        for f in range(0, frames + 1, 2):
+            pose, move = fn(f / frames)
+            for b in pb:
+                b.rotation_mode = "QUATERNION"
+                m = rest[b.name]
+                b.rotation_quaternion = (m.inverted() @ pose.get(b.name, Matrix.Identity(3)) @ m).to_quaternion()
+                if f:                                       # the short way round between keys
+                    q0 = last[b.name]
+                    if q0.dot(b.rotation_quaternion) < 0:
+                        b.rotation_quaternion.negate()
+                last[b.name] = b.rotation_quaternion.copy()
+                b.keyframe_insert("rotation_quaternion", frame=f)
+            hips = pb["Hips"]
+            hips.location = rest["Hips"].inverted() @ move
+            hips.keyframe_insert("location", frame=f)
+        tr = arm_ob.animation_data.nla_tracks.new()
+        tr.name = name
+        tr.strips.new(name, 0, act)
+        tr.mute = True
+        made.append(name)
+    arm_ob.animation_data.action = None
+    for b in pb:
+        b.rotation_quaternion, b.location = Quaternion(), Vector()
+    rep["clips"] = made
+
+
+def pose_stretch(obj, arm_ob):
+    """How far the skin stretches in the walk and run: long edges mean parts that stick to the wrong bone."""
+    dg = bpy.context.evaluated_depsgraph_get
+    e = np.empty(len(obj.data.edges) * 2, dtype=np.int64)
+    obj.data.edges.foreach_get("vertices", e)
+    e = e.reshape(-1, 2)
+
+    def lengths():
+        ev = obj.evaluated_get(dg())
+        p = verts_np(ev.data)
+        return np.linalg.norm(p[e[:, 0]] - p[e[:, 1]], axis=1), p
+    l0, _ = lengths()
+    floor = np.median(l0)
+    out = {}
+    for clip, frame in (("walk-loop", 8), ("run-loop", 5)):
+        arm_ob.animation_data.action = bpy.data.actions[clip]
+        bpy.context.scene.frame_set(frame)
+        l1, p = lengths()
+        out[clip] = {"stretched_edges": round(float((l1 > 2.5 * np.maximum(l0, floor)).mean()), 5),
+                     "worst": round(float((l1 / np.maximum(l0, floor)).max()), 1)}
+    arm_ob.animation_data.action = None
+    bpy.context.scene.frame_set(0)
+    rep["stretch"] = out
+    if max(v["stretched_edges"] for v in out.values()) > 0.01:
+        rep["warnings"].append("some skin stretches a lot when it walks or runs; look at the rig previews")
+
+
+def rest_pose(arm_ob):
+    arm_ob.animation_data.action = None
+    for b in arm_ob.pose.bones:
+        b.rotation_quaternion, b.location = Quaternion(), Vector()
+    bpy.context.scene.frame_set(0)
+    bpy.context.view_layer.update()
+
+
+def do_export(obj, arm_ob):
+    rest_pose(arm_ob)
+    select_only(obj, arm_ob)
+    for t in arm_ob.animation_data.nla_tracks:
+        t.mute = False
+    bpy.ops.export_scene.gltf(filepath=job["output"], export_format="GLB", export_yup=True, use_selection=True,
+                              export_apply=False, export_animations=True, export_animation_mode="NLA_TRACKS",
+                              export_skins=True, export_def_bones=False, export_tangents=False)
+    for t in arm_ob.animation_data.nla_tracks:
+        t.mute = True
+    if not os.path.isfile(job["output"]) or os.path.getsize(job["output"]) < 100:
+        raise RuntimeError("the exporter wrote no file")
+
+
+def do_blend(arm_ob):
+    rest_pose(arm_ob)
+    with contextlib.suppress(RuntimeError):
+        bpy.ops.file.pack_all()
+    bpy.ops.wm.save_as_mainfile(filepath=job["blend"], compress=True)
+
+
+def do_render(obj, arm_ob):
+    os.makedirs(job["previews_dir"], exist_ok=True)
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    scene.cycles.samples = int(job.get("samples", 16))
+    scene.render.resolution_x = scene.render.resolution_y = int(job.get("preview_px", 512))
+    scene.render.image_settings.file_format = "PNG"
+    with contextlib.suppress(TypeError, AttributeError):
+        scene.view_settings.view_transform = "Standard"
+    world = bpy.data.worlds.new("MisaWorld")
+    scene.world = world
+    world.use_nodes = True
+    bg = world.node_tree.nodes.get("Background")
+    bg.inputs[0].default_value, bg.inputs[1].default_value = (0.42, 0.44, 0.47, 1), 0.8
+    h = max(obj.dimensions)
+    sun = bpy.data.objects.new("Sun", bpy.data.lights.new("Sun", "SUN"))
+    sun.data.energy = 2.5
+    sun.rotation_euler = (math.radians(50), 0, math.radians(35))
+    cam = bpy.data.objects.new("Cam", bpy.data.cameras.new("Cam"))
+    for o in (sun, cam):
+        scene.collection.objects.link(o)
+    scene.camera = cam
+    cam.data.lens = 60
+    mid = Vector((0, 0, h * 0.5))
+    files = []
+    for name, clip, frame, d in (("rest", None, 0, (0, -1, 0.1)), ("walk", "walk-loop", 8, (0.9, -0.6, 0.15)),
+                                 ("run", "run-loop", 5, (0.9, -0.6, 0.15)), ("idle", "idle-loop", 20, (0, -1, 0.1))):
+        rest_pose(arm_ob)
+        if clip:
+            arm_ob.animation_data.action = bpy.data.actions[clip]
+            scene.frame_set(frame)
+        v = Vector(d).normalized()
+        cam.location = mid + v * h * 2.25
+        cam.rotation_euler = (-v).to_track_quat("-Z", "Y").to_euler()
+        path = os.path.join(job["previews_dir"], f"{job['name']}_rig_{name}.png")
+        scene.render.filepath = path
+        bpy.ops.render.render(write_still=True)
+        files.append(path)
+    rest_pose(arm_ob)
+    for o in (sun, cam):
+        bpy.data.objects.remove(o, do_unlink=True)
+    rep["previews"] = files
+
+
+if job.get("worker"):
+    quad_worker()
+    sys.exit(0)
+try:
+    src = step("import", do_import)
+    size = verts_np(src.data)
+    height = float(np.ptp(size[:, 2]))
+    tris = int(job.get("max_triangles") or 0) or tri_count(src.data)
+    solid = step("solid", solid_copy, src, height)
+    body = step("voxels", Body, solid)
+    J, marks = step("joints", find_joints, body)
+    step("stand", stand_on_origin, src, solid, body, J)
+    if not job.get("joints_only"):
+        obj = None
+        if job.get("quads", True):
+            obj = step("quads", make_quads, solid, src, height, tris, needed=False)
+        if obj is not None:
+            step("textures", bake_textures, src, obj, height)
+            bpy.data.objects.remove(src, do_unlink=True)
+        else:
+            if job.get("quads", True):
+                rep["warnings"].append("no clean quad mesh for this model; the original triangles are rigged instead")
+            obj = src
+            obj.name = obj.data.name = job["name"]
+        arm = step("skeleton", make_armature, J)
+        step("skin", skin, obj, arm, solid, body, marks, J)
+        step("clips", make_clips, arm, J, marks["robe"])
+        step("stretch", pose_stretch, obj, arm)
+        rep["triangles"] = tri_count(obj.data)
+        step("export", do_export, obj, arm)
+        rep["exported"] = True
+        save_report()                             # a crash while rendering must not lose the finished export
+        if job.get("previews_dir"):
+            step("render", do_render, obj, arm, needed=False)
+        if job.get("blend"):
+            step("save_blend", do_blend, arm, needed=False)
+except Stop:
+    pass
+rep["ok"] = not rep["errors"]
+rep["finished"] = True
+save_report()
+sys.exit(0 if rep["ok"] else 1)
+'''
+
 GODOT_CHECK_SCRIPT = r'''extends SceneTree
 # Misa's Godot import check: loads the imported GLB the way a game would and reports what Godot sees.
 
@@ -5491,6 +6543,34 @@ func _walk(n: Node, xf: Transform3D, acc: Dictionary) -> void:
 	for ch in n.get_children():
 		_walk(ch, t, acc)
 
+func _skeleton(root: Node, out: Dictionary) -> void:
+	var found := root.find_children("*", "Skeleton3D", true, false)
+	if found.is_empty():
+		return
+	var sk := found[0] as Skeleton3D
+	var profile := SkeletonProfileHumanoid.new()
+	var missing := []
+	for i in range(profile.bone_size):
+		if profile.is_required(i) and sk.find_bone(profile.get_bone_name(i)) < 0:
+			missing.append(String(profile.get_bone_name(i)))
+	var skinned := 0
+	for m in root.find_children("*", "MeshInstance3D", true, false):
+		if (m as MeshInstance3D).skin != null:
+			skinned += 1
+	var clips := {}
+	for p in root.find_children("*", "AnimationPlayer", true, false):
+		for n in (p as AnimationPlayer).get_animation_list():
+			var a := (p as AnimationPlayer).get_animation(n)
+			var lost := 0
+			for t in range(a.get_track_count()):
+				var np := a.track_get_path(t)
+				if np.get_subname_count() > 0 and sk.find_bone(np.get_subname(0)) < 0:
+					lost += 1
+			clips[String(n)] = {"seconds": a.length, "loops": a.loop_mode != Animation.LOOP_NONE,
+				"tracks": a.get_track_count(), "lost_tracks": lost}
+	out["skeleton"] = {"bones": sk.get_bone_count(), "missing": missing, "skinned_meshes": skinned, "clips": clips,
+		"humanoid": sk.name == &"GeneralSkeleton"}
+
 func _init() -> void:
 	var path := "res://asset.glb"
 	var out := {"ok": false, "godot": Engine.get_version_info()["string"]}
@@ -5504,6 +6584,7 @@ func _init() -> void:
 	var acc := {"meshes": 0, "surfaces": 0, "vertices": 0, "triangles": 0, "surfaces_without_uv": 0,
 		"surfaces_without_material": 0, "textures": {}, "has_box": false, "box": AABB()}
 	_walk(root, Transform3D.IDENTITY, acc)
+	_skeleton(root, out)
 	root.free()
 	var box: AABB = acc["box"]
 	out["meshes"] = acc["meshes"]
@@ -5531,9 +6612,10 @@ def write_tool_script(name, text):
     return p
 
 
-def run_blender(exe, job, log_path, timeout=1800):
-    """Run Misa's Blender script on a job; returns (report dict or None, short error text or '')."""
-    script = write_tool_script("misa_blender.py", BLENDER_SCRIPT)
+def run_blender(exe, job, log_path, timeout=1800, script=None):
+    """Run a Misa Blender script (the clean-up unless told otherwise) on a job; returns (report dict or None, short
+    error text or '')."""
+    script = write_tool_script(*(script or ("misa_blender.py", BLENDER_SCRIPT)))
     jobf = os.path.splitext(log_path)[0] + "-job.json"
     save_json(jobf, job)
     with contextlib.suppress(OSError):
@@ -5561,7 +6643,23 @@ def run_blender(exe, job, log_path, timeout=1800):
     return rep, "; ".join(rep.get("errors") or [])
 
 
-def godot_check(exe, glb, timeout=600):
+HUMANOID_BONES = ("Hips", "Spine", "Chest", "UpperChest", "Neck", "Head") + tuple(
+    s + b for s in ("Left", "Right") for b in ("Shoulder", "UpperArm", "LowerArm", "Hand", "UpperLeg", "LowerLeg", "Foot", "Toes"))
+
+
+def godot_rig_import(res_path):
+    """The .import file for a rigged GLB: Godot's humanoid bone map plus the T-pose fix, so animations made for any
+    humanoid (another Misa character, Mixamo, an animation library) fit. Godot adds every other option itself."""
+    bones = ",".join(f'"bone_map/{b}":&"{b}"' for b in HUMANOID_BONES)
+    return ('[remap]\n\nimporter="scene"\nimporter_version=1\ntype="PackedScene"\n\n[deps]\n\n'
+            f'source_file="{res_path}"\n\n[params]\n\n_subresources={{\n"nodes": {{\n"PATH:Armature/Skeleton3D": {{\n'
+            '"retarget/rest_fixer/fix_silhouette/enable": true,\n'
+            '"retarget/bone_map": Object(BoneMap,"resource_local_to_scene":false,"resource_name":"",'
+            '"profile":Object(SkeletonProfileHumanoid,"resource_local_to_scene":false,"resource_name":"","script":null)\n,'
+            f'{bones},"script":null)\n}}\n}}\n}}\n')
+
+
+def godot_check(exe, glb, timeout=600, rigged=False):
     """Import a GLB into a scratch Godot project (headless) and load it the way a game does. Returns a dict:
     ok, what Godot sees (meshes, triangles, size, textures), and Godot's own ERROR lines."""
     proj = PATHS.godot_check
@@ -5573,6 +6671,9 @@ def godot_check(exe, glb, timeout=600):
     with open(os.path.join(proj, "misa_check.gd"), "w", encoding="utf-8") as f:
         f.write(GODOT_CHECK_SCRIPT)
     shutil.copy2(glb, os.path.join(proj, "asset.glb"))
+    if rigged:
+        with open(os.path.join(proj, "asset.glb.import"), "w", encoding="utf-8") as f:
+            f.write(godot_rig_import("res://asset.glb"))
     out = {"ok": False, "errors": []}
     logs, codes = [], []
     for step, args, t in (("import", ["--headless", "--path", proj, "--import"], timeout),
@@ -5691,6 +6792,130 @@ def finish_asset(settings, hw, aid, quiet=False):
     return qa
 
 
+def rig_paths(aid):
+    adir = os.path.join(PATHS.assets, aid)
+    return os.path.join(adir, "exports", f"{aid}_rigged.glb"), os.path.join(adir, "rig.json")
+
+
+def rig_asset(settings, hw, aid, quiet=False):
+    """A finished character -> exports/<id>_rigged.glb: a clean quad mesh with its textures baked over, a skeleton with
+    Godot's humanoid bone names, skin weights and idle/walk/run clips; checked in Godot. The verdict goes to rig.json.
+    The plain model (exports/<id>.glb) is never touched. Returns the rig result, or None when it could not start."""
+    adir = os.path.join(PATHS.assets, aid)
+    src = os.path.join(adir, "exports", f"{aid}.glb")
+    out, result = rig_paths(aid)
+    state, _qa, why = qa_state(aid)
+    if state != "ok":
+        err(f"Not rigged: {aid} {why}. Check it again first (menu 6, or --recheck {aid}).")
+        return None
+    exe = ensure_tool(settings, "blender", "to rig the character")
+    if not exe:
+        err("Rigging needs Blender (menu 6 -> Install or update Blender and Godot).")
+        return None
+    spec = load_json(os.path.join(adir, "spec.json"), {})
+    if spec.get("kind") == "object":
+        warn(f"{aid} was made as an object. Rigging is for standing characters with two arms and two legs.")
+    info("Blender: quad mesh, skeleton, skin, idle/walk/run (about a minute, longer on a slow processor) ...")
+    rig = {"asset": aid, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "misa": MISA_VERSION, "fails": [], "warnings": [],
+           "source_sha256": file_sha256(src)}
+    work = os.path.join(adir, "work")
+    os.makedirs(work, exist_ok=True)
+    for p in [out, result] + glob.glob(os.path.join(glob.escape(os.path.join(adir, "previews")), "*_rig_*.png")):
+        with contextlib.suppress(OSError):
+            os.remove(p)
+    job = {"input": src, "output": out + ".tmp.glb", "blend": os.path.join(work, f"{aid}_rigged.blend"),
+           "previews_dir": os.path.join(adir, "previews") if settings.get("previews_3d") else "",
+           "report": os.path.join(work, "rig-report.json"), "name": aid,
+           "max_triangles": int(spec.get("triangle_budget") or settings.get("faces_3d"))}
+    rep, why = run_blender(exe, job, os.path.join(work, "rig.log"), script=("misa_rig.py", RIG_SCRIPT))
+    rig["blender"] = rep or {"errors": [why]}
+    if rep and not rep.get("errors") and os.path.isfile(job["output"]):
+        os.replace(job["output"], out)
+        rig["warnings"] += [str(w) for w in rep.get("warnings") or []]
+        rig["export"] = glb_info(out)
+        if not rig["export"]["ok"]:
+            rig["fails"].append("the rigged GLB is broken: " + "; ".join(rig["export"]["problems"]))
+        rig["export_sha256"] = file_sha256(out)
+    else:
+        rig["fails"].append(f"rigging failed: {why or 'no output'} (details: {rel_to_root(os.path.join(work, 'rig.log'))})")
+        with contextlib.suppress(OSError):
+            os.remove(job["output"])
+    if not rig["fails"]:
+        gexe = ensure_tool(settings, "godot", "to check the rig the way a game loads it")
+        if gexe:
+            info("Godot: rig check ...")
+            g = rig["godot"] = godot_check(gexe, out, rigged=True)
+            sk = g.get("skeleton") or {}
+            clips = sk.get("clips") or {}
+            if not g.get("ok"):
+                rig["fails"].append("Godot could not import it: " + "; ".join(g.get("errors") or ["no result"]))
+            elif not sk.get("skinned_meshes"):
+                rig["fails"].append("Godot sees no skinned character")
+            elif sk.get("missing"):
+                rig["fails"].append("bones missing in Godot: " + ", ".join(sk["missing"]))
+            elif not clips or any(k.get("lost_tracks") for k in clips.values()):
+                rig["fails"].append("the animations do not reach the skeleton in Godot")
+            elif not sk.get("humanoid"):
+                rig["warnings"].append("Godot did not apply the humanoid bone map; sharing animations needs it set by hand")
+        else:
+            rig["warnings"].append("not checked in Godot (no Godot program)")
+    rig["previews"] = [rel_to_root(p) for p in sorted(glob.glob(os.path.join(glob.escape(os.path.join(adir, "previews")), "*_rig_*.png")))]
+    rig["verdict"] = "fail" if rig["fails"] else ("pass" if not rig["warnings"] else "pass with notes")
+    save_json(result, rig)
+    if not quiet:
+        print_rig_summary(aid, rig)
+    return rig
+
+
+def print_rig_summary(aid, rig):
+    rep = rig.get("blender") or {}
+    q = rep.get("quads")
+    clips = ((rig.get("godot") or {}).get("skeleton") or {}).get("clips") or {}
+    line = (f"{(rep.get('skin') or {}).get('bones', 0)} bones, "
+            + (f"{q['faces']:,} quads ({q['triangles']:,} triangles in the game)" if q else f"{rep.get('triangles', 0):,} triangles, no quads")
+            + (f", clips: {', '.join(clips)}" if clips else ""))
+    print()
+    (ok if rig["verdict"] != "fail" else err)(f"Rig {rig['verdict'].upper()} - {aid}" + (f": {line}" if rig["verdict"] != "fail" else ""))
+    for f in rig["fails"]:
+        err(f)
+    for w in rig["warnings"]:
+        warn(w[0].upper() + w[1:] if w else w)
+    if rig["verdict"] == "fail":
+        print("    The model without a skeleton is still there and unchanged.")
+        return
+    out, _ = rig_paths(aid)
+    print(f"    Game file:  {rel_to_root(out)}")
+    print(f"    Blender:    {rel_to_root(os.path.join(PATHS.assets, aid, 'work', aid + '_rigged.blend'))} (quads and skeleton, editable)")
+    if rig.get("previews"):
+        print(f"    Previews:   {rel_to_root(os.path.join(PATHS.assets, aid, 'previews'))}/{aid}_rig_*.png")
+
+
+def rig_state(aid):
+    """('none' | 'ok' | 'fail' | 'stale', reason) of an asset's rigged file. Fails closed, like qa_state: only the
+    exact file that passed, made from the exact model that is there now, is ok."""
+    out, result = rig_paths(aid)
+    rig = load_json(result, None)
+    if not isinstance(rig, dict):
+        return ("stale", "its check result is missing") if os.path.isfile(out) else ("none", "it has no rig")
+    if rig.get("verdict") not in QA_PASSED:
+        return "fail", "the rig failed" + (f": {str(rig['fails'][0])[:160]}" if rig.get("fails") else "")
+    if not os.path.isfile(out) or file_sha256(out) != rig.get("export_sha256"):
+        return "stale", "the rigged file changed after its check"
+    src = os.path.join(PATHS.assets, aid, "exports", f"{aid}.glb")
+    if not os.path.isfile(src) or file_sha256(src) != rig.get("source_sha256"):
+        return "stale", "the model changed after it was rigged"
+    return "ok", ""
+
+
+def recheck_asset(settings, hw, aid):
+    """Blender, Godot and QA again; a rig belongs to the exact model, so it is made again too."""
+    had = rig_state(aid)[0] != "none"
+    qa = finish_asset(settings, hw, aid)
+    if had and qa_state(aid)[0] == "ok":
+        rig_asset(settings, hw, aid)
+    return qa
+
+
 def file_sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -5783,6 +7008,11 @@ def send_to_godot(settings, aid, quiet=False):
         warn(f"{aid}: {why}. Usually: {fix}.")
         if not yes(f"Send {aid} to the Godot project anyway?", False):
             return None
+    name, rs = aid, rig_state(aid)
+    if rs[0] == "ok":                                   # a rigged character goes as the rigged file
+        name, src = f"{aid}_rigged", rig_paths(aid)[0]
+    elif rs[0] != "none":
+        warn(f"{aid}: {rs[1]}; sending the model without a skeleton. To rig it again: --rig {aid} (or menu 6).")
     proj = os.path.abspath(os.path.expanduser(settings.get("godot_project")))
     sub = (settings.get("godot_folder") or "assets/misa").strip("/\\")
     dest_dir = os.path.abspath(os.path.join(proj, sub))
@@ -5790,20 +7020,25 @@ def send_to_godot(settings, aid, quiet=False):
         err("The Godot folder must be inside the project.")
         return None
     os.makedirs(dest_dir, exist_ok=True)
-    dest = os.path.join(dest_dir, f"{aid}.glb")
+    dest = os.path.join(dest_dir, f"{name}.glb")
     if os.path.isfile(dest):
         if filecmp.cmp(src, dest, shallow=False):
-            ok(f"Already in the project: res://{sub}/{aid}.glb")
+            ok(f"Already in the project: res://{sub}/{name}.glb")
             return dest
-        if not yes(f"res://{sub}/{aid}.glb exists and is different. Replace it?", False):
+        if not yes(f"res://{sub}/{name}.glb exists and is different. Replace it?", False):
             i = 2
-            while os.path.exists(os.path.join(dest_dir, f"{aid}_v{i}.glb")):
+            while os.path.exists(os.path.join(dest_dir, f"{name}_v{i}.glb")):
                 i += 1
-            dest = os.path.join(dest_dir, f"{aid}_v{i}.glb")
+            dest = os.path.join(dest_dir, f"{name}_v{i}.glb")
     shutil.copy2(src, dest + ".tmp")
     os.replace(dest + ".tmp", dest)
     rel = os.path.relpath(dest, proj).replace(os.sep, "/")
+    if name != aid and not os.path.exists(dest + ".import"):     # never over import settings that are already there
+        with open(dest + ".import", "w", encoding="utf-8") as f:
+            f.write(godot_rig_import("res://" + rel))
     ok(f"Sent to Godot: res://{rel} (Godot imports it when the editor next has focus).")
+    if name != aid:
+        print("    Drag it into a scene; its AnimationPlayer has idle, walk and run.")
     return dest
 
 
@@ -5934,7 +7169,8 @@ def act_godot(settings, hw):
         print(f"    Blender: {tool_version(settings, 'blender') or 'not installed'}   Godot: {tool_version(settings, 'godot') or 'not installed'}")
         i = choose("What", ["Send an asset to the Godot project", "Choose the Godot project folder",
                             "Open the Godot project in Godot", "Check an asset again (Blender + Godot + QA)",
-                            "Install or update Blender and Godot", "Go back to the previous Blender or Godot"])
+                            "Install or update Blender and Godot", "Go back to the previous Blender or Godot",
+                            "Rig a character (quad mesh, skeleton, idle/walk/run)"])
         if i is None:
             return
         if i == 0:
@@ -5963,15 +7199,19 @@ def act_godot(settings, hw):
         elif i == 3:
             aid = pick_asset()
             if aid and os.path.isfile(os.path.join(PATHS.assets, aid, "raw", f"{aid}_raw.glb")):
-                finish_asset(settings, hw, aid)
+                recheck_asset(settings, hw, aid)
             elif aid:
                 err(f"{aid} has no raw model to work from.")
         elif i == 4:
             install_tool(settings, "blender")
             install_tool(settings, "godot")
-        else:
+        elif i == 5:
             rollback_tool(settings, "blender")
             rollback_tool(settings, "godot")
+        else:
+            aid = pick_asset("Which character")
+            if aid:
+                rig_asset(settings, hw, aid)
         pause()
         if RT.noninteractive:
             return
@@ -8177,7 +9417,8 @@ Menu
   3  Server         ComfyUI in the background for other programs (API at http://127.0.0.1:8188)
   4  Pictures       prompt to 3D (reference pictures first, you pick one), make pictures, run saved workflows
   5  Models         the TRELLIS.2 3D set and picture models: pick, check, download (SHA256-checked)
-  6  Godot/Blender  send an asset to your Godot project, open it in Godot, check an asset again, install/update
+  6  Godot/Blender  send an asset to your Godot project, open it in Godot, check an asset again, install/update,
+                    rig a character
   7  Update         ComfyUI (tested, rolled back if it fails), PyTorch, custom nodes, Misa itself
   8  Settings       every option (3D resolution, triangle budget, texture size, size in metres ...), custom nodes
   9  Help           this text
@@ -8188,13 +9429,15 @@ Command line
   ./misa.sh <number>                 open that menu item
   ./misa.sh --make3d PICTURE [--name NAME] [--seed N] [--res 512|1024|1536] [--faces N] [--texture-size N]
                      [--no-texture] [--size-m METRES] [--engine3d pixal3d|trellis2]
-                     [--kind auto|character|object] [--send]
+                     [--kind auto|character|object] [--no-rig] [--send]
                                      picture (or a turnaround sheet) -> assets/<name>_001/exports/<name>_001.glb
   ./misa.sh --prompt3d "a wooden treasure chest" [--count N] [--seed N] [...]   prompt -> pictures -> 3D (needs a picture model)
   ./misa.sh --make3d NAME.zip | FOLDER | NAME_front.png      views named NAME_front/_left/_back/_right.png together
   ./misa.sh --picture-prompt         the prompt to give an image AI so its pictures suit Misa (also menu 9 -> P)
   ./misa.sh --send ASSET [--godot-project PATH]   copy an asset's GLB into your Godot project (res://assets/misa/)
   ./misa.sh --recheck ASSET          run Blender, the Godot import check and QA again on an asset
+  ./misa.sh --rig ASSET              a standing character -> exports/ASSET_rigged.glb: quad mesh, skeleton with Godot's
+                                     humanoid bones, idle/walk/run (new characters get this by themselves)
   ./misa.sh --install-tools          download (or update) Misa's own Blender and Godot
   ./misa.sh --generate "prompt" [--seed N] [--count N] [--steps N] [--size WxH] [--neg "..."] [--model FILE]
   ./misa.sh --generate "prompt" --init picture.png [--denoise 0.6]   change a picture (0.1 = a little, 1 = all)
@@ -8295,7 +9538,8 @@ SETTING_ROWS = [  # (label, key, advanced)
     ("Tiled decode", "vae_tiled", False), ("Open finished pictures", "open_images", False),
     ("Automatic ComfyUI updates", "auto_update", False), ("Misa self-update check", "misa_update", False),
     ("Offline mode", "offline", False), ("Load custom nodes", "custom_nodes", False),
-    ("3D: TRELLIS.2 file", "model_3d", True), ("3D: engine", "engine_3d", True), ("3D: kind of asset", "kind_3d", True), ("Blender program", "blender", True), ("Godot program", "godot", True),
+    ("3D: TRELLIS.2 file", "model_3d", True), ("3D: engine", "engine_3d", True), ("3D: kind of asset", "kind_3d", True),
+    ("3D: rig characters", "rig_3d", True), ("Blender program", "blender", True), ("Godot program", "godot", True),
     ("AMD hipBLASLt", "hipblaslt", True), ("Misa update source", "misa_origin", True),
     ("Attention", "attention", True), ("VAE precision", "vae_precision", True), ("Reserve graphics memory (GB)", "reserve_vram_gb", True),
     ("Text encoders (override)", "text_encoders", True), ("VAE file (override)", "vae_file", True),
@@ -8757,9 +10001,9 @@ def acquire_instance_lock():
 
 FLAGS_WITH_VALUE = ("--generate", "--workflow", "--seed", "--count", "--steps", "--size", "--neg", "--model", "--out",
                     "--selftest", "--rollback", "--init", "--denoise", "--make3d", "--prompt3d", "--name", "--res", "--engine3d", "--kind",
-                    "--faces", "--texture-size", "--size-m", "--send", "--godot-project", "--recheck")
+                    "--faces", "--texture-size", "--size-m", "--send", "--godot-project", "--recheck", "--rig")
 KNOWN_FLAGS = FLAGS_WITH_VALUE + ("--help", "-h", "--version", "--picture-prompt", "--report", "--status", "--scan", "--yes", "-y", "--json", "--upscale",
-                                  "--update", "--gpu-check", "--uninstall", "--no-texture", "--install-tools")
+                                  "--update", "--gpu-check", "--uninstall", "--no-texture", "--no-rig", "--install-tools")
 
 
 def parse_cli(args):
@@ -8901,7 +10145,7 @@ def cli_3d(settings, hw, cli):
         ok(f"Godot project: {settings['godot_project']}")
     if "--install-tools" in fl:
         good = bool(install_tool(settings, "blender")) & bool(install_tool(settings, "godot"))
-        if not fl & {"--make3d", "--prompt3d", "--send", "--recheck"}:
+        if not fl & {"--make3d", "--prompt3d", "--send", "--recheck", "--rig"}:
             return 0 if good else 1
     ov = {}
     try:
@@ -8938,6 +10182,8 @@ def cli_3d(settings, hw, cli):
         return 2
     if "--no-texture" in fl:
         ov["texture_3d"] = False
+    if "--no-rig" in fl:
+        ov["rig_3d"] = "off"
     RT.overrides = ov
     aid = None
     try:
@@ -8946,8 +10192,18 @@ def cli_3d(settings, hw, cli):
             if not os.path.isfile(os.path.join(PATHS.assets, aid, "raw", f"{aid}_raw.glb")):
                 err(f"No asset {v['--recheck']} with a raw model in assets/.")
                 return 1
-            finish_asset(settings, hw, aid)
+            recheck_asset(settings, hw, aid)
             return 0 if qa_state(aid)[0] == "ok" else 1
+        if "--rig" in v:
+            aid = v["--rig"] if valid_asset_id(v["--rig"]) else asset_slug(v["--rig"])
+            if not os.path.isfile(os.path.join(PATHS.assets, aid, "exports", f"{aid}.glb")):
+                err(f"No asset {v['--rig']} with a game file in assets/.")
+                return 1
+            rig_asset(settings, hw, aid)
+            if rig_state(aid)[0] != "ok":
+                return 1
+            print(rig_paths(aid)[0])
+            return 0 if "--send" not in fl or send_to_godot(settings, aid) else 1
         if fl & {"--make3d", "--prompt3d"}:
             if not engine_installed():
                 err("ComfyUI is not installed yet: start ./misa.sh once (or ./misa.sh --yes 7).")
@@ -9038,7 +10294,7 @@ def main():
     read_only = bool(fl & {"--status", "--report", "--scan"})
     RT.read_only = read_only
     RT.noninteractive = bool(fl & {"--yes", "-y", "--status", "--report", "--scan", "--json", "--generate", "--workflow",
-                                   "--update", "--selftest", "--gpu-check", "--make3d", "--prompt3d", "--send", "--recheck",
+                                   "--update", "--selftest", "--gpu-check", "--make3d", "--prompt3d", "--send", "--recheck", "--rig",
                                    "--install-tools", "--godot-project"})
     if not read_only:
         ensure_dirs()
@@ -9091,7 +10347,7 @@ def main():
     if "--selftest" in fl:
         passed = act_selftest(settings, hw, vals.get("--selftest") or "quick", confirmed=True)
         sys.exit(0 if passed in (True, None) else 1)
-    if fl & {"--make3d", "--prompt3d", "--send", "--recheck", "--install-tools", "--godot-project"}:
+    if fl & {"--make3d", "--prompt3d", "--send", "--recheck", "--rig", "--install-tools", "--godot-project"}:
         sys.exit(cli_3d(settings, hw, cli))     # the exit hook stops Misa's ComfyUI unless it runs for others (menu 3)
     if fl & {"--generate", "--workflow"}:
         if not engine_installed():

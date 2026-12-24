@@ -68,6 +68,23 @@
   alpha mask keeps the old size, so not without it). Nodes 45 UpscaleModelLoader + 46 ImageUpscaleWithModel feed
   RemoveBackground and ImageCropToMask. Real ComfyUI accepts the graph (validate_graphs `3d-pixal3d-512-upscaled`).
 
+- **Rigging without a new model (0.1.4, owner chose "Game characters": rigging + quads first, 2026-12-23).**
+  `RIG_SCRIPT` runs in the portable Blender on the CPU: solid voxel copy -> QuadriFlow -> bake -> joints from the shape
+  -> heat weights -> clips. Looked at instead: **UniRig / SkinTokens** (VAST-AI, MIT; SkinTokens is the successor,
+  1.13 + 0.49 GB, asks for an NVIDIA card with 14 GB, flash-attn and `cuda` autocast in the code). Its attention calls could be
+  replaced by PyTorch's own, but its weights could not be downloaded here (Hugging Face's file host is blocked), so
+  nothing could be tested; it stays the next step for creatures and fingers. **AutoRemesher** (MIT) not tried:
+  another program to download, QuadriFlow is already in Blender.
+- **QuadriFlow facts.** It refuses meshes with edges under 0.1 mm ("needs to be manifold"): run it at 100x size. It
+  pinches fingers or arms shut in a good part of its runs, and the same seed can differ between runs, so: 6 attempts
+  in separate Blenders (1.2 GB each, limited by free memory), scored by the distance from the model, first clean one wins.
+- **Heat weights need evenly spread points:** on a decimated solid, flat sides had no points in the middle and the skin
+  jumped there. The solid is remeshed to height/180 instead.
+- **Rig state is separate from QA** (`rig.json`, `rig_state`): tied to the SHA-256 of the rigged file AND of the plain
+  model it came from. A failed rig never makes the asset fail.
+- **Godot import:** the `.import` written next to a sent rig holds the BoneMap and "fix silhouette" (T-pose rest);
+  Godot 4.8 fills in the rest. Checked: one character's run clip played on another gives matching hands and feet.
+
 ## 3D: verified on the owner's PC (GPU check 2026-12-18, RESULT: PASS)
 - CachyOS, kernel 7.3.9, RX 7900 XTX (gfx1100), Python 3.14.10, PyTorch 2.15.0+rocm10.0 (HIP 7.15), ComfyUI 0.49.3.
   fp16 72.6 / bf16 76.7 TFLOPS, 17.5 GB allocation OK. comfy_kitchen's HIP backend runs the INT8 ConvRot weights natively.

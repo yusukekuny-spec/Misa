@@ -50,3 +50,7 @@
   download on a 7900 XTX), and a Free disk space item for installs that have all of them. Found during the owner's
   first install. Checks: real install of torch 2.15.0+rocm10.0 with `rocm-sdk-device-gfx1100` only (pip check clean);
   real removal of an extra target; `python3 tests/run_tests.py misa.py` all pass (226).
+- 2026-12-23: 0.1.4, review round 11. Rigged characters (`RIG_SCRIPT`, `rig_asset`, `--rig`, menu 6), quad mesh, idle/walk/run,
+  Godot bone map on send; clean-up no longer drops UV patches as floaters. Checks: `tests/run_tests.py`,
+  `tests/real/run_rig.py` (new) with real Blender 5.3.1 + Godot 4.8. The test bodies came from the `anny` package on
+  PyPI (Apache 2.0), not kept in the repository; the four built-in figures are made by `tests/real/rig_figure.py`.

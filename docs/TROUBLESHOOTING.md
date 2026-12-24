@@ -44,6 +44,10 @@ ignored on purpose), `logs/misa-selftest-*.txt`. Menu 10 (Status) lists what is 
 | "the download stopped at ... run it again to continue" | the connection broke | run the same download again: it continues from the `.part` file instead of starting over |
 | Download fails with HTTP 401/403 | a gated model (licence to accept on Hugging Face) | accept the licence on the model's page, make a read token, start Misa with `HF_TOKEN=<token> ./misa.sh` |
 | "The internet connection failed ... the install continues where it stopped" | the connection (or a proxy) broke during the first install | run `./misa.sh` again when online; ComfyUI is not downloaded again (`bin/.install-incomplete` marks the unfinished install) |
+| Rig note: "the ... arm is not separate from the body" | the arm touches the body in the model | use a picture with the arms 30-45 degrees away from the body and make the model again |
+| Rig note: "no clean quad mesh for this model" | the quad remesher lost parts in all 6 attempts (thin or nested parts) | the original triangles are rigged instead and work the same in Godot; try `--rig ASSET` once more, results vary |
+| Rig note: "the legs are hidden" / "the neck is hidden" | a robe, long hair or a hood covers them | the bones are placed by normal proportions; check the rig previews, adjust in `work/<id>_rigged.blend` if needed |
+| "the model is hollow or has large holes" | the generated surface is not closed | make the model again (another seed), then rig it |
 | "the disk is full" | a download or copy ran out of space | the unfinished file is removed at once; free space (Manual Settings -> Free disk space) and try again |
 | "Misa ... hit an unexpected error (a bug)" (exit code 70) | a bug in Misa | send the text above it and `logs/misa-debug.log`; if it started right after an Misa update, `./misa.sh --rollback` |
 | "not enough free disk space for the engine" | a first install needs ~12 GB (NVIDIA) / ~25 GB (AMD ROCm) | free space or move the Misa folder to a bigger drive |

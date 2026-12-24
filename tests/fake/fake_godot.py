@@ -29,7 +29,13 @@ if "--script" in argv:
     acc = js["accessors"][js["meshes"][0]["primitives"][0]["attributes"]["POSITION"]]
     size = [round(acc["max"][i] - acc["min"][i], 3) for i in range(3)]
     tex = ["albedo"] if js.get("images") else []
-    print("MISA_CHECK " + json.dumps({"ok": True, "godot": "4.8.stable", "meshes": 1, "surfaces": 1, "vertices": 24,
+    rig = {}
+    if js.get("skins"):
+        have = {n.get("name") for n in js["nodes"]}
+        rig = {"skeleton": {"bones": len(js["skins"][0]["joints"]), "skinned_meshes": 1, "missing": [b for b in ("Hips", "Head", "LeftHand") if b not in have],
+                            "humanoid": os.path.isfile(os.path.join(proj, "asset.glb.import")),
+                            "clips": {c: {"seconds": 1.0, "loops": True, "tracks": 15, "lost_tracks": 0} for c in ("idle", "run", "walk")}}}
+    print("MISA_CHECK " + json.dumps({**rig, "ok": True, "godot": "4.8.stable", "meshes": 1, "surfaces": 1, "vertices": 24,
                                       "triangles": 12, "no_uv": 0, "no_material": 0, "textures": tex,
                                       "size_m": size, "min_y": round(acc["min"][1], 3)}))
     sys.exit(int(mode.get("check_exit", 0)))

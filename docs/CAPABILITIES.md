@@ -1,6 +1,6 @@
 # Misa: capabilities and technical details
 
-Misa 0.1.3 as of 2026-12-19. Misa is a portable, offline-first local AI that turns pictures,
+Misa 0.1.4 as of 2026-12-23. Misa is a portable, offline-first local AI that turns pictures,
 view sets or prompts into game-ready 3D models (GLB) for Godot. It runs on your own graphics card.
 
 ## At a glance
@@ -40,7 +40,17 @@ view sets or prompts into game-ready 3D models (GLB) for Godot. It runs on your 
    - **pass with notes:** over budget, wrong size, base not at 0, missing texture, oversized textures, Blender problems.
    - **pass:** none of the above.
    - A failed asset is never sent to Godot.
-8. **Godot hand-off.** The GLB is copied to `res://assets/misa/<id>.glb` in your project. A different file is never overwritten without asking.
+8. **Rig (standing characters, 0.1.4).** A second Blender step, on the CPU, no new downloads:
+   - *Quad mesh:* Blender's QuadriFlow, up to 6 attempts side by side; each is measured against the model and the best
+     is kept. If all lose parts, the original triangles are rigged and Misa says so. New UVs; colour, normal and
+     occlusion/roughness/metallic maps are baked over. (A GLB holds triangles only, so the quads are in the `.blend`.)
+   - *Skeleton:* the joints are found from the body's shape (neck, crotch, how far the arms reach), 22 bones with
+     Godot's SkeletonProfileHumanoid names. A held weapon moves with the hand; robes get a gentler walk.
+   - *Skin:* Blender's heat weights, kept from leaking between limbs that only hang next to each other, 4 per vertex.
+   - *Clips:* idle, walk and run, looping, in place. Previews of each pose.
+   - *Check:* Godot must see every required bone, the skin and all clips. The result is in `rig.json`; the plain model
+     and its QA are never touched.
+9. **Godot hand-off.** The GLB is copied to `res://assets/misa/<id>.glb` in your project (a passed rig goes as `<id>_rigged.glb`, with Godot's humanoid bone map set up). A different file is never overwritten without asking.
 
 Each asset folder:
 ```
@@ -50,7 +60,8 @@ assets/<name>_001/
   raw/           the untouched ComfyUI GLB
   work/          .blend, Blender report and log
   previews/      4 PNG renders
-  exports/       <name>_001.glb  <- the game file
+  exports/       <name>_001.glb  <- the game file (characters: also <name>_001_rigged.glb)
+  rig.json       characters: the rig's verdict, bones, clips, notes
   qa.json        verdict, fails, warnings, triangles, size, textures, what Godot saw
 ```
 
@@ -165,7 +176,7 @@ Every automatic change is printed, saved, listed in Status (menu 10) and can be 
 - **Not verified yet:** Pixal3D's quality and speed on a real card. Your next GPU check or run will show it.
 
 ## Known limits
-- One object per model, no rigging or animation yet. Faces and fingers are limited by the input's pixels and the voxel texture.
+- One object per model. Rigging is for standing two-legged characters only: no finger, face or tail bones, no animals. Faces and fingers are limited by the input's pixels and the voxel texture.
 - A side view in a sheet is detected from the feet, so a sheet without visible feet can put the side on the wrong side.
 - Pixal3D and Pixal3D multi-view use INT8 weights. If your card can't run them, Misa falls back to TRELLIS.2 full precision.
 - Windows and macOS are not supported yet.
@@ -174,4 +185,4 @@ Every automatic change is printed, saved, listed in Status (menu 10) and can be 
 1. Face paint-back in Blender using Pixal3D's exact camera (prototyped on TRELLIS.2 output).
 2. A character preset: 60,000 triangles, finer remesh, size = height, upscaling small pictures.
 3. UltraTex (FLUX.2 Klein 9B) as an optional 2K texture repaint for a finished asset.
-4. Tune for 3D, a benchmark set, then Hunyuan3D 2.1, rigging, LODs and collision shapes, and an AI tool layer (MCP or Claude/OpenAI).
+4. Tune for 3D, a benchmark set, then Hunyuan3D 2.1, LODs and collision shapes, and an AI tool layer (MCP or Claude/OpenAI).
