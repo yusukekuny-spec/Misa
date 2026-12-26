@@ -8769,6 +8769,14 @@ def rig_paths(aid):
     return os.path.join(adir, "exports", f"{aid}_rigged.glb"), os.path.join(adir, "rig.json")
 
 
+def rig_attachment_error(rep):
+    """Arm cuts are made on the solid proxy. Falling back to the source discards them."""
+    if rep.get("split") and not rep.get("quads") and rep.get("exported"):
+        sides = ", ".join(str(side).lower() for side in rep["split"])
+        return f"arm separation lost on triangle fallback ({sides}). Keep the preview for inspection and re-rig before use."
+    return None
+
+
 def rig_asset(settings, hw, aid, quiet=False):
     """A finished character -> exports/<id>_rigged.glb: a clean quad mesh with its textures baked over, a skeleton with
     Godot's humanoid bone names, skin weights and idle/walk/run clips; checked in Godot. The verdict goes to rig.json.
@@ -8833,6 +8841,9 @@ def rig_asset(settings, hw, aid, quiet=False):
                 rig["warnings"].append("Godot did not apply the humanoid bone map; sharing animations needs it set by hand")
         else:
             rig["warnings"].append("not checked in Godot (no Godot program)")
+    attachment = rig_attachment_error(rep or {})
+    if attachment:
+        rig["fails"].append(attachment)
     rig["previews"] = [rel_to_root(p) for p in sorted(glob.glob(os.path.join(glob.escape(os.path.join(adir, "previews")), "*_rig_*.png")))]
     rig["verdict"] = "fail" if rig["fails"] else ("pass" if not rig["warnings"] else "pass with notes")
     save_json(result, rig)
@@ -8872,6 +8883,9 @@ def rig_state(aid):
     rig = load_json(result, None)
     if not isinstance(rig, dict):
         return ("stale", "its check result is missing") if os.path.isfile(out) else ("none", "it has no rig")
+    attachment = rig_attachment_error(rig.get("blender") or {})
+    if attachment:
+        return "fail", attachment
     if rig.get("verdict") not in QA_PASSED:
         return "fail", "the rig failed" + (f": {str(rig['fails'][0])[:160]}" if rig.get("fails") else "")
     if not os.path.isfile(out) or file_sha256(out) != rig.get("export_sha256"):
