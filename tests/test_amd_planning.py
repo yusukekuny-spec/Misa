@@ -76,3 +76,13 @@ class Projection(unittest.TestCase):
         np.testing.assert_array_equal(best[1], first[1])
         np.testing.assert_array_equal(best[[0,2]], second[[0,2]])
         self.assertEqual(merge(np.zeros_like(first), first, False), 2)
+
+
+class RigQuality(unittest.TestCase):
+    def test_triangle_fallback_loses_proxy_cut(self):
+        check = m["rig_attachment_error"]
+        report = dict(exported=True, split={"Right": 210})
+        self.assertIn("right", check(report))
+        self.assertIsNone(check(dict(report, quads={"faces": 28000})))
+        self.assertIsNone(check(dict(exported=True)))
+        self.assertIsNone(check(dict(report, exported=False)))
