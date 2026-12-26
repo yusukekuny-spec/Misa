@@ -101,6 +101,11 @@
   0.04. Picture pixels are painted on only for Pixal3D multi-view, whose cameras are known, and only where coarse colour
   AND local line correlation agree. On the TRELLIS.2 model plain projection gave a second mouth, eyes on the hair and
   hands on the hips. ComfyUI's own `BakeTextureFromViews` was tried: same ghosts, and it cannot recolour the unseen rest.
+- **Painting whole views (0.1.10, replaces the patches of 0.1.8).** The owner's first multi-view result: shape within 5 to
+  10 % of the outlines, but the texture has thick black eye rings and pale eyes. Painting only where the texture agreed
+  kept exactly those. Now `line_up` (coarse-to-fine Lucas-Kanade, at most 2 % of the height) moves each picture onto the
+  model and the view is painted whole. Gate per view: `agrees` > 0.87 and `moved` < 0.019 (owner's model 0.91 to 0.96 and
+  0.010 to 0.014; a drawing shifted 4 %: 0.84 and 0.020 in three of four views); if half or more fail, nothing is painted.
 - **Multi-view needs no MoGe:** `Pixal3DMultiViewConditioning` has fixed cameras (fov 20), so `multiview_3d` asks
   only for its own file.
 

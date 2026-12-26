@@ -125,6 +125,14 @@ PC, Misa offers to tune again.
 
 # Changelog
 
+## New in 0.1.10
+- With Pixal3D multi-view, your pictures are now painted onto the whole visible model, each nudged into place first.
+  0.1.8 painted only small patches, which left the 3D model's own eyes and blotches on hair and clothes. If the pictures
+  do not line up with the shape, only the colours are used.
+- What no picture shows takes on the colours around it.
+- To repair a model made with 0.1.8: menu 6 -> *Check an asset again*, then *Rig a character*.
+- Fixed: one bad attempt of the quad remesher ("not enough values to unpack") threw away all the good ones.
+
 ## New in 0.1.8
 - Also includes everything listed under 0.1.5 and 0.1.6 below, which were never published on their own.
 - Views named front/left/back/right are used together as soon as the *Pixal3D multi-view* file is there. Before, a
