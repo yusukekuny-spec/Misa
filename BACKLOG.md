@@ -6,9 +6,8 @@ Ordered by value. The top unblocked item is worked on next. 0.1 details: `DONE_C
 - Nothing. (GPU check passed 2026-12-18.)
 
 ## Now (faces and detail, from the research doc "Misa: better faces and detail")
-1. Face paint-back in Blender after Pixal3D: project the (upscaled) picture onto front-facing, unoccluded surface
-   with Pixal3D's own camera (MoGe FOV, pad 1.1), keep the outline fit as a check, before/after face crop in QA.
-   Prototype on TRELLIS.2 output worked where geometry lined up (eyes, mouth), ghosted where the head was 11 % off.
+1. Face paint-back: DONE in 0.1.8 for Pixal3D multi-view (and the colours for every engine). Still open: look at it on a
+   real multi-view result; single-picture Pixal3D with MoGe's camera.
 2. Character preset: DONE in 0.1.2 (60,000 triangles, remesh 1024, 1.8 m by height, thin parts kept). Upscaling small
    pictures before 3D: DONE in 0.1.3. Still open: more profiles (weapon: pivot at the grip,
    wall-mounted: pivot at the back) from the review's MISA-007.
@@ -28,6 +27,7 @@ Ordered by value. The top unblocked item is worked on next. 0.1 details: `DONE_C
 - From the independent review (2026-12-19), later: immutable asset revisions (each re-check a new revision with its
   inputs; MISA-005), the Khronos glTF validator as an optional QA step (a new download: ask the owner first), a views
   manifest (views.json) next to view sets, a job state machine before any agent/MCP integration.
-- Rigging: DONE in 0.1.4 for standing characters (shape-based joints, Blender heat weights, QuadriFlow quads). Next for
-  it: a learned rigger (SkinTokens, MIT, 1.6 GB, see NOTES) for creatures, robes and finger bones; more clips.
+- Rigging: DONE in 0.1.4 for standing characters (shape-based joints, Blender heat weights, QuadriFlow quads).
+  0.1.5 added robes and skirts, arms that touch the body, and finger bones. Next: a learned rigger (SkinTokens, MIT,
+  1.6 GB, see NOTES) for creatures; hands on hips or crossed arms; more clips.
 - Later: collision shapes and LODs, PBR texture sets, batch jobs.

@@ -1,6 +1,6 @@
 # Misa: capabilities and technical details
 
-Misa 0.1.4 as of 2026-12-23. Misa is a portable, offline-first local AI that turns pictures,
+Misa 0.1.8 as of 2026-12-26. Misa is a portable, offline-first local AI that turns pictures,
 view sets or prompts into game-ready 3D models (GLB) for Godot. It runs on your own graphics card.
 
 ## At a glance
@@ -24,13 +24,16 @@ view sets or prompts into game-ready 3D models (GLB) for Godot. It runs on your 
 2. **Background removal and crop.** BiRefNet, or the picture's own transparency, then a square 1024 px crop with a 1.1 margin (ComfyUI template values).
 3. **3D generation in ComfyUI** (native nodes, no custom nodes, no CUDA-only extensions):
    - *Pixal3D:* MoGe v2 estimates the camera's field of view, and Pixal3DConditioning projects each picture pixel into 3D, so the front matches the picture.
-   - *Pixal3D multi-view:* front/left/back/right views at 90 degrees apart (fov 20), one cut-out per view.
+   - *Pixal3D multi-view:* front/left/back/right views at 90 degrees apart (fov 20), one cut-out per view. Needs only its own file and the TRELLIS.2 set, not MoGe or the single-picture model.
    - *TRELLIS.2:* DINOv3 conditioning.
    - All of them run sparse structure, then shape, then upsample (at resolution 1024 and up), then PBR texture. The sampler settings are the template's.
 4. **Mesh processing in ComfyUI.** Remesh (768 at 1024+, 512 at 512), decimate to the triangle budget, smooth normals, UV unwrap, then bake base colour, metallic and roughness from the voxels, plus a normal map and ambient occlusion from the dense mesh.
 5. **Blender clean-up** (portable Blender, background mode):
    - Joins into one object and removes floaters.
    - Enforces the triangle budget.
+   - Matches the texture to the pictures: one colour curve for the whole texture and, with Pixal3D multi-view, the
+     pictures' own pixels where shape and drawing line up. The shape is not changed. Needs a plain or transparent
+     background. *3D: colours from the picture* (advanced) switches it off.
    - Scales to the size in metres (longest side or height), puts the origin at the bottom centre, Y-up for Godot.
    - Renders 4 previews (front, right, back, three-quarter) in true colours (Standard view) and saves a `.blend`.
    - Falls back to a CPU render if the GPU render fails. If Blender crashes after exporting, the export is kept.
@@ -40,14 +43,16 @@ view sets or prompts into game-ready 3D models (GLB) for Godot. It runs on your 
    - **pass with notes:** over budget, wrong size, base not at 0, missing texture, oversized textures, Blender problems.
    - **pass:** none of the above.
    - A failed asset is never sent to Godot.
-8. **Rig (standing characters, 0.1.4).** A second Blender step, on the CPU, no new downloads:
-   - *Quad mesh:* Blender's QuadriFlow, up to 6 attempts side by side; each is measured against the model and the best
+8. **Rig (standing characters, since 0.1.4).** A second Blender step, on the CPU, no new downloads:
+   - *Quad mesh:* Blender's QuadriFlow on a copy with bigger hands (fingers need finer quads), up to 6 attempts side by side; each is measured against the model and the best
      is kept. If all lose parts, the original triangles are rigged and Misa says so. New UVs; colour, normal and
      occlusion/roughness/metallic maps are baked over. (A GLB holds triangles only, so the quads are in the `.blend`.)
    - *Skeleton:* the joints are found from the body's shape (neck, crotch, how far the arms reach), 22 bones with
-     Godot's SkeletonProfileHumanoid names. A held weapon moves with the hand; robes get a gentler walk.
+     Godot's SkeletonProfileHumanoid names, plus 15 per hand when the fingers stand apart (12 with four fingers). A held
+     weapon moves with the hand. An arm that touches the body is cut free along the crease, and Misa says so.
    - *Skin:* Blender's heat weights, kept from leaking between limbs that only hang next to each other, 4 per vertex.
-   - *Clips:* idle, walk and run, looping, in place. Previews of each pose.
+     A robe or skirt swings as one piece over both legs, with smaller steps.
+   - *Clips:* idle, walk and run, looping, in place; hands close a little, and more when running. Previews of each pose.
    - *Check:* Godot must see every required bone, the skin and all clips. The result is in `rig.json`; the plain model
      and its QA are never touched.
 9. **Godot hand-off.** The GLB is copied to `res://assets/misa/<id>.glb` in your project (a passed rig goes as `<id>_rigged.glb`, with Godot's humanoid bone map set up). A different file is never overwritten without asking.
@@ -176,7 +181,7 @@ Every automatic change is printed, saved, listed in Status (menu 10) and can be 
 - **Not verified yet:** Pixal3D's quality and speed on a real card. Your next GPU check or run will show it.
 
 ## Known limits
-- One object per model. Rigging is for standing two-legged characters only: no finger, face or tail bones, no animals. Faces and fingers are limited by the input's pixels and the voxel texture.
+- One object per model. Rigging is for standing two-legged characters only: no face or tail bones, no animals. A fist, a mitten or a hand that holds something gets no finger bones. An arm can't be cut free when there is no visible crease (sunk into the body, crossed, or a hand on the hip). Faces and fingers are limited by the input's pixels and the voxel texture.
 - A side view in a sheet is detected from the feet, so a sheet without visible feet can put the side on the wrong side.
 - Pixal3D and Pixal3D multi-view use INT8 weights. If your card can't run them, Misa falls back to TRELLIS.2 full precision.
 - Windows and macOS are not supported yet.

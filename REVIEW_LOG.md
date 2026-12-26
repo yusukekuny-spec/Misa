@@ -185,6 +185,52 @@ measured figures at most 4.4 cm off; Godot: 22 bones, none missing, 3 looping cl
 Robe: no quads (all attempts lost parts), rigged as triangles, hem looks rough when running.
 Not verified: a real Pixal3D/TRELLIS.2 character (none available here), and how it looks in the Godot editor.
 
+## Round 12 (2026-12-24, owner: "Continue" - the limits left by round 11: robes, arms at the body, fingers)
+1. **Robes had no quads.** The cause was the hands, not the cloth: QuadriFlow's quads are one size, too coarse for the
+   fingers on a wide robe. Hands are remeshed 1.7x bigger and mapped back. Cloth weights depend on the place only.
+2. **An arm that touched the body was a guess** (hand joint about 23 cm off). Now cut free along the crease
+   (`split_arms`, `part_voxels`, `cut_solid`), said as a note. If the cut fails, the rig continues as in 0.1.4.
+3. **Finger bones**, only on hands whose fingers stand apart; Godot's names, mapped only when they exist.
+4. Found by the real runs and fixed: cuts that leaked over the shoulder; the voxel remesh closing the cut again; empty
+   boolean results; body skin following the arm next to a cut; spikes from fingers on a robe weighted as cloth; dark
+   specks in the baked maps (also in 0.1.4); a hand without fingers because its tip lay just outside the voxels.
+Proof: `python3 tests/run_tests.py misa.py` all pass (test_rig.py 3 new). `tests/real/run_rig.py` with real Blender
+5.3.1 + Godot 4.8: RIG CHECK PASS for 22 figures (6 generated poses, 16 parametric human bodies). Those runs were on
+builds just before the last two edits (the fallback, the fingertip); on the final code t, robe, man_down and man_tight
+pass again, and the joints and fingers of 14 bodies were found again. Every result has quads, 3 looping clips, no lost
+tracks, humanoid map applied. Joints on the generated figures with visible legs at most 4.1 cm off. The fallback was
+run with a cut made to fail: rigged, with the "not separate" note.
+Known limits: a hand sunk into the thigh with no crease is not cut free; crossed arms and hands on hips are not handled;
+the legs under a robe are placed by proportion (up to about 10 cm off, hidden).
+Not verified: a real Pixal3D/TRELLIS.2 character, and how it looks in the Godot editor.
+
+## Round 13 (2026-12-24, owner chose "Build Misa's part now" - Misa as an add-on for Fyia; 0.1.6)
+1. `--jsonl`: one JSON object per line on standard output (start, progress at least every 5 s, messages, one result as
+   the last line), text for people on standard error. The contract is `docs/ADDON.md`.
+2. `--cancel [PID]`: ends a 3D job from outside and waits until ComfyUI, Blender and its helpers are gone; also clears up
+   after a hard kill (Godot's `OS.kill` is one). A reader that disappears cancels the job.
+3. Exit codes: 4 = made but failed its check (was 1), 130 = Ctrl+C (was 0). The PC test kit only records the code.
+4. Found on the way and fixed: with a cancel or a timeout, the Blenders that the rig step starts side by side went on
+   running (`run_tool` now ends the whole group); a cancelled job left a half asset and could leave a `.tmp` file in the
+   game project; a signal to `misa.sh` never reached Misa (with `--jsonl` Misa now takes its place).
+Proof: `tests/run_tests.py misa.py` all pass (289, `test_addon.py` 11 new); the same suite on a trial merge with the open
+pull requests 2 and 3 passes. `tests/real/run_addon.py` (new): ADDON CHECK PASS: real Godot 4.8 started Misa like a
+plugin with the real ComfyUI 0.50.0 (CPU) and Blender 5.3.1: whole run QA pass and in the project, longest silence
+5.0 s, two cancels and a hard kill left nothing running. `tests/real/run_rig.py`: RIG CHECK PASS.
+Not verified: a run with the real model weights on a graphics card (the shape came from a test mesh here), Fyia itself,
+and a cancel during the real rig step (tested with a fake Blender that starts a helper).
+
+## Round 14 (2026-12-23, owner asked for scripts that automate the tests on the PC with the graphics card)
+1. `tests/pc/`: a kit (`make_kit.py`) with a resumable background run (`pc_test.py`) and the prompt for Claude Code there.
+   Covers what is unproven on the card: the update, the GPU check with Pixal3D, a Pixal3D character (single picture and
+   sheet) with its rig, 1024 against 1536, TRELLIS.2 on the same picture and seed. No change to `misa.py`.
+2. Found by rehearsing it and fixed: `zipfile` drops the program bit, so the new version's own tests failed; the list of
+   published versions was empty, which would have refused every update from the kit.
+Proof: `test_pc.py` (2), full suite pass. Rehearsals with the real 0.1.4 kit, real Blender 5.3.1 + Godot 4.8, the fake ComfyUI
+and a human figure as its model: a 0.1.0 ZIP folder and a 0.1.3 git copy, neither able to reach the origin, both reached
+0.1.4 with its full test suite passing; both rigs pass; stop in the middle of a model leaves nothing running.
+Not verified: the run on the real card (that is what it is for), and the model downloads (the files were there already).
+
 ## Round 15 (2026-12-26, owner's first Pixal3D download: MoGe failed with "No such file or directory")
 1. `geometry_estimation` was missing from `MODEL_DIRS`, so `models/geometry_estimation` was never created and
    `download` could not open its `.part` file. It was the only starter or 3D-role folder missing. Added (it is now also
@@ -193,3 +239,30 @@ Not verified: a real Pixal3D/TRELLIS.2 character (none available here), and how 
 Proof: two new tests in `test_review011.PinnedModels` (every starter/3D folder is known and created; a missing folder is
 created and a second run fetches only the missing file) fail on the 0.1.4 code and pass now; full suite passes.
 Not verified: the real 631 MB MoGe download (Hugging Face's file server is blocked in the test environment).
+
+## Round 16 (2026-12-26, owner's first character set of four views, "sana_rill": output checked against the pictures; 0.1.8)
+1. **Three of four views were dropped although the multi-view model was installed.** `_make_3d` asked for
+   `engine_3d == "pixal3d"`, which needs MoGe and the single-picture model; MoGe's download had failed. Multi-view uses
+   neither. Now `multiview_3d`; the graph is told `engine: pixal3d` whenever views are staged; the menu offers the missing
+   download. Proof: `test_views_need_only_the_multiview_file` (real process), `test_missing_multiview_is_offered...`.
+2. **Colours were darker and shifted** (median error 0.131 -> 0.040 on the owner's model) and nothing in QA said so.
+   `do_pictures`, reported in `qa.json` (`blender.pictures`) and in one line. Failures never cost the model.
+3. **Plain projection of the pictures ghosts** when shape and picture differ (looked at: second mouth, eyes on hair).
+   Hence the colour + line agreement test, and painting only with the multi-view cameras.
+4. Previews: a 1.8 m figure filled half of a 512 px picture and white cloth burnt out. Now fitted, 1024 px, softer light.
+Proof: full suite, then test_menus and test_3d (52) again after the setting moved to the advanced rows (menu numbers must
+not shift); `tests/real/run_pictures.py` (new) PICTURES CHECK PASS: texture error 0.146 -> 0.040 with true pictures,
+painted share 0.31 against 0.12 when the drawing is moved 4 %; owner's model through real Blender 5.3.1 + Godot 4.8:
+QA PASS, rig pass with notes; `validate_graphs.py` against ComfyUI 0.49.3: bad 0.
+Not verified: a real Pixal3D multi-view result (no graphics card here). Still open: no clean quads for this model (fingers
+pinch, up to 33 mm; 0.1.5's rig script gives the same), rigged as triangles.
+
+## Round 17 (2026-12-26, owner: "do al the merges on your own" - pull requests 2, 3, 4 and 6 brought together as 0.1.8)
+1. Conflicts were in the version line, the logs and the numbering of DEVELOPING.md only; `misa.py` merged without any
+   other conflict, and `RIG_SCRIPT` is the one from pull request 3, unchanged. The PC test kit's "round 12" became 14.
+2. Found: `run_pictures.py` fails with a scaled export (the camera sees only the legs), before the merge as well. It
+   needs a raw model; its help and DEVELOPING.md said "any textured .glb".
+Proof, all on the merged `misa.py`: `run_tests.py` all 16 files pass; `run_rig.py` RIG CHECK PASS (t, robe);
+`run_pictures.py` PICTURES CHECK PASS (0.146 -> 0.040, painted 0.31 against 0.12); `validate_graphs.py` bad 0;
+`run_addon.py` ADDON CHECK PASS (longest silence 5.0 s).
+Not verified: anything on a real graphics card, above all a real Pixal3D multi-view result.

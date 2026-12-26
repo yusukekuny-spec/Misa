@@ -125,10 +125,36 @@ PC, Misa offers to tune again.
 
 # Changelog
 
+## New in 0.1.8
+- Also includes everything listed under 0.1.5 and 0.1.6 below, which were never published on their own.
+- Views named front/left/back/right are used together as soon as the *Pixal3D multi-view* file is there. Before, a
+  missing MoGe or single-picture Pixal3D file made Misa drop three of the four pictures. Without the multi-view file
+  the menu now offers the download on the spot.
+- The texture gets your pictures' colours (the 3D models return them darker and shifted). With all views and Pixal3D
+  multi-view, the pictures' own detail (eyes, trim) is painted on where shape and drawing line up; elsewhere the
+  model's texture stays. *Check an asset again* (menu 6) recolours an asset made before.
+- Previews are 1024 px, fill the picture and no longer burn out white cloth.
+
 ## New in 0.1.7
 - Fixed: the Pixal3D 3D set stopped at its second file (MoGe) with "No such file or directory", because its folder
   `models/geometry_estimation` was never created. Misa now creates it at start, and every download creates its folder.
   To finish a set that stopped: menu 5 -> Download a starter model -> Pixal3D 3D set; finished files are kept.
+
+## New in 0.1.6
+- Other programs (Fyia's Godot plugin) can run Misa: `--jsonl` gives progress at least every 5 seconds and a last line
+  with the model's path or what went wrong. See `docs/ADDON.md`.
+- `./misa.sh --cancel` stops a running 3D job from another window. A cancel now also ends Blender and its helpers, and
+  leaves no half-made asset behind.
+- Exit codes: a 3D model that failed its check ends with 4 (it was 1), and Ctrl+C with 130 (it was 0).
+
+## New in 0.1.5
+- Rigged characters can have fingers: when a hand's fingers stand apart, each gets its bones (Godot's names), and the
+  hands close a little in the idle, walk and run clips.
+- Arms that touch the body are cut free along the crease and move properly. The rig says so; look at the armpits in the
+  previews. An arm with no visible crease still needs a picture with the arms held away.
+- Robes and skirts get a clean quad mesh and swing smoothly, with no more rough hem.
+- Fixed: small dark spots in the baked textures, mostly between fingers.
+- For a character made before: `./misa.sh --rig ASSET`, or menu 6 -> Rig a character.
 
 ## New in 0.1.4
 - Characters are rigged: next to the plain model Misa writes `exports/<id>_rigged.glb` with a clean quad mesh, a

@@ -702,6 +702,76 @@ class Flow3D(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("_front.png", out)
 
+    def test_views_need_only_the_multiview_file(self):
+        """The owner's case (2026-12-25): the MoGe download failed, the multi-view file was there, and three of the
+        four pictures were dropped although multi-view never uses MoGe."""
+        import zipfile
+        z = os.path.join(self.tmp, "sana.zip")
+        with zipfile.ZipFile(z, "w") as zf:
+            for i, v in enumerate(("front", "left", "back", "right")):
+                zf.writestr(f"sana_{v}.png", G.png_bytes(16 + i, 16))
+        L.write_3d_set(os.path.join(self.root, "models"), multiview=True)       # no MoGe, no single-picture Pixal3D
+        rc, out = self.misa("--make3d", z)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Using 4 views together", out)
+        self.assertIn("Making the 3D model: Pixal3D multi-view at", out)
+        g = self.last_graph()
+        cond = next(n for n in g.values() if n["class_type"] == "Pixal3DMultiViewConditioning")
+        self.assertEqual(sorted(k for k in cond["inputs"] if k in A.MV_VIEWS), ["back", "front", "left", "right"])
+        self.assertIn("multiview", next(n for n in g.values() if n["class_type"] == "UNETLoader")["inputs"]["unet_name"])
+        adir = os.path.join(self.root, "assets", "sana_001")
+        spec = json.load(open(os.path.join(adir, "spec.json")))
+        self.assertEqual(spec["engine"], "pixal3d_mv")
+        self.assertEqual(sorted(spec["views"]), ["back", "front", "left", "right"])
+        job = json.load(open(os.path.join(adir, "work", "blender-job.json")))
+        self.assertEqual(sorted(job["pictures"]), ["back", "front", "left", "right"])
+        self.assertTrue(all(os.path.isfile(p) for p in job["pictures"].values()))
+        self.assertTrue(job["rig_camera"])
+        self.assertEqual(job["paint_views"], ["back", "front", "left", "right"])
+        # chosen by hand, TRELLIS.2 stays TRELLIS.2: one picture, colours only
+        rc, out = self.misa("--make3d", z, "--engine3d", "trellis2", "--name", "tre")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("TRELLIS.2 is the chosen 3D engine", out)
+        self.assertIn("Trellis2Conditioning", [n["class_type"] for n in self.last_graph().values()])
+        job = json.load(open(os.path.join(self.root, "assets", "tre_001", "work", "blender-job.json")))
+        self.assertEqual(sorted(job["pictures"]), ["front"])
+        self.assertNotIn("paint_views", job)
+        # a single picture without Pixal3D's own files is still made with TRELLIS.2
+        rc, out = self.misa("--make3d", self.pic)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Making the 3D model: TRELLIS.2 at", out)
+        self.settings({"match_picture_3d": False})
+        rc, out = self.misa("--recheck", "tre_001")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("pictures", json.load(open(os.path.join(self.root, "assets", "tre_001", "work", "blender-job.json"))))
+
+    def test_reference_views_of_older_assets(self):
+        d = os.path.join(self.tmp, "a[1]")
+        os.makedirs(os.path.join(d, "reference"))
+        for n in ("hero_front.png", "used-back-x.png"):
+            open(os.path.join(d, "reference", n), "w").close()
+        got = A.reference_views(d, {"reference": "assets/a/reference/hero_front.png"})
+        self.assertEqual({k: os.path.basename(p) for k, p in got.items()}, {"front": "hero_front.png", "back": "used-back-x.png"})
+        self.assertEqual(A.reference_views(d, {"views": {"front": "../../gone.png", "top": "x"}}), {})
+
+    def test_missing_multiview_is_offered_in_the_menu_only(self):
+        s, old = A.Settings(), (A.RT.noninteractive, A.yes, A.download_starter)
+        asked = []
+        try:
+            A.yes = lambda q, d=True: asked.append(q) or True
+            A.download_starter = lambda pick: [pick["id"]]
+            A.RT.noninteractive = True
+            self.assertFalse(A.offer_multiview(s))
+            A.RT.noninteractive = False
+            self.assertTrue(A.offer_multiview(s))
+            A.download_starter = lambda pick: None                    # a failed download: the front view, no crash
+            self.assertFalse(A.offer_multiview(s))
+            s["engine_3d"] = "trellis2"
+            self.assertFalse(A.offer_multiview(s))
+        finally:
+            A.RT.noninteractive, A.yes, A.download_starter = old
+        self.assertEqual(len(asked), 2)
+
     def test_picture_prompt_in_help(self):
         rc, out = self.misa("--picture-prompt")
         self.assertEqual(rc, 0, out)
@@ -753,7 +823,7 @@ class Flow3D(unittest.TestCase):
     def test_broken_glb_fails_qa_and_is_not_sent(self):
         L.set_mode(self.root, glb_cut=True)
         rc, out = self.misa("--make3d", self.pic, "--godot-project", self.proj, "--send")
-        self.assertEqual(rc, 1, out)
+        self.assertEqual(rc, 4, out)                                       # made, but failed its check
         self.assertIn("QA FAIL", out)
         self.assertFalse(os.path.exists(os.path.join(self.proj, "assets")))
 

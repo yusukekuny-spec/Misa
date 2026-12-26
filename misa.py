@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.1.7"
+MISA_VERSION = "0.1.8"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -145,9 +145,105 @@ class Runtime:
         self.update_note = ""        # set by the automatic update check, shown in the header
         self.overrides = {}          # this run only (command-line --steps / --size): never saved
         self.exit_code = 0           # a direct command (./misa.sh --yes 7) that failed ends with 1
+        self.events = None           # Events when another program runs Misa (--jsonl)
+        self.job = {}                # what config/misa.lock says about this process (read by --cancel)
+        self.asset = None            # the asset this run works on, and where its game file was sent
+        self.sent = None
 
 
 RT = Runtime()
+
+EVENTS_API = 1            # goes up only when a change would break a program that reads the events (docs/ADDON.md)
+EVENT_EVERY_S = 5         # a running job says so at least this often
+
+
+class Events:
+    """--jsonl: Misa for another program. Standard output carries one JSON object per line and nothing else: start,
+    progress (at least every EVENT_EVERY_S seconds), message, and one result as the last line. The text for people goes
+    to standard error. When nobody reads the events any more (the other program is gone), the job is cancelled."""
+    def __init__(self, fd, log):
+        self.fd = fd
+        self.out, self.log = LogText(log, self), LogText(log)
+        self.t0, self.seq, self.now, self.since = time.time(), 0, None, None
+        self.errors, self.open = [], False       # [{"code", "message", "help"}]; open = the last one still gets help lines
+        self.closed = False
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        threading.Thread(target=self._beat, daemon=True).start()
+
+    def emit(self, event, **data):
+        with self._lock:
+            if self.closed:
+                return
+            self.seq += 1
+            line = json.dumps({"event": event, "seq": self.seq, "elapsed_s": round(time.time() - self.t0, 1), **data})
+            self._write(line.encode("ascii") + b"\n")
+
+    def _write(self, data):
+        while data:
+            try:
+                data = data[os.write(self.fd, data):]
+            except BlockingIOError:
+                time.sleep(0.05)
+            except OSError:                      # nobody reads any more
+                self.closed = True
+                if not self._stop.is_set():
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return
+
+    def stage(self, name, message, since=None):
+        """since = size of the ComfyUI log when a job was queued: its step counter is reported too."""
+        with self._lock:
+            self.now, self.since = {"stage": name, "message": message}, since
+            self._progress()
+
+    def _progress(self):
+        steps = progress_from_log(self.since) if self.since is not None else None
+        self.emit("progress", **self.now, **({"step": steps[0], "steps": steps[1]} if steps else {}))
+
+    def _beat(self):
+        while not self._stop.wait(EVENT_EVERY_S):
+            with self._lock:
+                if self.now:
+                    self._progress()
+
+    def say(self, level, text, code=None):
+        self.open = level == "error"
+        if self.open:
+            self.errors.append({"code": code or "failed", "message": text, "help": ""})
+        self.emit("message", level=level, text=text)
+
+    def finish(self, **result):
+        self._stop.set()
+        self.emit("result", **result)
+        self.closed = True
+
+
+class LogText:
+    """Standard output/error while --jsonl is on: text for people. Lines printed after an error are its help text.
+    A reader that went away is not an error here (Events notices it)."""
+    def __init__(self, stream, events=None):
+        self.stream, self.events = stream, events
+
+    def write(self, text):
+        if self.events and self.events.open:
+            self.events.errors[-1]["help"] += text
+        with contextlib.suppress(OSError, ValueError):
+            self.stream.write(text)
+        return len(text)
+
+    def flush(self):
+        with contextlib.suppress(OSError, ValueError):
+            self.stream.flush()
+
+    def isatty(self):
+        return False
+
+
+def stage(name, message, since=None):
+    """What a job does now, for the program that runs Misa (--jsonl); nothing otherwise."""
+    if RT.events:
+        RT.events.stage(name, message, since)
 
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
@@ -202,6 +298,7 @@ DEFAULT_SETTINGS = {
     "texture_3d": True,           # PBR textures (off = shape only, much faster)
     "texture_size_3d": "auto",    # auto | 512 | 1024 | 2048 | 4096
     "bake_3d": True,              # also bake normal + ambient-occlusion maps from the dense mesh
+    "match_picture_3d": True,     # give the texture the picture's colours (and its detail where the shape lines up)
     "remove_bg_3d": True,         # cut the object out of its background (BiRefNet); off = use the picture's transparency
     "size_m": "1.0",              # size of the game model in metres (its longest side, or its height)
     "size_axis_3d": "longest",    # longest | height
@@ -349,11 +446,17 @@ def is_uint(text):
     return isinstance(text, str) and text.isascii() and text.isdigit() and len(text) <= 15
 
 
-def _say(sym, col):
-    return lambda msg: print(c(f"  {sym} ", col) + clean_text(msg))
+def _say(sym, col, level):
+    def say(msg, code=None):
+        """code: a short fixed name of an error, for the program that runs Misa (--jsonl)."""
+        if RT.events:
+            RT.events.say(level, clean_text(msg), code)
+        print(c(f"  {sym} ", col) + clean_text(msg), file=RT.events.log if RT.events else None)
+    return say
 
 
-info, ok, warn, err = _say("»", "cyn"), _say("✔", "grn"), _say("!", "yel"), _say("✘", "red")
+info, ok, warn, err = (_say("»", "cyn", "info"), _say("✔", "grn", "info"), _say("!", "yel", "warning"),
+                       _say("✘", "red", "error"))
 
 
 def dbg(what, exc=None):
@@ -1641,7 +1744,7 @@ def download(url, dest, digest=None, limit=MAX_DOWNLOAD, ask_unverified=True, qu
                 raise DownloadCut("the download was cut off before the end; run it again to continue.")
             if total and done > total:
                 raise RuntimeError("the server sent more data than it announced; the download was discarded.")
-        except (DownloadCut, OSError, http.client.HTTPException, KeyboardInterrupt) as e:
+        except (DownloadCut, OSError, http.client.HTTPException, KeyboardInterrupt, SystemExit) as e:
             if total and sys.stdout.isatty() and not quiet:
                 print()
             if isinstance(e, OSError) and getattr(e, "errno", None) == errno.ENOSPC:
@@ -1652,7 +1755,7 @@ def download(url, dest, digest=None, limit=MAX_DOWNLOAD, ask_unverified=True, qu
                                    "file). Free some space (Manual Settings -> Free disk space, or delete models "
                                    "you do not use in menu 5) and try again.") from e
             if done:                    # keep what arrived; the next try continues it
-                if isinstance(e, (KeyboardInterrupt, DownloadCut)):
+                if isinstance(e, (KeyboardInterrupt, SystemExit, DownloadCut)):
                     raise
                 raise DownloadCut(f"the download stopped at {human_mb(done / 2**20)}"
                                   + (f" of {human_mb(total / 2**20)}" if total else "")
@@ -1981,7 +2084,7 @@ def run_logged(cmd, env=None, cwd=None, timeout=7200, label=""):
                     print("\r  " + c(clean_text(line.strip())[:max(20, shutil.get_terminal_size((100, 20)).columns - 4)],
                                      "dim") + "\033[K", end="", flush=True)
         rc = p.wait()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit):
         kill_all()                  # its own session does not get the terminal's Ctrl+C, so stop it here
         raise
     finally:
@@ -2776,10 +2879,15 @@ def _stop_own_server_at_exit():
 
 def install_exit_hooks():
     atexit.register(_stop_own_server_at_exit)
-    if not IS_WIN:
-        import signal
+    install_signal_handlers()
 
+
+def install_signal_handlers():
+    if not IS_WIN:
         def _term(signum, frame):
+            with contextlib.suppress(ValueError, OSError):      # a second signal must not cut the clean-up short
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                signal.signal(signal.SIGHUP, signal.SIG_IGN)
             raise SystemExit(128 + signum)
         with contextlib.suppress(ValueError, OSError):
             signal.signal(signal.SIGTERM, _term)
@@ -2875,6 +2983,7 @@ def start_with_recovery(settings, hw, plan, quiet=False):
                 return None
             warn(f"Port {port} is used by another program (not Misa's ComfyUI); using port {alt} this time.")
             port = alt
+        stage("start_engine", "Starting ComfyUI")
         if not quiet:
             info(f"Starting ComfyUI on {server_url(settings, port)} ...")
         start_server_background(settings, hw, plan, port)
@@ -2885,7 +2994,7 @@ def start_with_recovery(settings, hw, plan, quiet=False):
             return port
         stop_server(settings, quiet=True)
         kind, msg, line = classify_failure(log)
-        err(f"ComfyUI did not start: {msg}." + (f"\n    {line}" if line else ""))
+        err(f"ComfyUI did not start: {msg}." + (f"\n    {line}" if line else ""), code="engine_start")
         if kind == "port":
             port = _free_port(settings.get("host"), port) or port
             continue
@@ -3057,8 +3166,19 @@ def log_size():
 
 
 def wait_result(settings, prompt_id, port=None, timeout=3600, show=True, since=None):
-    """Wait for a queued prompt. Returns the history entry; raises RuntimeError with ComfyUI's error.
+    """Wait for a queued prompt. Returns the history entry; raises RuntimeError with ComfyUI's error. When Misa is
+    cancelled meanwhile, ComfyUI drops the job too (it may go on running for other programs, menu 3).
     `since` = size of the ComfyUI log before the job was queued (progress is read from there on)."""
+    try:
+        return _wait_result(settings, prompt_id, port, timeout, show, since)
+    except (KeyboardInterrupt, SystemExit):
+        for path, body in (("/queue", {"delete": [prompt_id]}), ("/interrupt", {"prompt_id": prompt_id})):
+            with contextlib.suppress(ComfyError, *NET_ERRORS):
+                api(settings, path, body, timeout=5, port=port)
+        raise
+
+
+def _wait_result(settings, prompt_id, port, timeout, show, since):
     t0 = time.time()
     last = ""
     since = log_size() if since is None else since
@@ -3584,7 +3704,7 @@ def prepare_model(settings, hw, mi=None, quiet=False):
     mi = mi or current_model_info(settings)
     if not mi:
         err("No model is chosen. Put a model in models/checkpoints (or models/diffusion_models) and pick it "
-            "(Manual Settings -> Model, or menu 5).")
+            "(Manual Settings -> Model, or menu 5).", code="models_missing")
         return None, None
     why = model_problem(mi)
     if why:
@@ -3599,7 +3719,7 @@ def prepare_model(settings, hw, mi=None, quiet=False):
         return None, None
     comps, missing = companions(mi, settings, hw)
     if missing:
-        err(f"{mi['name']} ({family_spec(mi)['label']}) also needs:")
+        err(f"{mi['name']} ({family_spec(mi)['label']}) also needs:", code="models_missing")
         for r in missing:
             print("     - " + role_help(r))
         print("    Menu 5 (Models) can download the usual files.")
@@ -3671,6 +3791,7 @@ def generate_once(settings, hw, prompt, negative="", seed=None, count=1, graph=N
                     info(f"Picture {i + 1}/{count}, seed {s} ...")
                 t0 = time.time()
                 before = log_size()
+                stage("picture", f"Making picture {i + 1} of {count}", before)
                 pid = queue_prompt(settings, g, port)
                 entry = wait_result(settings, pid, port, show=not quiet, since=before)
                 dt = time.time() - t0
@@ -3725,7 +3846,7 @@ def generate_once(settings, hw, prompt, negative="", seed=None, count=1, graph=N
                     remember_fix(settings, key, value, why)
                     plan = None
                     continue
-            err(f"The picture failed: {e}")
+            err(f"The picture failed: {e}", code=kind if kind != "unknown" else None)
             if kind != "unknown":
                 print(f"    ({msg})")
             if kind == "gpu_fault":
@@ -3884,6 +4005,13 @@ def engine_3d(settings, chosen=None):
         return want
     chosen = scan_3d() if chosen is None else chosen
     return "pixal3d" if chosen.get("pixal3d") and chosen.get("moge") else "trellis2"
+
+
+def multiview_3d(settings, chosen):
+    """True when view sets go to Pixal3D multi-view. It needs its own file and the files shared with TRELLIS.2, not
+    Pixal3D's single-picture model or MoGe (its cameras are fixed). Off when TRELLIS.2 is chosen by hand."""
+    want = RT.overrides.get("engine_3d") or settings.get("engine_3d") or "auto"
+    return want != "trellis2" and "pixal3d_mv" in chosen
 
 
 def comfy_version_tuple():
@@ -4112,15 +4240,15 @@ def ready_3d(settings):
     """True when the engine and the 3D models are there; otherwise says what is missing and how to get it."""
     v = comfy_version_tuple()
     if not engine_installed():
-        err("ComfyUI is not installed yet: start ./misa.sh once (or ./misa.sh --yes 7).")
+        err("ComfyUI is not installed yet: start ./misa.sh once (or ./misa.sh --yes 7).", code="not_installed")
         return False
     if v and v < MIN_COMFY_3D:
         err(f"ComfyUI {comfy_version()} is too old for TRELLIS.2 (needs {'.'.join(map(str, MIN_COMFY_3D))} or newer): "
-            "menu 7 (Update) installs the newest release, tested.")
+            "menu 7 (Update) installs the newest release, tested.", code="engine_old")
         return False
     _, missing = models_3d(settings)
     if missing:
-        err("The 3D models are not all there. Missing:")
+        err("The 3D models are not all there. Missing:", code="models_missing")
         for r in missing:
             print(f"     - {ROLE_LABEL_3D[r]}")
         which = "Pixal3D 3D set" if set(missing) <= {"pixal3d", "moge"} else "TRELLIS.2 3D set"
@@ -4439,13 +4567,43 @@ def character_preset(settings):
             if k not in RT.overrides and settings.get(k) == DEFAULT_SETTINGS[k]}
 
 
+def offer_multiview(settings):
+    """In the menu, a set of views without the multi-view model: offer it now instead of quietly dropping three of
+    the four pictures. True when it is there afterwards."""
+    if RT.noninteractive or (RT.overrides.get("engine_3d") or settings.get("engine_3d")) == "trellis2":
+        return False
+    warn("Pixal3D multi-view is not installed: without it Misa uses the front picture only and guesses the rest.")
+    if not yes("Download it now (5.6 GB, from Hugging Face, checked with SHA256)?", True):
+        return False
+    return bool(download_starter(next(x for x in STARTER if x["id"] == "pixal3d_mv")))
+
+
 def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=None):
     """make_3d with the per-asset preset kept to this asset (RT.overrides is put back afterwards)."""
     saved = dict(RT.overrides)
+    RT.asset = None
     try:
         return _make_3d(settings, hw, picture, name=name, seed=seed, quiet=quiet, source=source)
+    except (KeyboardInterrupt, SystemExit):
+        drop_unfinished(RT.asset)
+        raise
     finally:
         RT.overrides = saved
+
+
+def drop_unfinished(aid):
+    """After a cancel: an asset without a model goes away again (only a copy of the picture is in it). One that has
+    its raw model stays, and --recheck finishes it; one that failed (qa.json says why) stays too."""
+    if not valid_asset_id(aid) or os.path.isfile(os.path.join(PATHS.assets, aid, "qa.json")):
+        return
+    adir = os.path.join(PATHS.assets, aid)
+    if not os.path.isfile(os.path.join(adir, "raw", f"{aid}_raw.glb")):
+        shutil.rmtree(adir, ignore_errors=True)
+        RT.asset = None
+        return
+    for f in glob.glob(os.path.join(glob.escape(adir), "exports", "*.tmp.glb")):
+        with contextlib.suppress(OSError):
+            os.remove(f)
 
 
 def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=None):
@@ -4454,29 +4612,34 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
     Returns the asset id, or None (the message says why and what to do)."""
     if not ready_3d(settings):
         return None
+    stage("prepare", "Reading the picture")
     models, _ = models_3d(settings)
     original = os.path.expanduser(picture)
     views = None
-    multiview = engine_3d(settings, models) == "pixal3d" and "pixal3d_mv" in models
+    multiview = multiview_3d(settings, models)
     try:
         vs = view_set(original)
     except ValueError as e:
-        err(str(e))
+        err(str(e), code="bad_picture")
         return None
     if vs:                                    # name_front.png (+ _left/_back/_right), a folder or a zip of them
         base, found = vs
         name = name or base
         original = picture = found["front"]
         info(f"Views of '{base}': " + ", ".join(v for v in MV_VIEWS if v in found) + ".")
+        if len(found) > 1 and not multiview and offer_multiview(settings):
+            models, _ = models_3d(settings)
+            multiview = multiview_3d(settings, models)
         if len(found) > 1 and multiview:
             views = {v: found[v] for v in MV_VIEWS if v in found}
             ok(f"Using {len(views)} views together (Pixal3D multi-view).")
         elif len(found) > 1:
-            warn("Only the front view is used: the other views need Pixal3D multi-view (menu 5 -> Download a "
-                 "starter model -> Pixal3D 3D set and Pixal3D multi-view).")
+            warn("Only the front view is used, so the sides and the back are guessed: " + (
+                "TRELLIS.2 is the chosen 3D engine and takes one picture." if "pixal3d_mv" in models else
+                "the other views need Pixal3D multi-view (menu 5 -> Download a starter model -> Pixal3D multi-view)."))
     elif os.path.isdir(original) or original.lower().endswith(".zip"):
         err(f"No views found in {os.path.basename(original)}: name the pictures <name>_front.png, <name>_left.png, "
-            "<name>_back.png, <name>_right.png (the front is needed).")
+            "<name>_back.png, <name>_right.png (the front is needed).", code="bad_picture")
         return None
     elif os.path.isfile(original):
         picture, views = one_figure(settings, original, multiview=multiview)
@@ -4484,7 +4647,7 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
         image = stage_init_image(picture)
         staged_views = {v: stage_init_image(p) for v, p in (views or {}).items()}
     except (ValueError, OSError) as e:
-        err(str(e))
+        err(str(e), code="bad_picture")
         return None
     unet_role = "pixal3d_mv" if views else ("pixal3d" if engine_3d(settings, models) == "pixal3d" else "trellis2")
     forced_engine = RT.overrides.get("engine_3d") in ("pixal3d", "trellis2")
@@ -4508,14 +4671,18 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
             RT.overrides = dict(RT.overrides, character_3d=True, **preset)
     aid = new_asset_id(name or os.path.splitext(os.path.basename(original))[0])
     adir = os.path.join(PATHS.assets, aid)
+    RT.asset = aid
+    note_job(asset=aid)
     for sub in ("reference", "raw", "work", "previews", "exports"):
         os.makedirs(os.path.join(adir, sub), exist_ok=True)
     ref = os.path.join(adir, "reference", os.path.basename(original))
     shutil.copy2(original, ref)
     cropped = os.path.abspath(os.path.expanduser(picture)) != os.path.abspath(original)
+    kept = {"front": ref}
     if cropped or views:
         for v, p in (views or {"front": picture}).items():
-            shutil.copy2(p, os.path.join(adir, "reference", f"used-{v}-" + os.path.basename(p)))
+            kept[v] = os.path.join(adir, "reference", f"used-{v}-" + os.path.basename(p))
+            shutil.copy2(p, kept[v])
     seed = random.randint(0, 2**31 - 1) if seed is None else int(seed)
     spec = {"id": aid, "created": time.strftime("%Y-%m-%d %H:%M:%S"), "reference": rel_to_root(ref), "seed": seed,
             "source": source or dict({"picture": os.path.basename(original)},
@@ -4523,6 +4690,7 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
                                         if cropped or views else {})),
             "kind": kind, "size_axis": RT.overrides.get("size_axis_3d", settings.get("size_axis_3d")),
             "floater_ratio": CHARACTER_FLOATER_RATIO if kind == "character" else 0.005,
+            "views": {v: rel_to_root(p) for v, p in kept.items()},
             "engine": unet_role, "engine_chosen_by": "command line" if forced_engine else
             ("setting" if settings.get("engine_3d") in ("pixal3d", "trellis2") else "auto"),
             "size_m": to_num(RT.overrides.get("size_m", settings.get("size_m")), 1.0),
@@ -4537,6 +4705,8 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
         p3 = compute_plan3d(settings, hw, plan)
         if upscale:
             p3["upscale"] = upscale
+        if staged_views:                      # the multi-view model works without the single-picture one
+            p3["engine"] = "pixal3d"
         models, _ = models_3d(settings)
         port = ensure_server(settings, hw, plan, quiet=quiet)
         if not port:
@@ -4544,11 +4714,13 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
         g = build_graph3d(models, p3, image, seed, prefix=f"misa-3d/{aid}", views=staged_views)
         for nt in p3["notes"]:
             info(nt)
-        info(f"Making the 3D model: TRELLIS.2 at {p3['res']}, "
+        label = {"pixal3d_mv": "Pixal3D multi-view", "pixal3d": "Pixal3D"}.get(unet_role, "TRELLIS.2")
+        info(f"Making the 3D model: {label} at {p3['res']}, "
              + (f"{p3['texture_size']} px PBR textures" + (" + normal/AO maps" if p3["bake"] else "") if p3["texture"] else "no texture")
              + f", up to {p3['faces']:,} triangles ...")
         t0 = time.time()
         before = log_size()
+        stage("generate", "Making the 3D model", before)
         try:
             with MemSampler(settings, port) as ms:
                 pid = queue_prompt(settings, g, port)
@@ -4589,7 +4761,7 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
                     unet_role, staged_views = "trellis2", {}
                 plan = None
                 continue
-            err(f"The 3D model failed: {e}")
+            err(f"The 3D model failed: {e}", code=kind if kind != "unknown" else None)
             if kind != "unknown":
                 print(f"    ({msg})")
             if kind == "gpu_fault":
@@ -5053,10 +5225,12 @@ def install_tool(settings, tool, quiet=False):
     archive = os.path.join(base, fname)
     try:
         digest = published_sum(sums, fname)
+        stage("install_tool", f"Downloading {TOOL_LABEL[tool]} {ver}")
         info(f"Downloading {TOOL_LABEL[tool]} {ver} ({fname}) ...")
         download(url, archive, ("sha512:" if len(digest) == 128 else "sha256:") + digest, quiet=quiet)
         tmp = os.path.join(base, f".extract-{ver}")
         shutil.rmtree(tmp, ignore_errors=True)
+        stage("install_tool", f"Unpacking {TOOL_LABEL[tool]} {ver}")
         info(f"Unpacking {TOOL_LABEL[tool]} ...")
         safe_extract(archive, tmp)
         dest = os.path.join(base, ver)
@@ -5135,6 +5309,7 @@ import contextlib, json, math, os, sys, time, traceback
 
 import bpy
 import bmesh
+import numpy as np
 from mathutils import Vector, Matrix
 
 job = json.load(open(sys.argv[sys.argv.index("--") + 1], encoding="utf-8"))
@@ -5271,6 +5446,297 @@ def do_decimate(obj):
         rep["decimated"] = {"from": tris, "to": tri_count(obj.data), "budget": budget}
 
 
+# ---- colours and detail from the pictures ------------------------------------------------------------------------
+# The 3D models return darker, shifted colours and a soft face. The pictures the asset was made from know better:
+# (1) a colour curve fitted between the model as each picture's camera sees it and the picture itself, for the whole
+# texture; (2) the picture's own pixels, only where the model shows the same thing in the same place. Shape is not
+# changed. Pure numpy: every texel becomes a 3D point, the points are the depth buffer.
+AZIMUTH = {"front": 0.0, "left": 90.0, "back": 180.0, "right": 270.0}
+
+
+def box_blur(a, r):
+    """Mean over (2r+1)^2 pixels, edges repeated; a is [H,W] or [H,W,C]."""
+    for ax in (0, 1):
+        n = a.shape[ax]
+        pad = [(0, 0)] * a.ndim
+        pad[ax] = (r + 1, r)
+        s = np.cumsum(np.pad(a, pad, mode="edge"), axis=ax, dtype=np.float64)
+        hi = np.take(s, np.arange(2 * r + 1, n + 2 * r + 1), axis=ax)
+        a = ((hi - np.take(s, np.arange(0, n), axis=ax)) / (2 * r + 1)).astype(np.float32)
+    return a
+
+
+def shrink(mask, r):
+    return box_blur(mask.astype(np.float32), r) > 0.999
+
+
+def pixels_of(img):
+    w, h = img.size
+    a = np.empty(w * h * img.channels, dtype=np.float32)
+    img.pixels.foreach_get(a)
+    return a.reshape(h, w, img.channels)             # row 0 is the bottom
+
+
+def load_picture(path):
+    """(rgb, subject mask) of a picture, or raises when the background is neither transparent nor plain."""
+    img = bpy.data.images.load(path, check_existing=False)
+    try:
+        a = pixels_of(img)
+    finally:
+        bpy.data.images.remove(img)
+    if a.shape[2] < 3:
+        raise ValueError("not a colour picture")
+    if a.shape[2] == 4 and float((a[..., 3] < 0.1).mean()) > 0.05:
+        return a[..., :3], a[..., 3] > 0.5
+    a = a[..., :3]
+    b = max(2, min(a.shape[:2]) // 100)
+    rim = np.concatenate([a[-b:].reshape(-1, 3), a[:, :b].reshape(-1, 3), a[:, -b:].reshape(-1, 3)])
+    bg = np.median(rim, axis=0)
+    if float((np.abs(rim - bg).max(1) < 0.06).mean()) < 0.9:
+        raise ValueError("its background is not plain")
+    m = box_blur((np.abs(a - bg).max(2) > 0.07).astype(np.float32), 1) > 0.5
+    return a, m
+
+
+def texel_points(obj, n):
+    """For an n x n texture: (rows, cols, positions, normals) of every texel a triangle covers."""
+    me = obj.data
+    me.calc_loop_triangles()
+    nt = len(me.loop_triangles)
+    tl, tv = np.empty(nt * 3, np.int32), np.empty(nt * 3, np.int32)
+    me.loop_triangles.foreach_get("loops", tl)
+    me.loop_triangles.foreach_get("vertices", tv)
+    uv = np.empty(len(me.loops) * 2, np.float32)
+    me.uv_layers.active.data.foreach_get("uv", uv)
+    co = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    T = uv.reshape(-1, 2)[tl].reshape(-1, 3, 2) * n - 0.5
+    V = co.reshape(-1, 3)[tv].reshape(-1, 3, 3)
+    N = np.cross(V[:, 1] - V[:, 0], V[:, 2] - V[:, 0])
+    N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-20)
+    lo = np.floor(T.min(1)).astype(np.int64)
+    span = (np.ceil(T.max(1)).astype(np.int64) - lo).max(1) + 1
+    d1, d2 = T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]
+    det = d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]
+    ok = np.abs(det) > 1e-9
+    out, size, prev = [], 2, 0
+    while prev < span.max():
+        ids = np.nonzero(ok & (span > prev) & (span <= size))[0]
+        g = np.stack(np.meshgrid(np.arange(size), np.arange(size), indexing="ij"), -1).reshape(-1, 2)   # x, y
+        per = max(1, 4_000_000 // len(g))
+        for s in range(0, len(ids), per):
+            i = ids[s:s + per]
+            p = lo[i][:, None] + g[None]
+            q = p - T[i, 0][:, None]
+            b1 = (q[..., 0] * d2[i, 1][:, None] - q[..., 1] * d2[i, 0][:, None]) / det[i][:, None]
+            b2 = (q[..., 1] * d1[i, 0][:, None] - q[..., 0] * d1[i, 1][:, None]) / det[i][:, None]
+            k, m = np.nonzero((b1 >= -1e-4) & (b2 >= -1e-4) & (b1 + b2 <= 1.0001) & (p >= 0).all(2) & (p < n).all(2))
+            w1, w2 = b1[k, m][:, None], b2[k, m][:, None]
+            t = i[k]
+            pos = V[t, 0] * (1 - w1 - w2) + V[t, 1] * w1 + V[t, 2] * w2
+            out.append((p[k, m, 1].astype(np.int32), p[k, m, 0].astype(np.int32), pos.astype(np.float32), N[t]))
+        prev, size = size, size * 2
+    r, c, pos, nrm = (np.concatenate(x) for x in zip(*out))
+    _, first = np.unique(r.astype(np.int64) * n + c, return_index=True)       # a texel on a shared edge once
+    return r[first], c[first], pos[first], nrm[first]
+
+
+def bilinear(a, x, y):
+    h, w = a.shape[:2]
+    x, y = np.clip(x, 0, w - 1.001), np.clip(y, 0, h - 1.001)
+    x0, y0 = x.astype(np.int32), y.astype(np.int32)
+    fx, fy = (x - x0)[:, None].astype(np.float32), (y - y0)[:, None].astype(np.float32)
+    return ((a[y0, x0] * (1 - fx) + a[y0, x0 + 1] * fx) * (1 - fy) + (a[y0 + 1, x0] * (1 - fx) + a[y0 + 1, x0 + 1] * fx) * fy)
+
+
+def curve_terms(a):
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    return np.stack([np.ones_like(r), r, g, b, r * g, g * b, r * b, r * r, g * g, b * b], -1)
+
+
+def see(view, path, P, N, rig):
+    """How one picture sees the model: a dict with the picture, the texels it shows, and both as half-size images."""
+    pic, mask = load_picture(path)
+    ys, xs = np.nonzero(mask)
+    if len(xs) < 2000:
+        raise ValueError("no subject found in it")
+    x0, x1, y0, y1 = np.percentile(xs, 0.02), np.percentile(xs, 99.98), np.percentile(ys, 0.02), np.percentile(ys, 99.98)
+    az = math.radians(AZIMUTH[view])
+    right, back = np.array([math.cos(az), math.sin(az), 0], np.float32), np.array([math.sin(az), -math.cos(az), 0], np.float32)
+    x, y, toward = P @ right, P[:, 2], P @ back
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    if rig:                      # the camera the multi-view model was given: 20 degrees, the subject at 1/1.1 of the frame
+        dist = 1.1 * 0.5 / math.tan(math.radians(10))
+        s = 1.1 * max(x1 - x0, y1 - y0) / (2 * math.tan(math.radians(10)))
+        depth = dist - toward
+        px, py = cx + x / depth * s, cy + y / depth * s
+        rays = np.stack([-P[:, 0] + back[0] * dist, -P[:, 1] + back[1] * dist, -P[:, 2]], 1)
+        cos = (N * rays).sum(1) / np.linalg.norm(rays, axis=1)
+    else:                        # no known camera: a long lens, fitted to the subject's height and middle
+        unit = (y1 - y0) / max(float(np.ptp(y)), 1e-6)
+        px, py = cx + (x - (x.min() + x.max()) / 2) * unit, cy + (y - (y.min() + y.max()) / 2) * unit
+        depth, cos = -toward, N @ back
+    k = max(1, int(round(max(x1 - x0, y1 - y0) / 700)))           # the comparison runs at about 700 px
+    h, w = pic.shape[0] // k, pic.shape[1] // k
+    small = pic[:h * k, :w * k].reshape(h, k, w, k, 3).mean((1, 3))
+    m = mask[:h * k, :w * k].reshape(h, k, w, k).mean((1, 3)) > 0.5
+    size = float(np.ptp(P[:, 2]))
+    fits = [(px, py)]
+    if rig:                      # the same camera, moved and zoomed so that the outlines' height and middle meet
+        z = (y1 - y0) / max(float(np.ptp(py)), 1e-6)
+        fits.append((cx + (px - (px.min() + px.max()) / 2) * z, cy + (py - (py.min() + py.max()) / 2) * z))
+    iou = -1.0
+    for qx, qy in fits:          # the one whose outline matches the picture better
+        at = np.clip((qy / k).astype(np.int32), 0, h - 1).astype(np.int64) * w + np.clip((qx / k).astype(np.int32), 0, w - 1)
+        zb = np.full(h * w, np.inf, np.float32)
+        np.minimum.at(zb, at, depth.astype(np.float32))
+        cover = box_blur(np.isfinite(zb.reshape(h, w)).astype(np.float32), 1) > 0.5
+        score = float((cover & m).sum() / max(1, (cover | m).sum()))
+        if score > iou:
+            iou, px, py, cell, near, hit = score, qx, qy, at, zb, cover
+    seen = (depth < near[cell] + 0.006 * size) & (cos > 0.05)
+    near = near.reshape(h, w)
+    # not at outlines or where one part passes in front of another: a pixel's shift there paints the wrong part
+    d = np.where(np.isfinite(near), near, np.nan)
+    pad = np.pad(d, 2, constant_values=np.nan)
+    with np.errstate(invalid="ignore"):
+        jump = np.zeros((h, w), bool)
+        for dy, dx in ((0, 4), (4, 0), (0, 0), (4, 4), (2, 0), (0, 2), (2, 4), (4, 2)):
+            jump |= np.abs(pad[dy:dy + h, dx:dx + w] - d) > 0.02 * size
+    inner = shrink(m & hit, 3) & shrink(~jump, 1)
+    return {"view": view, "pic": pic, "small": small, "k": k, "px": px, "py": py, "cell": cell, "seen": seen, "cos": cos,
+            "inner": inner, "hw": (h, w), "iou": iou}
+
+
+def as_seen(v, colours):
+    """The model in these texel colours, as this picture's camera sees it (half size), and where it is covered."""
+    h, w = v["hw"]
+    s = v["seen"]
+    n = np.bincount(v["cell"][s], minlength=h * w).astype(np.float32)
+    a = np.stack([np.bincount(v["cell"][s], weights=colours[s, c], minlength=h * w) for c in range(3)], 1).astype(np.float32)
+    n = box_blur(n.reshape(h, w), 1)
+    a = box_blur(a.reshape(h, w, 3), 1)
+    return a / np.maximum(n, 1e-6)[..., None], n > 1e-3
+
+
+def same_drawing(a, b, r=10):
+    """Where two pictures show the same lines in the same place (local correlation), or the second is plain there:
+    a mouth 2 cm lower on the model has the right colour but would end up painted twice."""
+    a, b = box_blur(a.mean(2), 2), box_blur(b.mean(2), 2)            # the model is softer than the picture
+    ma, mb = box_blur(a, r), box_blur(b, r)
+    va, vb = box_blur(a * a, r) - ma * ma, box_blur(b * b, r) - mb * mb
+    cc = (box_blur(a * b, r) - ma * mb) / np.sqrt(np.maximum(va * vb, 1e-10))
+    return (cc > 0.55) | (vb < 0.02 ** 2)
+
+
+def do_pictures(obj):
+    pics = {v: p for v, p in (job.get("pictures") or {}).items() if v in AZIMUTH and os.path.isfile(p)}
+    if not pics:
+        return
+    t0 = time.time()
+    mats = [m for m in obj.data.materials if m and m.node_tree]
+    bsdf = next((n for n in mats[0].node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None) if len(mats) == 1 else None
+    link = bsdf.inputs["Base Color"].links if bsdf else ()
+    img = link[0].from_node.image if link and link[0].from_node.type == "TEX_IMAGE" else None
+    if img is None or not obj.data.uv_layers or img.size[0] != img.size[1]:
+        return
+    tex = pixels_of(img)
+    n = tex.shape[0]
+    base = tex[..., :3].copy()
+    r, c, P, N = texel_points(obj, n)
+    col = base[r, c]
+    out = rep["pictures"] = {"views": {}}
+    views = []
+    for name in AZIMUTH:
+        if name in pics:
+            try:
+                v = see(name, pics[name], P, N, bool(job.get("rig_camera")))
+            except (ValueError, RuntimeError) as e:
+                out["views"][name] = {"skipped": str(e)}
+                continue
+            views.append(v)
+            out["views"][name] = {"outline_match": round(v["iou"], 3)}
+    # (1) one colour curve for the whole texture
+    X, Y = [], []
+    for v in views:
+        if v["iou"] >= 0.6:
+            a, on = as_seen(v, col)
+            keep = on & v["inner"]
+            X.append(box_blur(a, 2)[keep])
+            Y.append(box_blur(v["small"], 2)[keep])
+    if not X or sum(map(len, X)) < 3000:
+        out["result"] = ("; ".join(f"the {k} picture was skipped, {d['skipped']}" for k, d in out["views"].items() if "skipped" in d)
+                         or "the model's outline is too different from the picture")
+        return
+    X, Y = np.concatenate(X), np.concatenate(Y)
+    step_ = max(1, len(X) // 200_000)
+    X, Y = X[::step_].astype(np.float64), Y[::step_].astype(np.float64)
+    F = curve_terms(X)
+    same = np.zeros((10, 3))
+    same[1:4] = np.eye(3)                             # little evidence pulls to "no change"
+    ridge = np.eye(10) * 0.002 * len(X)
+    w = np.ones(len(X))
+    for _ in range(15):                               # parts that do not line up count less and less
+        W = np.linalg.solve((F * w[:, None]).T @ F + ridge, (F * w[:, None]).T @ Y + ridge @ same)
+        err = np.abs(F @ W - Y).max(1)
+        w = 1 / (1 + (err / 0.06) ** 2)
+    fits = float((err < 0.12).mean())
+    out.update(colour_error_before=round(float(np.median(np.abs(X - Y).max(1))), 3),
+               colour_error_after=round(float(np.median(err)), 3), fits=round(fits, 3))
+    if fits < 0.5 or out["colour_error_after"] >= out["colour_error_before"]:
+        out["result"] = "the colours do not follow the pictures"
+        return
+    new = np.clip(base + np.clip(curve_terms(base) @ W.astype(np.float32) - base, -0.3, 0.3), 0, 1)
+    # (2) the pictures' own pixels where model and picture agree
+    col = new[r, c]
+    num, den = np.zeros_like(col), np.zeros(len(col), np.float32)
+    best = np.zeros(len(col), np.float32)
+    for v in views:
+        if v["iou"] < 0.8 or v["view"] not in (job.get("paint_views") or ()):
+            continue
+        a, on = as_seen(v, col)
+        diff = np.abs(box_blur(a, 4) - box_blur(v["small"], 4)).max(2)
+        good = box_blur(shrink(on & v["inner"] & (diff < 0.13) & same_drawing(a, v["small"]), 2).astype(np.float32), 3)
+        good = np.clip((good - 0.3) / 0.6, 0, 1)
+        h, wd = v["hw"]
+        g = bilinear(good[..., None], v["px"] / v["k"] - 0.5, v["py"] / v["k"] - 0.5)[:, 0]
+        g = g * v["seen"] * np.clip((v["cos"] - 0.25) / 0.35, 0, 1)
+        wt = g * np.maximum(v["cos"], 0) ** 4
+        s = wt > 0
+        num[s] += bilinear(v["pic"], v["px"][s], v["py"][s]) * wt[s, None]
+        den[s] += wt[s]
+        best = np.maximum(best, g)
+        out["views"][v["view"]]["painted"] = round(float((g[v["seen"]] > 0.5).mean()), 3)
+    s = den > 0
+    new[r[s], c[s]] = col[s] * (1 - best[s, None]) + num[s] / den[s, None] * best[s, None]
+    # the gutter between UV islands takes its neighbours' colour, else seams show
+    known = np.zeros((n, n), bool)
+    known[r, c] = True
+    for _ in range(max(2, n // 512)):
+        cnt = box_blur(known.astype(np.float32), 1) * 9
+        ring = ~known & (cnt > 0.5)
+        new[ring] = (box_blur(new * known[..., None], 1) * 9)[ring] / cnt[ring][:, None]
+        known |= ring
+    tex[..., :3] = np.clip(new, 0, 1)
+    img.pixels.foreach_set(tex.ravel())
+    img.update()
+    img.pack()
+    out["result"] = "matched"
+    out["seconds"] = round(time.time() - t0, 1)
+
+
+def match_pictures(obj):
+    """Never a reason to lose the model: any failure leaves the texture as it was and is noted."""
+    try:
+        t0 = time.time()
+        do_pictures(obj)
+        rep["steps"]["pictures"] = round(time.time() - t0, 2)
+    except Exception as e:    # noqa: BLE001 - it goes into the report
+        traceback.print_exc()
+        rep["steps"]["pictures"] = "failed"
+        rep["warnings"].append(f"the colours were not matched to the picture ({type(e).__name__}: {e})")
+
+
 @step("scale")
 def do_scale(obj):
     lo, hi = world_bbox(obj)
@@ -5393,17 +5859,17 @@ def do_render(obj):
         world.use_nodes = True
     bg = world.node_tree.nodes.get("Background")
     if bg:
-        bg.inputs[0].default_value = (0.42, 0.44, 0.47, 1.0)
-        bg.inputs[1].default_value = 0.6
+        bg.inputs[0].default_value = (0.55, 0.56, 0.58, 1.0)
+        bg.inputs[1].default_value = 0.8
     lo, hi = world_bbox(obj)
     center = (lo + hi) / 2
     radius = max((hi - lo).length / 2, 1e-3)
-    # key, fill and rim lights scaled to the object
-    for name, energy, d in (("Key", 380, Vector((1.0, -1.2, 1.4))), ("Fill", 130, Vector((-1.4, -0.6, 0.6))),
-                            ("Rim", 220, Vector((0.2, 1.5, 1.0)))):
+    # soft key, fill and rim lights scaled to the object; white cloth must not burn out
+    for name, energy, d in (("Key", 130, Vector((0.7, -1.4, 1.0))), ("Fill", 80, Vector((-1.4, -0.8, 0.4))),
+                            ("Rim", 130, Vector((0.2, 1.5, 1.0)))):
         ld = bpy.data.lights.new(name, "AREA")
         ld.energy = energy * radius * radius
-        ld.size = radius * 1.5
+        ld.size = radius * 3
         lo_ = bpy.data.objects.new(name, ld)
         scene.collection.objects.link(lo_)
         lo_.location = center + d.normalized() * radius * 4
@@ -5413,14 +5879,18 @@ def do_render(obj):
     cam = bpy.data.objects.new("MisaCam", cam_d)
     scene.collection.objects.link(cam)
     scene.camera = cam
-    fov = cam_d.angle
-    dist = radius / math.sin(fov / 2) * 1.08
+    half = math.tan(cam_d.angle / 2) / 1.06              # 6 % air around the object
+    pts = np.array([v.co for v in obj.data.vertices], dtype=np.float64) - np.array(center)
     views = {"front": (0, -1, 0.25), "right": (1, 0, 0.25), "back": (0, 1, 0.25), "three_quarter": (0.8, -0.8, 0.6)}
     files = []
     for name in job.get("views") or views:
         v = Vector(views[name]).normalized()
+        turn = (-v).to_track_quat("-Z", "Y")
+        right, up = np.array(turn @ Vector((1, 0, 0))), np.array(turn @ Vector((0, 1, 0)))
+        toward = pts @ np.array(v)                       # as near as every point still fits in the picture
+        dist = float((np.maximum(np.abs(pts @ right), np.abs(pts @ up)) / half + toward).max())
         cam.location = center + v * dist
-        cam.rotation_euler = (center - cam.location).to_track_quat("-Z", "Y").to_euler()
+        cam.rotation_euler = turn.to_euler()
         cam_d.clip_start, cam_d.clip_end = dist / 100, dist * 10
         path = os.path.join(job["previews_dir"], f"{job['name']}_{name}.png")
         scene.render.filepath = path
@@ -5445,6 +5915,7 @@ if meshes:
     if obj:
         do_clean(obj)
         do_decimate(obj)
+        match_pictures(obj)
         do_scale(obj)
         do_shading(obj)
         do_inspect(obj)
@@ -5472,6 +5943,8 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 from mathutils.bvhtree import BVHTree
+from mathutils.geometry import barycentric_transform
+from mathutils.kdtree import KDTree
 
 job = json.load(open(sys.argv[sys.argv.index("--") + 1], encoding="utf-8"))
 rep = {"blender": bpy.app.version_string, "errors": [], "warnings": [], "steps": {}}
@@ -5605,7 +6078,115 @@ def free_gb():
         return 4.0
 
 
-def make_quads(solid, src, height, tris):
+def ramp(a):
+    """0 to 1 without corners."""
+    a = np.clip(a, 0, 1)
+    return a * a * (3 - 2 * a)
+
+
+def kd_of(points):
+    kd = KDTree(len(points))
+    for i, p in enumerate(points):
+        kd.insert(Vector(p), i)
+    kd.balance()
+    return kd
+
+
+def nearest_voxels(body, P):
+    """The filled voxel nearest to each point: (n, 3) indices. The voxels taken out by a cut still count; and close to
+    a cut, where a voxel is too coarse to tell arm from body, the side of the cut that a point lies on decides."""
+    occ = np.argwhere(body.whole)
+    kd = kd_of(body.pos(occ))
+    vox = occ[[kd.find(Vector(p))[1] for p in P]]
+    for n, pts, out in body.sheets:
+        kd = kd_of(pts)
+        hit = [kd.find(Vector(p)) for p in P]
+        near = np.array([h[2] for h in hit]) < 2 * body.s
+        at = np.array([h[1] for h in hit])
+        arm = ((P - pts[at]) * out[at]).sum(1) < 0
+        is_arm = body.label[tuple(vox.T)] == n
+        for want in (True, False):
+            wrong = np.where(near & (arm == want) & (is_arm != want))[0]
+            side = np.argwhere(body.label == n if want else body.whole & (body.label != n))
+            if len(wrong) and len(side):
+                kd = kd_of(body.pos(side))
+                vox[wrong] = side[[kd.find(Vector(P[i]))[1] for i in wrong]]
+    return vox
+
+
+def edges_np(me):
+    e = np.empty(len(me.edges) * 2, dtype=np.int64)
+    me.edges.foreach_get("vertices", e)
+    return e.reshape(-1, 2)
+
+
+def hand_points(P, e, vox, side, J, marks):
+    """Which points of a mesh belong to a hand. A finger can be thinner than a voxel, and beside a leg or a robe its
+    points would count as that; so the hand spreads along the mesh, from the wrist outward."""
+    has = marks["arm"][(side, "hand")][tuple(vox.T)].copy()
+    axis = J[side + "HandEnd"] - J[side + "Hand"]
+    d = P - J[side + "Hand"]
+    free = (d @ (axis / np.linalg.norm(axis)) > 0.01 * marks["nz"]) & (np.linalg.norm(d, axis=1) < 0.17 * marks["nz"])
+    e, wide = e[free[e].all(1)], has.copy()
+    while True:
+        new = e[wide[e[:, 0]] != wide[e[:, 1]]]
+        if not len(new):
+            return wide
+        wide[new.ravel()] = True
+        if wide.sum() > 1.6 * has.sum() + 50:            # it ran into the body: they are one piece there
+            return has
+
+
+def grow_hands(P, e, body, J, marks, by=1.7):
+    """The same points with bigger hands. All quads of a mesh are one size, about 1 cm: too coarse for fingers, and on
+    a wide robe coarser still. So the remesher gets a model with big hands, and to_real takes its result back."""
+    out = P.copy()
+    vox = None
+    for side, _sd in SIDES:
+        if (side, "hand") not in marks["arm"] or marks["arm_m"][side] > 0.66 * marks["nz"]:
+            continue                                     # no hand found, or it holds something
+        if vox is None:
+            vox = nearest_voxels(body, P)
+        axis = J[side + "HandEnd"] - J[side + "Hand"]
+        d = P - J[side + "Hand"]
+        far = d @ (axis / np.linalg.norm(axis))
+        out += d * ((by - 1) * ramp(far / (0.035 * marks["nz"])) * hand_points(P, e, vox, side, J, marks))[:, None]
+    return out
+
+
+def to_real(me, grown, real, quads):
+    """Points of a quad mesh made on the model with big hands, taken back to the real one (through the solid's faces)."""
+    tris = np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])
+    tree = BVHTree.FromPolygons([Vector(p) for p in grown], tris.tolist())
+
+    def back(hit):
+        a, b, c = tris[hit[2]]
+        return np.array(barycentric_transform(hit[0], *(Vector(grown[k]) for k in (a, b, c)), *(Vector(real[k]) for k in (a, b, c))))
+    out = np.array([back(tree.find_nearest(v.co)) for v in me.vertices])
+    # a big hand can dip into the thigh or the robe beside it, and a point there lands on the wrong one: its edges are
+    # far too long. Of all places nearby, it belongs to the one next to its neighbours.
+    e = edges_np(me)
+    reach = float(np.ptp(real[:, 2])) * 0.03
+    for _i in range(4):
+        long = np.linalg.norm(out[e[:, 0]] - out[e[:, 1]], axis=1)
+        off = e[long > 4 * np.median(long)]
+        if not len(off):
+            break
+        wrong = np.bincount(off.ravel(), minlength=len(out)) * 2 >= np.bincount(e.ravel(), minlength=len(out))
+        wrong[off[~wrong[off].any(1)].ravel()] = True
+        around = {}
+        for a, b in e[wrong[e].any(1)]:
+            for p, q in ((int(a), int(b)), (int(b), int(a))):
+                if wrong[p] and not wrong[q]:
+                    around.setdefault(p, []).append(out[q])
+        for p, near in around.items():
+            goal = np.mean(near, axis=0)
+            spots = [back(h) for h in tree.find_nearest_range(me.vertices[p].co, reach)]
+            out[p] = min(spots, key=lambda c: np.linalg.norm(c - goal)) if spots else goal
+    return out
+
+
+def make_quads(solid, src, height, tris, body, J, marks):
     """QuadriFlow makes a good mesh most of the time, but now and then it pinches a finger or an arm shut. So several
     attempts run side by side, each is measured against the model, and the best one is kept (or none)."""
     tmp = tempfile.mkdtemp(prefix="quads-", dir=os.path.dirname(job["report"]))
@@ -5614,7 +6195,9 @@ def make_quads(solid, src, height, tris):
         f = np.array([tuple(p.vertices) if len(p.vertices) == 4 else tuple(p.vertices) + (-1,) for p in solid.data.polygons])
         if (f < 0).any():
             raise RuntimeError("the solid copy is not all quads")
-        np.savez(os.path.join(tmp, "solid.npz"), v=verts_np(solid.data), f=f)
+        real = verts_np(solid.data)
+        grown = grow_hands(real, edges_np(solid.data), body, J, marks)
+        np.savez(os.path.join(tmp, "solid.npz"), v=grown, f=f)
         faces = max(500, tris // 2)
         n = int(job.get("quad_tries", 6))
         waiting = [{"seed": i, "faces": int(faces * (1.0, 1.0, 1.1, 0.9, 1.0, 1.05)[i % 6])} for i in range(n)]
@@ -5641,6 +6224,9 @@ def make_quads(solid, src, height, tris):
                     continue
                 d = np.load(w["out"])
                 me = quad_mesh("try", d["v"], d["f"])
+                w["v"], w["f"] = to_real(me, grown, real, f), d["f"]
+                me.vertices.foreach_set("co", w["v"].ravel())
+                me.update()
                 tree = bvh_of(me)
                 off = np.array([tree.find_nearest(p)[3] for p in samples]) / height
                 me_n = len(me.polygons)
@@ -5656,8 +6242,7 @@ def make_quads(solid, src, height, tris):
         lost, worst = best["score"]
         if lost > 0.004 * len(samples) or worst > 0.035:
             raise RuntimeError(f"the best of {len(rep['quad_tries'])} quad meshes loses parts (up to {worst * height * 1000:.0f} mm off)")
-        d = np.load(best["out"])
-        me = quad_mesh(job["name"], d["v"], d["f"])
+        me = quad_mesh(job["name"], best["v"], best["f"])
     finally:
         for w in runs:
             if w["proc"].poll() is None:
@@ -5670,15 +6255,100 @@ def make_quads(solid, src, height, tris):
     # back onto the original surface, without the solid copy's small rounding
     m = ob.modifiers.new("fit", "SHRINKWRAP")
     m.target, m.wrap_method = src, "NEAREST_SURFACEPOINT"
+    before = verts_np(ob.data)
     bpy.ops.object.modifier_apply(modifier=m.name)
+    # where an arm was cut free the model has no surface to go back to
+    shape, inner = verts_np(ob.data), np.zeros(len(before), dtype=bool)
+    if marks["cuts"]:
+        sheet = np.concatenate(marks["cuts"])
+        kd = kd_of(sheet)
+        inner = np.array([kd.find(Vector(p))[2] < 0.008 * height for p in before])
+    shape[inner] = before[inner]
     ob.data.polygons.foreach_set("use_smooth", [True] * len(ob.data.polygons))
     quads = sum(1 for p in ob.data.polygons if len(p.vertices) == 4)
     rep["quads"] = {"faces": len(ob.data.polygons), "quad_share": round(quads / len(ob.data.polygons), 4),
                     "triangles": tri_count(ob.data), "worst_mm": round(worst * height * 1000, 1), "spots": lost}
-    return ob
+    ob.data.vertices.foreach_set("co", shape.ravel())
+    ob.data.update()
+    return ob, inner
 
 
-def bake_textures(src, dst, height):
+def paint_inner(me, img, inner, flat):
+    """The faces of a cut (see split_arms) have nothing to bake from: they get the colours next to the cut."""
+    w, h = img.size
+    px = np.empty(w * h * 4, dtype=np.float32)
+    img.pixels.foreach_get(px)
+    px = px.reshape(h, w, 4)
+    loops = np.empty(len(me.loops), dtype=np.int64)
+    me.loops.foreach_get("vertex_index", loops)
+    uv = np.empty(len(loops) * 2, dtype=np.float32)
+    me.uv_layers.active.data.foreach_get("uv", uv)
+    uv = uv.reshape(-1, 2) * (w, h)
+    P = verts_np(me)
+    polys = [list(p.loop_indices) for p in me.polygons]
+    todo = [ls for ls in polys if inner[loops[ls]].any()]
+    unsafe = inner.copy()                                # the baked colour is only sure in faces away from the cut
+    for ls in todo:
+        unsafe[loops[ls]] = True
+    kd = KDTree(int((~unsafe).sum()))
+    for i in np.where(~unsafe)[0]:
+        kd.insert(Vector(P[i]), int(i))
+    kd.balance()
+    first = {int(v): i for i, v in enumerate(loops)}
+    color = {}
+    for v in {int(v) for ls in todo for v in loops[ls]}:
+        near = [uv[first[i]] for _co, i, _d in kd.find_n(Vector(P[v]), 6)]
+        color[v] = np.mean([px[min(h - 1, int(b)), min(w - 1, int(a))] for a, b in near], axis=0)
+    for ls in todo:
+        for tri in ((0, k, k + 1) for k in range(1, len(ls) - 1)):
+            q = np.array([uv[ls[k]] for k in tri], dtype=float)
+            c = np.array([color[int(loops[ls[k]])] for k in tri])
+            x0, y0 = np.maximum(np.floor(q.min(0)).astype(int) - 2, 0)
+            x1, y1 = np.minimum(np.ceil(q.max(0)).astype(int) + 3, (w, h))
+            det = (q[1, 0] - q[0, 0]) * (q[2, 1] - q[0, 1]) - (q[2, 0] - q[0, 0]) * (q[1, 1] - q[0, 1])
+            if abs(det) < 1e-9:
+                continue
+            X, Y = np.meshgrid(np.arange(x0, x1) + 0.5 - q[0, 0], np.arange(y0, y1) + 0.5 - q[0, 1])
+            b1 = (X * (q[2, 1] - q[0, 1]) - Y * (q[2, 0] - q[0, 0])) / det
+            b2 = (Y * (q[1, 0] - q[0, 0]) - X * (q[1, 1] - q[0, 1])) / det
+            size = max(1.0, float(np.ptp(q, axis=0).max()))
+            m = np.minimum(np.minimum(b1, b2), 1 - b1 - b2) > -1.5 / size     # a little over the edge, against seams
+            t1, t2 = b1[m][:, None], b2[m][:, None]
+            px[y0:y1, x0:x1][m] = (0.5, 0.5, 1, 1) if flat else (1 - t1 - t2) * c[0] + t1 * c[1] + t2 * c[2]
+    img.pixels.foreach_set(px.ravel())
+    img.update()
+
+
+def fill_gaps(img, normal):
+    """In a fold, such as between two fingers, some baked pixels find no surface and stay black. Fill them, and all
+    around the patches, from the nearest colours: average down to one pixel, then back up where something is missing."""
+    w, h = img.size
+    a = np.empty(w * h * 4, dtype=np.float32)
+    img.pixels.foreach_get(a)
+    a = a.reshape(h, w, 4)
+    if normal:                                          # there, a normal that points into the surface: make it flat
+        a[a[..., 2] < 0.55] = (0.5, 0.5, 1, 1)
+        img.pixels.foreach_set(a.ravel())
+        img.update()
+        return
+    a[..., 3] = a[..., 3] > 0.5
+    a[..., :3] *= a[..., 3:]
+    steps = [a]
+    while min(steps[-1].shape[:2]) > 1:
+        b = steps[-1]
+        b = b[:b.shape[0] // 2 * 2, :b.shape[1] // 2 * 2]
+        b = b[::2, ::2] + b[1::2, ::2] + b[::2, 1::2] + b[1::2, 1::2]
+        b /= np.maximum(b[..., 3:], 1)
+        steps.append(b)
+    a[..., 3] = np.where(a[..., 3] > 0, 1, 0)
+    for fine, coarse in zip(steps[-2::-1], steps[:0:-1]):
+        y, x = np.where(fine[..., 3] == 0)
+        fine[y, x] = coarse[np.minimum(y // 2, coarse.shape[0] - 1), np.minimum(x // 2, coarse.shape[1] - 1)]
+    img.pixels.foreach_set(a.ravel())
+    img.update()
+
+
+def bake_textures(src, dst, height, inner):
     """New UVs for the quad mesh, then colour, metallic/roughness/occlusion and normals baked from the source."""
     select_only(dst)
     bpy.ops.object.mode_set(mode="EDIT")
@@ -5728,7 +6398,7 @@ def bake_textures(src, dst, height):
     select_only(src, dst)
     nodes = {}
     for name, kind, space in jobs:
-        img = bpy.data.images.new(f"{job['name']}_{name}", px, px, alpha=False)
+        img = bpy.data.images.new(f"{job['name']}_{name}", px, px, alpha=True)
         img.colorspace_settings.name = space
         tex = nt.nodes.new("ShaderNodeTexImage")
         tex.image = img
@@ -5745,6 +6415,9 @@ def bake_textures(src, dst, height):
             t.links.new((bs if name == "normal" else em).outputs[0], out.inputs["Surface"])
         bpy.ops.object.bake(type=kind, use_selected_to_active=True, cage_extrusion=height * 0.008,
                             max_ray_distance=height * 0.03, margin=max(4, px // 128))
+        fill_gaps(img, name == "normal")
+        if inner.any():
+            paint_inner(dst.data, img, inner, flat=name == "normal")
         img.pack()
         nodes[name] = tex
     nt.links.new(nodes["color"].outputs[0], bsdf.inputs["Base Color"])
@@ -5799,6 +6472,8 @@ class Body:
                     ja, jb = int(math.floor((a - self.org[1]) / self.s)), int(math.floor((b - self.org[1]) / self.s))
                     self.occ[i, ja:jb + 1, k] = True
         self.n = n
+        self.whole = self.occ                           # as modelled; `occ` can lose voxels where an arm is cut free
+        self.label, self.sheets = None, []              # and what joints() found out about that cut
         # clearance: how many voxels deep inside the body (paths run through the middle of a limb)
         self.depth = np.zeros(n, dtype=np.int16)
         cur = self.occ.copy()
@@ -5944,6 +6619,9 @@ def find_joints(body):
             crotch = k
     zcrotch = float(body.pos((0, 0, crotch))[2]) if crotch else 0.0
     robe = seen < 0.45 * tried * 0.6
+    cloth = None                                        # a skirt, robe or coat: from which height up it hides the legs
+    if robe or zcrotch - base < 0.36 * nz:
+        cloth = crotch + 1 if crotch else 0
     if robe or not 0.36 * nz < zcrotch - base < 0.68 * nz:
         if robe:
             notes.append("the legs are hidden (robe, skirt or long coat); leg bones are placed by normal proportions")
@@ -5976,6 +6654,8 @@ def find_joints(body):
                 leg_vox[sd][p[:, 0], p[:, 1], k] = True
         else:
             for p in parts(k):                          # feet or a hem: everything near the middle line belongs to the legs
+                if k > body.kz(base + 0.15 * nz) and abs(p[:, 0] - x0).min() * s > 0.10 * nz:
+                    continue                            # a hand beside a robe
                 near = p[abs(p[:, 0] - x0) * s < 0.24 * nz]
                 if len(near) * 2 > len(p):
                     for sd in (1, -1):
@@ -6052,8 +6732,9 @@ def find_joints(body):
             cut = (abs(rel @ nrm) < 1.2 * s) & (np.linalg.norm(rel, axis=1) < 0.09 * nz)
             free = allowed.copy()
             free[tuple(i0[cut].T)] = False
-            seed = tuple(int(i) for i in np.round((arm[-1] - body.org) / s - 0.5))
-            if free[seed] and not (part == "arm" and cut.sum() == 0):
+            left = np.argwhere(free)                    # the smoothed fingertip can lie just outside
+            seed = tuple(int(i) for i in left[np.linalg.norm(body.pos(left) - arm[-1], axis=1).argmin()])
+            if not (part == "arm" and cut.sum() == 0):
                 reach, _ = body.walk([seed], free)
                 got = np.isfinite(reach)
                 if not got[start]:                      # the cut really separated it
@@ -6112,13 +6793,282 @@ def find_joints(body):
         J[n][1] = y
     J["Head"] = np.array([x0m, (J["Neck"][1] + trunk_y(zneck + 0.03 * nz)) / 2, zneck + 0.035 * nz])
     J["HeadEnd"] = np.array([x0m, J["Head"][1], base + h * 0.995])
-    rep["body"] = {"height_m": round(h, 3), "neck": round(nz / h, 3), "crotch": round((zcrotch - base) / h, 3),
-                   "legs_visible": not robe, "arm_m": {k: round(v, 3) for k, v in lens.items()}}
-    rep["warnings"] += notes
-    return J, {"leg": leg_vox, "arm": armset, "kc": kc, "robe": robe, "nz": nz}
+    measured = {"height_m": round(h, 3), "neck": round(nz / h, 3), "crotch": round((zcrotch - base) / h, 3),
+             "legs_visible": not robe, "arm_m": {k: round(v, 3) for k, v in lens.items()}}
+    return J, {"leg": leg_vox, "arm": armset, "kc": kc, "robe": robe, "cloth": cloth, "nz": nz, "arm_m": lens, "notes": notes, "body": measured}
 
 
-def stand_on_origin(src, solid, body, J):
+CUT_GAP = 0.007                              # between a freed arm and the body, times the height
+
+
+def split_arms(solid, body, J, marks):
+    """Arms that touch the body are one lump with it in a generated model, but the crease between them is still there:
+    along the right line, the body is thinner between trunk and arm. In every slice, try lines at several angles, and
+    follow the thinnest one down each side. Returns the cuts; nothing is changed here. A cut is a sheet: its lines
+    (rows of height, angle, distance from the middle, start and end along the line), the middle and the side."""
+    nz, base = marks["nz"], body.lo[2]
+    dx, mid = body.h / 300, np.array([J["Hips"][0], J["Chest"][1]])
+    tree = bvh_of(solid.data)
+    zs = np.arange(base + 0.87 * nz, base + 0.42 * nz, -body.s)     # from the armpit down to the fingertips
+    xs = np.arange(0.04 * nz, 0.30 * nz, dx)
+    angles = np.radians(np.arange(-45, 46, 15))
+    first, lobe = int(0.04 * nz / dx), int(0.13 * nz / dx)          # not nearer the middle; an arm is not wider
+    far = 0.20 * nz
+    cuts = {}
+    for side, sd in SIDES:
+        if marks["arm_m"][side] > 0.42 * nz:
+            continue                                                # this arm is free already
+        thick = np.zeros((len(zs), len(angles), len(xs)))
+        lo, hi = thick.copy(), thick.copy()
+        for q, ang in enumerate(angles):
+            n, t = np.array([math.cos(ang) * sd, math.sin(ang)]), np.array([-math.sin(ang) * sd, math.cos(ang)])
+            for i, z in enumerate(zs):
+                for j, x in enumerate(xs):
+                    a = mid + n * x - t * far
+                    inside, y, was = False, 0.0, 0.0
+                    while y < 2 * far:
+                        hit = tree.ray_cast(Vector((*(a + t * y), z)), Vector((*t, 0)), 2 * far - y)
+                        if hit[0] is None:
+                            break
+                        y += hit[3]
+                        inside = hit[1].dot(Vector((*t, 0))) < 0
+                        if inside:
+                            was = y
+                            lo[i, q, j] = lo[i, q, j] or y - far
+                        else:
+                            thick[i, q, j] += y - was
+                            hi[i, q, j] = y - far
+                        y += 1e-5
+        cost = np.ones_like(thick)
+        for j in range(first, len(xs) - 2):
+            low = np.minimum(thick[:, :, :j].max(2), thick[:, :, j + 1:j + 1 + lobe].max(2))
+            real = low > 0.03 * nz                                  # something on both sides of the line
+            cost[real, j] = np.minimum(1, thick[real, j] / low[real])
+        cost[:, :, :first] = 9
+        # the cheapest way from top to bottom that shifts and turns only a little per row
+        moves = [(b, m) for b in (-1, 0, 1) for m in range(-3, 4)]
+        total, way = cost.copy(), np.zeros(cost.shape, dtype=int)
+        for i in range(len(zs) - 2, -1, -1):
+            wide = np.pad(total[i + 1], ((1, 1), (3, 3)), constant_values=99.0)
+            near = np.stack([wide[1 + b:1 + b + len(angles), 3 + m:3 + m + len(xs)] + 0.05 * abs(b) + 0.02 * abs(m) for b, m in moves])
+            way[i] = near.argmin(0)
+            total[i] += near.min(0)
+        at = [np.unravel_index(total[0].argmin(), total[0].shape)]
+        for i in range(len(zs) - 1):
+            b, m = moves[way[i][at[-1]]]
+            at.append((at[-1][0] + b, at[-1][1] + m))
+        sel = (np.arange(len(zs)), np.array([p[0] for p in at]), np.array([p[1] for p in at]))
+        joined = np.where((cost[sel] < 0.88) & (thick[sel] > 0))[0]
+        if len(joined) < 3:
+            continue
+        a, b = joined[0], joined[-1] + 1
+        f, k, none = lo[sel][a:b], hi[sel][a:b], thick[sel][a:b] <= 0
+        f[none], k[none] = np.median(f[~none]), np.median(k[~none])
+        cuts[side] = {"mid": mid.copy(), "side": sd, "rows": np.stack([
+            zs[a:b], smooth(angles[sel[1]], 2)[a:b], smooth(xs[sel[2]], 2)[a:b], f - 0.02 * nz, k + 0.02 * nz], 1)}
+    return cuts
+
+
+def beside_cut(P, cut):
+    """How far each point lies outside a cut, on the arm's side (negative: on the body's side); nan where the cut does
+    not reach."""
+    z, ang, x, f, k = cut["rows"][::-1].T
+    d = P[:, :2] - cut["mid"]
+    d[:, 0] *= cut["side"]
+    a = np.interp(P[:, 2], z, ang)
+    across, along = d[:, 0] * np.cos(a) + d[:, 1] * np.sin(a), d[:, 1] * np.cos(a) - d[:, 0] * np.sin(a)
+    reach = z[1] - z[0]
+    on = ((P[:, 2] > z[0] - reach) & (P[:, 2] < z[-1] + reach) & (along > np.interp(P[:, 2], z, f)) & (along < np.interp(P[:, 2], z, k)))
+    return np.where(on, across - np.interp(P[:, 2], z, x), np.nan)
+
+
+def part_voxels(solid, body, J, cuts, top):
+    """Which voxels belong to an arm (1 left, 2 right) and which to the rest (3): a flood from the bones outward, the
+    thick places first, so the areas meet in the crease between them, wherever it runs. Only below height index `top`:
+    through the shoulder they are one, and the flood must not come down the other way there."""
+    tree = bvh_of(solid.data)
+    occ = body.occ.copy()
+    occ[:, :, top + 1:] = False
+    vox = np.argwhere(occ)
+    pos = body.pos(vox)
+    depth = np.zeros(body.n)
+    depth[tuple(vox.T)] = [tree.find_nearest(Vector(p))[3] for p in pos]
+    label = np.zeros(body.n, dtype=np.int8)
+
+    def seed(a, b, n, reach=1.2 * body.s):
+        t = np.clip((pos - a) @ (b - a) / max(1e-9, (b - a) @ (b - a)), 0, 1)
+        hit = np.linalg.norm(pos - (a + t[:, None] * (b - a)), axis=1) < reach
+        label[tuple(vox[hit].T)] = n
+    for a, b in (("Hips", "Spine"), ("Spine", "Chest"), ("Chest", "UpperChest"), ("UpperChest", "Neck"), ("Neck", "Head"),
+                 ("LeftUpperLeg", "LeftLowerLeg"), ("RightUpperLeg", "RightLowerLeg"), ("LeftUpperLeg", "RightUpperLeg")):
+        seed(J[a], J[b], 3)
+    for side, cut in cuts.items():
+        up, lo = J[side + "UpperArm"], J[side + "LowerArm"]
+        n = 1 if side == "Left" else 2
+        seed(up + (lo - up) * 0.35, lo, n)
+        seed(lo, J[side + "Hand"], n)
+        seed(J[side + "Hand"], J[side + "HandEnd"], n)
+        off = beside_cut(pos, cut) / body.s                 # the rough cut is right to a voxel or two
+        label[tuple(vox[(off > 2) & (off < 9)].T)] = n
+        label[tuple(vox[(off < -2.5) & (off > -9)].T)] = 3
+    heap = [(-depth[tuple(p)], 0, tuple(int(i) for i in p)) for p in np.argwhere(label > 0)]
+    heapq.heapify(heap)
+    order = 0
+    while heap:
+        _d, _o, p = heapq.heappop(heap)
+        for a, b, c_ in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+            q = (p[0] + a, p[1] + b, p[2] + c_)
+            if occ[q] and not label[q]:
+                label[q] = label[p]
+                order += 1
+                heapq.heappush(heap, (-depth[q], order, q))
+    return label
+
+
+def spread(lab):
+    """One more layer of voxels around the labelled ones, with the label of a neighbour."""
+    out = lab.copy()
+    for ax in range(3):
+        for way in (1, -1):
+            nb = np.roll(lab, way, ax)
+            out = np.where((out == 0) & (nb > 0), nb, out)
+    return out
+
+
+def cut_sheet(body, label, n, top):
+    """The surface between arm n and the rest below height index `top`, a little wider than the body: points,
+    quads, and at each point the way out of the arm."""
+    pad = 4
+    lab = np.pad(np.where(label == n, 1, np.where(label > 0, 2, 0)).astype(np.int8), pad)
+    for _i in range(3):
+        lab = spread(lab)
+    index, quads = {}, []
+    for ax in range(3):
+        nb = np.roll(lab, -1, ax)
+        for p in np.argwhere(((lab == 1) & (nb == 2)) | ((lab == 2) & (nb == 1))):
+            if p[2] - pad >= top:
+                continue
+            q = []
+            for a, b in ((0, 0), (1, 0), (1, 1), (0, 1)):   # the corners of the face between the two voxels
+                c = p.copy()
+                c[ax] += 1
+                c[(ax + 1) % 3] += a
+                c[(ax + 2) % 3] += b
+                q.append(index.setdefault(tuple(int(i) for i in c), len(index)))
+            quads.append(q if lab[tuple(p)] == 1 else q[::-1])
+    pts = body.org + (np.array(list(index), dtype=float) - pad) * body.s
+    e = np.array([(q[i], q[(i + 1) % 4]) for q in quads for i in range(4)])
+    deg = np.bincount(e.ravel(), minlength=len(pts))[:, None]
+    for _i in range(12):                                    # from voxel steps to an even sheet
+        acc = np.zeros_like(pts)
+        np.add.at(acc, e[:, 0], pts[e[:, 1]])
+        np.add.at(acc, e[:, 1], pts[e[:, 0]])
+        pts = 0.5 * pts + 0.5 * acc / deg
+    out = np.zeros_like(pts)                                # from the arm to the rest
+    q = np.array(quads)
+    face = np.cross(pts[q[:, 2]] - pts[q[:, 0]], pts[q[:, 3]] - pts[q[:, 1]])
+    for i in range(4):
+        np.add.at(out, q[:, i], face)
+    return pts, quads, out
+
+
+def cut_solid(solid, pts, quads, gap):
+    """Take a sheet of thickness `gap` out of the solid copy."""
+    me = bpy.data.meshes.new("cut")
+    me.from_pydata(pts.tolist(), [], quads)
+    ob = bpy.data.objects.new("cut", me)
+    bpy.context.scene.collection.objects.link(ob)
+    select_only(ob)
+    m = ob.modifiers.new("thick", "SOLIDIFY")
+    m.thickness, m.offset = gap, 0
+    bpy.ops.object.modifier_apply(modifier=m.name)
+    ob.data.remesh_voxel_size = gap / 4                     # closed and free of folds, as the solver needs it
+    bpy.ops.object.voxel_remesh()
+    select_only(solid)
+    whole = solid.data.copy()
+    for solver in ("MANIFOLD", "EXACT"):
+        m = solid.modifiers.new("cut", "BOOLEAN")
+        m.operation, m.object, m.solver = "DIFFERENCE", ob, solver
+        bpy.ops.object.modifier_apply(modifier=m.name)
+        if len(solid.data.vertices) > 0.8 * len(whole.vertices):
+            break
+        solid.data = whole.copy()
+    else:
+        raise RuntimeError("the arm could not be cut free")
+    bpy.data.objects.remove(ob, do_unlink=True)
+
+
+def joints(solid, body):
+    """find_joints, after cutting free any arm that is stuck to the body. When that does not work out, the arm stays
+    where it is, with the note find_joints makes about it."""
+    whole = solid.data.copy()
+    try:
+        J, marks = free_arms(solid, body, *find_joints(body))
+    except RuntimeError as e:
+        print("arms not cut free:", e)
+        solid.data = whole
+        body.occ, body.label, body.sheets = body.whole, None, []
+        J, marks = find_joints(body)
+        marks["cuts"] = []
+    rep["warnings"] += marks["notes"]
+    rep["body"] = marks["body"]
+    return J, marks
+
+
+def free_arms(solid, body, J, marks):
+    """Find the arms that are stuck to the body, and cut them free, in the voxels and in the solid copy."""
+    cuts, sheets = split_arms(solid, body, J, marks), []
+    occ = body.occ
+    while cuts:
+        # first a rough cut, good enough to see how the arm runs; from that the exact border, and a second look
+        body.occ = occ.copy()
+        vox = np.argwhere(occ)
+        for cut in cuts.values():
+            body.occ[tuple(vox[abs(beside_cut(body.pos(vox), cut)) < body.s].T)] = False
+        J2, marks2 = find_joints(body)
+        bad = [side for side in cuts if not 0.36 * marks2["nz"] < marks2["arm_m"][side] < 0.70 * marks2["nz"]]
+        if not bad:
+            body.occ = occ.copy()
+            top = max(max(body.kz(cut["rows"][0, 0]), body.kz(J2[side + "UpperArm"][2] - 0.045 * marks2["nz"])) for side, cut in cuts.items())
+            for cut in cuts.values():                       # both cuts up to the same height
+                more = np.arange(cut["rows"][0, 0] + body.s, body.pos((0, 0, top))[2] + body.s, body.s)[::-1]
+                cut["rows"] = np.vstack([np.column_stack([more, np.repeat(cut["rows"][:1, 1:], len(more), 0)]), cut["rows"]])
+            label = part_voxels(solid, body, J2, cuts, top)
+            sheets = []
+            for side in cuts:
+                n = 1 if side == "Left" else 2
+                arm = label == n
+                near = arm.copy()
+                for ax in range(3):                         # with the diagonal neighbours
+                    near |= np.roll(near, 1, ax) | np.roll(near, -1, ax)
+                near[:, :, top + 1:] = False
+                body.occ[near & ~arm] = False
+                sheets.append(cut_sheet(body, label, n, top))
+            J2, marks2 = find_joints(body)
+            bad = [side for side in cuts if not 0.36 * marks2["nz"] < marks2["arm_m"][side] < 0.70 * marks2["nz"]
+                   or (side, "arm") not in marks2["arm"]]
+            if not bad:
+                J, marks = J2, marks2
+                break
+        for side in bad:                                    # not an arm after all: leave this side as it is
+            del cuts[side]
+    if not cuts:
+        body.occ, sheets = occ, []
+    for side, (pts, quads, out) in zip(cuts, sheets):
+        body.sheets.append((1 if side == "Left" else 2, pts, out))
+        body.label = label
+        cut_solid(solid, pts, quads, CUT_GAP * body.h)
+        marks["notes"].append(f"the {side.lower()} arm lay against the body; it was cut free along the crease, so look at the armpit in the rig previews")
+    if cuts:
+        select_only(solid)
+        solid.data.remesh_voxel_size = CUT_GAP * body.h / 3.2    # a coarser remesh fills the gap again
+        bpy.ops.object.voxel_remesh()
+        rep["split"] = {side: len(q) for side, (_p, q, _o) in zip(cuts, sheets)}
+    marks["cuts"] = [p for p, _q, _o in sheets]
+    return J, marks
+
+
+def stand_on_origin(src, solid, body, J, marks):
     """A weapon or a cape shifts the middle of the model's box; a game character turns around its own hips."""
     move = np.array([-J["Hips"][0], -J["Hips"][1], 0.0])
     for ob in (src, solid):
@@ -6126,8 +7076,139 @@ def stand_on_origin(src, solid, body, J):
         ob.data.update()
     for a in [body.org, body.lo, body.hi] + list(J.values()):
         a += move
+    for pts in marks["cuts"]:
+        pts += move
     rep["joints"] = {k: [round(float(c_), 4) for c_ in v] for k, v in J.items()}
     rep["moved_m"] = [round(float(c_), 3) for c_ in move]
+
+
+FINGERS = ("Thumb", "Index", "Middle", "Ring", "Little")
+
+
+FINGER_SHARES = {"Thumb": (0.165, 0.375), "Index": (0.15, 0.285, 0.43), "Middle": (0.15, 0.305, 0.5), "Ring": (0.155, 0.3, 0.47),
+                 "Little": (0.115, 0.21, 0.335)}            # tip to each joint, over wrist to the longest tip
+
+
+def finger_bones(finger):
+    return ("Metacarpal", "Proximal", "Distal") if finger == "Thumb" else ("Proximal", "Intermediate", "Distal")
+
+
+def find_fingers(src, body, J, marks):
+    """Fingers as the places on a hand that are farthest from the wrist, along the skin. A hand where five stand out, or
+    four (drawn characters often have no more, or two are fused), gets finger bones; a fist or a mitten does not. Adds
+    the joints to J and returns, per hand, what the skin and the clips need."""
+    nz, P0 = marks["nz"], verts_np(src.data)
+    _u, one, same = np.unique(np.round(P0, 5), axis=0, return_index=True, return_inverse=True)
+    P, e = P0[one], same.ravel()[edges_np(src.data)]
+    found = {}
+    rep["fingers"] = {}
+    for side, sd in SIDES:
+        if (side, "hand") not in marks["arm"] or marks["arm_m"][side] > 0.66 * nz:
+            continue                                     # no hand found, or it holds something
+        wrist, near = J[side + "Hand"], np.linalg.norm(P - J[side + "Hand"], axis=1) < 0.20 * nz
+        idx = np.where(near)[0]
+        num = np.full(len(P), -1)
+        num[idx] = np.arange(len(idx))
+        ee = num[e[near[e].all(1)]]
+        Q = P[idx]
+        on = hand_points(Q, ee, nearest_voxels(body, Q), side, J, marks)
+        ee = ee[on[ee].all(1)]
+        links = [[] for _ in Q]
+        for a, b, w in zip(ee[:, 0].tolist(), ee[:, 1].tolist(), np.linalg.norm(Q[ee[:, 0]] - Q[ee[:, 1]], axis=1).tolist()):
+            links[a].append((b, w))
+            links[b].append((a, w))
+        axis = J[side + "HandEnd"] - wrist
+        axis /= np.linalg.norm(axis)
+        dist = np.full(len(Q), np.inf)
+        heap = [(0.0, int(i)) for i in np.where(on & (abs((Q - wrist) @ axis) < 0.012 * nz))[0]]
+        for _d, i in heap:
+            dist[i] = 0
+        while heap:
+            d, i = heapq.heappop(heap)
+            if d > dist[i]:
+                continue
+            for k, w in links[i]:
+                if d + w < dist[k]:
+                    dist[k] = d + w
+                    heapq.heappush(heap, (d + w, k))
+        # from the far end back to the wrist: every hill is a finger until it meets a higher one
+        order = [int(i) for i in np.argsort(-np.where(np.isfinite(dist), dist, -1)) if np.isfinite(dist[i])]
+        top, members, hills = {}, {}, []
+
+        def root(i):
+            while top[i] != i:
+                top[i] = top[top[i]]
+                i = top[i]
+            return i
+        for i in order:
+            top[i], members[i] = i, [i]
+            for k, _w in links[i]:
+                if k not in top:
+                    continue
+                a, b = root(i), root(k)
+                if a == b:
+                    continue
+                if dist[a] < dist[b]:
+                    a, b = b, a
+                if dist[b] - dist[i] > 0.005 * nz:       # b ends here, and so does a if it has not met another before
+                    for h in (a, b):
+                        if h not in [x[0] for x in hills]:
+                            hills.append((h, float(dist[i]), list(members[h])))
+                top[b] = a
+                members[a] += members.pop(b)
+        rep["fingers"][side] = len(hills)
+        hills = sorted(hills, key=lambda h: h[1] - dist[h[0]])[:5]
+        if len(hills) < 4:
+            continue
+        lines = []
+        for tip, level, pts in hills:
+            pts = np.array(pts)
+            rings = np.linspace(level, dist[tip], 7)
+            line = [Q[pts[(dist[pts] >= a) & (dist[pts] <= b)]].mean(0) for a, b in zip(rings, rings[1:])
+                    if ((dist[pts] >= a) & (dist[pts] <= b)).any()]
+            lines.append({"level": level, "line": np.array(line + [Q[tip]]), "pts": Q[pts]})
+        lines.sort(key=lambda f: float((f["line"][0] - wrist) @ axis))
+        thumb, rest = lines[0], lines[1:]                # the thumb branches off nearest to the wrist
+        base = np.array([f["line"][0] for f in rest])
+        across = np.linalg.svd(base - base.mean(0))[2][0]
+        if (base.mean(0) - thumb["line"][0]) @ across < 0:
+            across = -across
+        rest = [rest[i] for i in np.argsort(base @ across)]
+        ahead = np.mean([f["line"][-1] - f["line"][0] for f in rest], axis=0)
+        ahead /= np.linalg.norm(ahead)
+        palm = np.cross(across, ahead) * sd              # the way the fingers close
+        palm /= np.linalg.norm(palm)
+        size = max(float(np.linalg.norm(f["line"][-1] - wrist)) for f in rest)
+        hand = found[side] = {"across": across, "palm": palm, "fingers": {}, "size": size}
+        # joints by the proportions of a hand: how far a finger shows depends on how much its neighbours are fused to it
+        for name, f in zip(FINGERS, [thumb] + rest):
+            line = f["line"]
+            cum = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1))])
+            shares = FINGER_SHARES[name]
+            size_f = max(size, 1.1 * cum[-1] / shares[-1] if name != "Thumb" else size)
+            root_ = wrist + (line[0] - wrist) * 0.25
+            into = -0.7 * ahead + 0.3 * (wrist - line[0]) / np.linalg.norm(wrist - line[0]) if name != "Thumb" else root_ - line[0]
+            into /= np.linalg.norm(into)
+
+            def at(share, line=line, cum=cum, back=size_f, into=into):
+                """The point that far from the tip; where the finger does not show any more, straight on into the palm."""
+                left = cum[-1] - share * back
+                if left >= 0:
+                    return np.array([np.interp(left, cum, line[:, i]) for i in range(3)])
+                return line[0] - into * left
+            j = [root_] if name == "Thumb" else []
+            j += [at(x) for x in shares[::-1]]
+            for b, p in zip(finger_bones(name), j):
+                J[side + name + b] = p
+            J[side + name + "Tip"] = line[-1]
+            hand["fingers"][name] = f["pts"]
+    for side in found:
+        for name in found[side]["fingers"]:
+            b = [side + name + x for x in finger_bones(name)] + [side + name + "Tip"]
+            BONES.extend((b[i], b[i - 1] if i else side + "Hand", b[i + 1]) for i in range(3))
+    rep["bones"] = [b[0] for b in BONES]
+    rep["joints"].update({k: [round(float(c_), 4) for c_ in v] for k, v in J.items() if k not in rep["joints"]})
+    return found
 
 
 # ---- skeleton and skin ------------------------------------------------------------------------------------------
@@ -6158,16 +7239,69 @@ def make_armature(J):
     return ob
 
 
+def finger_weights(P, side, hand, J, col):
+    """Weights of the points P of a hand on the hand bone and its fingers: by the finger each point belongs to and
+    where along it the point lies, with soft joints."""
+    w = np.zeros((len(P), len(col)))
+    names = list(hand["fingers"])
+    kd = KDTree(sum(len(f) for f in hand["fingers"].values()))
+    for n, f in enumerate(hand["fingers"].values()):
+        for p in f:
+            kd.insert(Vector(p), n)
+    kd.balance()
+    size = hand["size"]
+    dist, share = np.empty((len(P), len(names))), []
+    for n, name in enumerate(names):
+        bones = [side + name + b for b in finger_bones(name)]
+        line = np.array([J[b] for b in bones] + [J[side + name + "Tip"]])
+        cum = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1))])
+        best, u = np.full(len(P), np.inf), np.zeros(len(P))
+        for i in range(3):
+            ab = line[i + 1] - line[i]
+            t = (P - line[i]) @ ab / (ab @ ab)
+            c = np.clip(t, 0, 1)
+            d = np.linalg.norm(P - (line[i] + c[:, None] * ab), axis=1)
+            t = np.where((i == 0) & (t < 0), t, c)       # before the first joint: how far into the palm
+            hit = d < best
+            best[hit], u[hit] = d[hit], cum[i] + t[hit] * (cum[i + 1] - cum[i])
+        dist[:, n] = best
+        wide = size * (0.11 if name == "Thumb" else 0.07)
+        soft = 0.045 * size
+        a = [ramp((u - cum[i]) / (2 * soft) + 0.5) for i in range(3)]
+        a[0] = ramp((u - cum[0]) / (4 * soft) + 0.5)
+        share.append((bones, a, ramp(2 - best / wide)))
+    near = [kd.find(Vector(p)) for p in P]
+    owner = np.array([n[1] if n[2] < 0.03 * size else -1 for n in near])
+    own = owner >= 0
+    owner = np.where(own, owner, dist.argmin(1))
+    for n, (bones, a, close) in enumerate(share):
+        m = owner == n
+        # points of the palm follow only right at the knuckle; past it, a finger that was not told apart goes along
+        on = np.where(own | ((a[0] > 0.9) & (names[n] != "Thumb")), 1.0, close) * a[0]
+        for bone, v in zip(bones, (on * (1 - a[1]), on * a[1] * (1 - a[2]), on * a[1] * a[2])):
+            w[m, col[bone]] = v[m]
+    w[:, col[side + "Hand"]] = 1 - w.sum(1)
+    return w
+
+
 def skin(obj, arm_ob, solid, body, marks, J):
     """Blender's heat weights, made on the closed solid copy (they need one), carried to the quad mesh; then the body
     parts found above keep every limb from pulling on what merely hangs next to it."""
     names = [b[0] for b in BONES]
     col = {n: i for i, n in enumerate(names)}
-    select_only(solid)
-    solid.data.remesh_voxel_size = body.h / 180      # even points: a decimated flat side has none in its middle
-    bpy.ops.object.voxel_remesh()
+    if rep.get("quads"):
+        solid.data = obj.data.copy()                 # closed and even already
+    else:
+        select_only(solid)                           # even points: a decimated flat side has none in its middle
+        solid.data.remesh_voxel_size = body.h * CUT_GAP / 3.2 if marks["cuts"] else body.h / 180
+        bpy.ops.object.voxel_remesh()
     select_only(solid, arm_ob)
+    thin = [b for b in arm_ob.data.bones if any(f in b.name for f in FINGERS)]
+    for b in thin:
+        b.use_deform = False                         # fingers get their own weights below
     bpy.ops.object.parent_set(type="ARMATURE_AUTO")
+    for b in thin:
+        b.use_deform = True
     W = np.zeros((len(solid.data.vertices), len(names)))
     gi = {g.index: col[g.name] for g in solid.vertex_groups if g.name in col}
     for v in solid.data.vertices:
@@ -6179,7 +7313,6 @@ def skin(obj, arm_ob, solid, body, marks, J):
     P = verts_np(obj.data)
     seg = [(np.array(J[n]), np.array(J[e])) for n, _p, e in BONES]
     if good.mean() > 0.5:
-        from mathutils.kdtree import KDTree
         idx = np.where(good)[0]
         kd = KDTree(len(idx))
         for i in idx:
@@ -6196,20 +7329,16 @@ def skin(obj, arm_ob, solid, body, marks, J):
         w = 1.0 / (d + 0.01) ** 6
     w /= w.sum(1, keepdims=True)
 
-    occ = np.argwhere(body.occ)
-    from mathutils.kdtree import KDTree
-    kd = KDTree(len(occ))
-    for i, p in enumerate(body.pos(occ)):
-        kd.insert(Vector(p), i)
-    kd.balance()
-    vox = occ[[kd.find(Vector(p))[1] for p in P]]
+    vox = nearest_voxels(body, P)
     at = tuple(vox.T)
     full = w.copy()
+    e = edges_np(obj.data)
+    hands = {s_: hand_points(P, e, vox, s_, J, marks) for s_, _sd in SIDES if (s_, "hand") in marks["arm"]}
     for s_, sd in SIDES:
         inarm = marks["arm"].get((s_, "arm"))
         lower = [col[s_ + "LowerArm"], col[s_ + "Hand"]]
         if inarm is not None:
-            inside = inarm[at]
+            inside = inarm[at] | hands.get(s_, False)
             w[np.ix_(~inside, lower)] = 0
             # the trunk follows the upper arm only close to the shoulder, not all along an arm that hangs beside it
             near = np.clip((0.19 * marks["nz"] - np.linalg.norm(P - J[s_ + "UpperArm"], axis=1)) / (0.09 * marks["nz"]), 0, 1)
@@ -6217,11 +7346,12 @@ def skin(obj, arm_ob, solid, body, marks, J):
             others = [i for i, n in enumerate(names) if n not in (s_ + "Shoulder", s_ + "UpperArm", s_ + "LowerArm", s_ + "Hand",
                                                                   "UpperChest", "Chest")]
             w[np.ix_(inside, others)] = 0
-        hand = marks["arm"].get((s_, "hand"))
-        if hand is not None:                           # the hand and what it holds move as one piece
-            inside = hand[at]
+        if s_ in hands:                                # the hand and what it holds move as one piece
+            inside = hands[s_]
             w[inside] = 0
             w[inside, col[s_ + "Hand"]] = 1
+            if s_ in marks["fingers"] and inside.any():
+                w[inside] = finger_weights(P[inside], s_, marks["fingers"][s_], J, col)
         if marks["robe"]:
             continue
         inleg = marks["leg"][-sd][at] & (vox[:, 2] < marks["kc"] - 2)
@@ -6229,28 +7359,45 @@ def skin(obj, arm_ob, solid, body, marks, J):
     lost = w.sum(1) < 1e-4
     w[lost] = full[lost]
     w /= w.sum(1, keepdims=True)
+    if marks["cloth"] is not None:
+        # a robe or skirt is one piece of cloth over two legs. Its weights follow from the place alone, changing evenly
+        # from leg to leg and from hip to hem, so that it swings as one piece instead of tearing in the middle
+        nz, x, z = marks["nz"], P[:, 0] - J["Hips"][0], P[:, 2]
+        zhip, zknee = J["LeftUpperLeg"][2], J["LeftLowerLeg"][2]
+        zhem = float(body.pos((0, 0, marks["cloth"]))[2]) - 2.5 * body.s      # the whole hem, also where it hangs lower
+        arms = np.zeros(len(P), dtype=bool)
+        for (_s, _part), inside in marks["arm"].items():
+            arms |= inside[at]
+        for inside in hands.values():
+            arms |= inside
+        cloth = ~arms & (z > zhem) & (z < zhip)
+        half = max(0.10 * nz, float(np.percentile(abs(x[cloth]), 98))) if cloth.any() else 0.2 * nz
+        if not marks["robe"]:
+            half = min(half, 0.13 * nz)                  # bare legs come out below: stay close to what they do
+        left = ramp(x / half / 2 + 0.5)
+        hips, shin = ramp((z - zhip + 0.18 * nz) / (0.22 * nz)), ramp((zknee + 0.12 * nz - z) / (0.24 * nz))
+        c = np.zeros_like(w)
+        c[:, col["Hips"]] = hips
+        for s_, share in (("Left", left), ("Right", 1 - left)):
+            c[:, col[s_ + "UpperLeg"]] = (1 - hips) * share * (1 - shin)
+            c[:, col[s_ + "LowerLeg"]] = (1 - hips) * share * shin
+        mix = np.where(arms | (z < zhem), 0, 1 - ramp((z - zhip) / (0.08 * nz)))[:, None]
+        w = mix * c + (1 - mix) * w
     # a few rounds of smoothing over the edges, then the 4 strongest bones
-    e = np.empty(len(obj.data.edges) * 2, dtype=np.int64)
-    obj.data.edges.foreach_get("vertices", e)
     # points split along texture seams are one point here, or the skin opens at the seams
     _u, one, same = np.unique(np.round(P, 5), axis=0, return_index=True, return_inverse=True)
     same = same.ravel()
-    e = same[e.reshape(-1, 2)]
+    e = same[e]
     many = np.bincount(same)[:, None]
     joined = np.zeros((len(one), len(names)))
     np.add.at(joined, same, w)
     w = joined / many
     deg = np.bincount(e.ravel(), minlength=len(w))[:, None].clip(1)
-    # a robe or skirt is one piece of cloth over two legs: blend it much further, or it tears between them
-    cloth = (vox[one, 2] < marks["kc"] + 6)[:, None] if marks["robe"] else None
-    for i in range(60 if marks["robe"] else 4):
-        was = w
+    for _i in range(4):
         acc = np.zeros_like(w)
         np.add.at(acc, e[:, 0], w[e[:, 1]])
         np.add.at(acc, e[:, 1], w[e[:, 0]])
         w = 0.5 * w + 0.5 * acc / deg
-        if i >= 4:
-            w = np.where(cloth, w, was)
     drop = np.argsort(w, axis=1)[:, :-4]
     np.put_along_axis(w, drop, 0, axis=1)
     w[w < 0.01] = 0
@@ -6269,7 +7416,7 @@ def skin(obj, arm_ob, solid, body, marks, J):
 
 
 # ---- clips --------------------------------------------------------------------------------------------------------
-def make_clips(arm_ob, J, robe):
+def make_clips(arm_ob, J, marks):
     """idle, walk and run, in place, looping: rotations in the character's own axes so they fit any proportions."""
     scene = bpy.context.scene
     scene.render.fps = 30
@@ -6292,6 +7439,19 @@ def make_clips(arm_ob, J, robe):
         lo = Vector(J[side + "Hand"] - J[side + "LowerArm"]).normalized()
         return hang(side, sd, 9).inverted() @ R(X, -bend) @ hang(side, sd, 9) @ lo.rotation_difference(up).to_matrix()
 
+    def curl(amount):
+        """Both hands closed by so much: 0 as modelled, 1 a fist."""
+        p = {}
+        for side, hand in marks["fingers"].items():
+            palm, across = Vector(hand["palm"]), Vector(hand["across"])
+            for name in hand["fingers"]:
+                b = [side + name + x for x in finger_bones(name)]
+                ahead = Vector(J[b[1]] - J[b[0]]).normalized()
+                goal, turns = (palm, (70, 85, 50)) if name != "Thumb" else (palm + across, (12, 30, 35))
+                for bone, deg in zip(b, turns):
+                    p[bone] = R(ahead.cross(goal).normalized(), deg * amount)
+        return p
+
     # +X turns lift the front of a downward limb backwards; forward swing is a negative turn about X
     def idle(t):
         b = math.sin(2 * math.pi * t)
@@ -6299,13 +7459,14 @@ def make_clips(arm_ob, J, robe):
         for side, sd in SIDES:
             p[side + "UpperArm"] = R(Y, -sd * 0.8 * b) @ hang(side, sd, 9)
             p[side + "LowerArm"] = straight(side, sd, 12)
+        p.update(curl(0.16 + 0.02 * b))
         return p, Vector((0, 0, -0.002 * leg * (1 + b)))
 
     def gait(t, stride, knee, armsw, elbow, lean, bob, push):
         p = {}
         a = 2 * math.pi * t
-        if robe:                                          # small steps: the cloth follows both legs
-            stride, knee = stride * 0.5, knee * 0.35
+        if marks["cloth"] is not None:                    # smaller steps: the cloth follows both legs
+            stride, knee = (stride * 0.5, knee * 0.35) if marks["robe"] else (stride * 0.75, knee * 0.8)
         for side, sd in SIDES:
             ph = a + (0 if sd > 0 else math.pi)
             sw = math.sin(ph)
@@ -6320,6 +7481,7 @@ def make_clips(arm_ob, J, robe):
         p["Spine"] = R(Z, 3 * s1) @ R(X, lean * 0.3)
         p["UpperChest"] = R(Z, 5 * s1) @ R(X, lean * 0.3)
         p["Head"] = R(Z, -4 * s1) @ R(X, -lean * 0.8)
+        p.update(curl(0.75 if elbow > 45 else 0.22))
         return p, Vector((0, 0, leg * (bob * abs(math.cos(a)) - bob - 0.012)))
 
     clips = (("idle-loop", 90, idle), ("walk-loop", 32, lambda t: gait(t, 24, 48, 20, 14, 3, 0.02, 0)),
@@ -6360,9 +7522,7 @@ def make_clips(arm_ob, J, robe):
 def pose_stretch(obj, arm_ob):
     """How far the skin stretches in the walk and run: long edges mean parts that stick to the wrong bone."""
     dg = bpy.context.evaluated_depsgraph_get
-    e = np.empty(len(obj.data.edges) * 2, dtype=np.int64)
-    obj.data.edges.foreach_get("vertices", e)
-    e = e.reshape(-1, 2)
+    e = edges_np(obj.data)
 
     def lengths():
         ev = obj.evaluated_get(dg())
@@ -6468,23 +7628,26 @@ try:
     tris = int(job.get("max_triangles") or 0) or tri_count(src.data)
     solid = step("solid", solid_copy, src, height)
     body = step("voxels", Body, solid)
-    J, marks = step("joints", find_joints, body)
-    step("stand", stand_on_origin, src, solid, body, J)
+    J, marks = step("joints", joints, solid, body)
+    step("stand", stand_on_origin, src, solid, body, J, marks)
+    marks["fingers"] = step("fingers", find_fingers, src, body, J, marks, needed=False) or {}
     if not job.get("joints_only"):
         obj = None
         if job.get("quads", True):
-            obj = step("quads", make_quads, solid, src, height, tris, needed=False)
+            obj = step("quads", make_quads, solid, src, height, tris, body, J, marks, needed=False)
         if obj is not None:
-            step("textures", bake_textures, src, obj, height)
+            obj, inner = obj
+            step("textures", bake_textures, src, obj, height, inner)
             bpy.data.objects.remove(src, do_unlink=True)
         else:
             if job.get("quads", True):
-                rep["warnings"].append("no clean quad mesh for this model; the original triangles are rigged instead")
+                rep["warnings"].append("no clean quad mesh for this model; the original triangles are rigged instead"
+                                       + (", and there the arms still stick to the body" if marks["cuts"] else ""))
             obj = src
             obj.name = obj.data.name = job["name"]
         arm = step("skeleton", make_armature, J)
         step("skin", skin, obj, arm, solid, body, marks, J)
-        step("clips", make_clips, arm, J, marks["robe"])
+        step("clips", make_clips, arm, J, marks)
         step("stretch", pose_stretch, obj, arm)
         rep["triangles"] = tri_count(obj.data)
         step("export", do_export, obj, arm)
@@ -6613,6 +7776,29 @@ def write_tool_script(name, text):
     return p
 
 
+def kill_group(pid):
+    """End a program Misa started in its own process group, together with the helpers it started."""
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGTERM) if IS_WIN else os.killpg(pid, signal.SIGKILL)
+
+
+def run_tool(cmd, timeout):
+    """subprocess.run for Blender and Godot. A timeout or a cancel also ends what they started (the rig step runs
+    several Blenders side by side)."""
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         errors="replace", env=tool_env(), start_new_session=not IS_WIN)
+    try:
+        note_job(tool=p.pid)
+        out, errs = p.communicate(timeout=timeout)
+    except BaseException:
+        kill_group(p.pid)
+        p.communicate()
+        raise
+    finally:
+        note_job(tool=None)
+    return subprocess.CompletedProcess(cmd, p.returncode, out, errs)
+
+
 def run_blender(exe, job, log_path, timeout=1800, script=None):
     """Run a Misa Blender script (the clean-up unless told otherwise) on a job; returns (report dict or None, short
     error text or '')."""
@@ -6623,7 +7809,7 @@ def run_blender(exe, job, log_path, timeout=1800, script=None):
         os.remove(job["report"])
     cmd = [exe, "--background", "--factory-startup", "--python", script, "--", jobf]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=tool_env(), errors="replace")
+        r = run_tool(cmd, timeout)
         text = (r.stdout or "") + (r.stderr or "")
     except subprocess.TimeoutExpired:
         return None, f"Blender did not finish in {timeout // 60} min"
@@ -6644,14 +7830,28 @@ def run_blender(exe, job, log_path, timeout=1800, script=None):
     return rep, "; ".join(rep.get("errors") or [])
 
 
+FINGER_BONES = tuple(s + f + b for s in ("Left", "Right") for f in ("Thumb", "Index", "Middle", "Ring", "Little")
+                     for b in (("Metacarpal", "Proximal", "Distal") if f == "Thumb" else ("Proximal", "Intermediate", "Distal")))
 HUMANOID_BONES = ("Hips", "Spine", "Chest", "UpperChest", "Neck", "Head") + tuple(
     s + b for s in ("Left", "Right") for b in ("Shoulder", "UpperArm", "LowerArm", "Hand", "UpperLeg", "LowerLeg", "Foot", "Toes"))
 
 
-def godot_rig_import(res_path):
+def glb_bones(path):
+    """The names in a GLB that are bones of Godot's humanoid, fingers included; just the 22 body bones if unreadable."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(20)
+            nodes = json.loads(f.read(struct.unpack("<I", head[12:16])[0]))["nodes"]
+        names = {n.get("name") for n in nodes}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, struct.error):
+        names = set()
+    return HUMANOID_BONES + tuple(b for b in FINGER_BONES if b in names)
+
+
+def godot_rig_import(res_path, names=HUMANOID_BONES):
     """The .import file for a rigged GLB: Godot's humanoid bone map plus the T-pose fix, so animations made for any
     humanoid (another Misa character, Mixamo, an animation library) fit. Godot adds every other option itself."""
-    bones = ",".join(f'"bone_map/{b}":&"{b}"' for b in HUMANOID_BONES)
+    bones = ",".join(f'"bone_map/{b}":&"{b}"' for b in names)
     return ('[remap]\n\nimporter="scene"\nimporter_version=1\ntype="PackedScene"\n\n[deps]\n\n'
             f'source_file="{res_path}"\n\n[params]\n\n_subresources={{\n"nodes": {{\n"PATH:Armature/Skeleton3D": {{\n'
             '"retarget/rest_fixer/fix_silhouette/enable": true,\n'
@@ -6674,13 +7874,13 @@ def godot_check(exe, glb, timeout=600, rigged=False):
     shutil.copy2(glb, os.path.join(proj, "asset.glb"))
     if rigged:
         with open(os.path.join(proj, "asset.glb.import"), "w", encoding="utf-8") as f:
-            f.write(godot_rig_import("res://asset.glb"))
+            f.write(godot_rig_import("res://asset.glb", glb_bones(glb)))
     out = {"ok": False, "errors": []}
     logs, codes = [], []
     for step, args, t in (("import", ["--headless", "--path", proj, "--import"], timeout),
                           ("check", ["--headless", "--path", proj, "--script", "res://misa_check.gd"], 300)):
         try:
-            r = subprocess.run([exe] + args, capture_output=True, text=True, timeout=t, env=tool_env(), errors="replace")
+            r = run_tool([exe] + args, t)
         except subprocess.TimeoutExpired:
             out["errors"].append(f"Godot did not finish in {t} s")
             return out
@@ -6713,6 +7913,20 @@ def godot_check(exe, glb, timeout=600, rigged=False):
     return out
 
 
+def reference_views(adir, spec):
+    """{view: picture} an asset was made from. Assets from before 0.1.8 recorded only the first picture."""
+    ref = os.path.join(adir, "reference")
+    views = spec.get("views")
+    if not isinstance(views, dict):
+        used = sorted(glob.glob(os.path.join(glob.escape(ref), "used-front-*")))
+        views = {"front": used[0] if used else str(spec.get("reference") or "")}
+        for v in MV_VIEWS[1:]:
+            for p in sorted(glob.glob(os.path.join(glob.escape(ref), f"used-{v}-*")))[:1]:
+                views[v] = p
+    out = {v: os.path.join(ref, os.path.basename(str(p))) for v, p in views.items() if v in MV_VIEWS and p}
+    return {v: p for v, p in out.items() if os.path.isfile(p)}
+
+
 def finish_asset(settings, hw, aid, quiet=False):
     """Blender clean-up + previews + .blend, the game GLB, the Godot import check and qa.json for an asset whose
     raw GLB exists. Safe to run again (menu 6 -> Check an asset again)."""
@@ -6729,6 +7943,7 @@ def finish_asset(settings, hw, aid, quiet=False):
     exe = ensure_tool(settings, "blender", "to clean the model up, set its size and render previews")
     blend_ok = False
     if exe and qa["raw"]["ok"]:
+        stage("clean_up", "Blender: clean-up, size and previews")
         info("Blender: clean-up, size, previews ...")
         for f in glob.glob(os.path.join(adir, "previews", "*.png")):
             with contextlib.suppress(OSError):
@@ -6736,8 +7951,13 @@ def finish_asset(settings, hw, aid, quiet=False):
         job = {"input": raw, "output": export + ".tmp.glb", "blend": os.path.join(adir, "work", f"{aid}.blend"),
                "previews_dir": os.path.join(adir, "previews") if settings.get("previews_3d") else "",
                "report": os.path.join(adir, "work", "blender-report.json"), "name": aid, "size_m": size_m,
-               "size_axis": spec.get("size_axis") or settings.get("size_axis_3d"), "max_triangles": budget, "preview_px": 512, "samples": 24,
+               "size_axis": spec.get("size_axis") or settings.get("size_axis_3d"), "max_triangles": budget, "preview_px": 1024, "samples": 24,
                "drop_floaters": True, "floater_ratio": to_num(spec.get("floater_ratio"), 0.005), "device": "auto"}
+        if settings.get("match_picture_3d"):
+            job["pictures"] = reference_views(adir, spec)
+            used = (spec.get("generate") or {}).get("engine") or spec.get("engine")
+            if used == "pixal3d_mv":          # made to fit these pictures from known cameras: their detail fits too
+                job.update(rig_camera=True, paint_views=sorted(job["pictures"]))
         rep, why = run_blender(exe, job, os.path.join(adir, "work", "blender.log"))
         qa["blender"] = rep or {"errors": [why]}
         if rep and os.path.isfile(job["output"]) and os.path.getsize(job["output"]) > 100:
@@ -6776,6 +7996,7 @@ def finish_asset(settings, hw, aid, quiet=False):
         qa["warnings"].append("the model has no texture although one was asked for")
     gexe = ensure_tool(settings, "godot", "to check that the model imports into a Godot game")
     if gexe and os.path.isfile(export):
+        stage("godot_check", "Godot: import check")
         info("Godot: import check ...")
         g = godot_check(gexe, export)
         qa["godot"] = g
@@ -6816,6 +8037,7 @@ def rig_asset(settings, hw, aid, quiet=False):
     spec = load_json(os.path.join(adir, "spec.json"), {})
     if spec.get("kind") == "object":
         warn(f"{aid} was made as an object. Rigging is for standing characters with two arms and two legs.")
+    stage("rig", "Blender: quad mesh, skeleton and animations")
     info("Blender: quad mesh, skeleton, skin, idle/walk/run (about a minute, longer on a slow processor) ...")
     rig = {"asset": aid, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "misa": MISA_VERSION, "fails": [], "warnings": [],
            "source_sha256": file_sha256(src)}
@@ -6844,6 +8066,7 @@ def rig_asset(settings, hw, aid, quiet=False):
     if not rig["fails"]:
         gexe = ensure_tool(settings, "godot", "to check the rig the way a game loads it")
         if gexe:
+            stage("rig_check", "Godot: rig check")
             info("Godot: rig check ...")
             g = rig["godot"] = godot_check(gexe, out, rigged=True)
             sk = g.get("skeleton") or {}
@@ -6872,7 +8095,8 @@ def print_rig_summary(aid, rig):
     rep = rig.get("blender") or {}
     q = rep.get("quads")
     clips = ((rig.get("godot") or {}).get("skeleton") or {}).get("clips") or {}
-    line = (f"{(rep.get('skin') or {}).get('bones', 0)} bones, "
+    hands = sum(b.endswith("ThumbDistal") for b in rep.get("bones") or [])
+    line = (f"{(rep.get('skin') or {}).get('bones', 0)} bones{('', ' (fingers on one hand)', ' (with fingers)')[hands]}, "
             + (f"{q['faces']:,} quads ({q['triangles']:,} triangles in the game)" if q else f"{rep.get('triangles', 0):,} triangles, no quads")
             + (f", clips: {', '.join(clips)}" if clips else ""))
     print()
@@ -6964,6 +8188,12 @@ def print_asset_summary(aid, qa):
         err(f)
     for w in qa["warnings"]:
         warn(w)
+    pics = (qa.get("blender") or {}).get("pictures") or {}
+    if pics.get("result") == "matched":
+        painted = [v for v, d in (pics.get("views") or {}).items() if d.get("painted")]
+        ok("Colours matched to your picture" + ("s; detail painted on from: " + ", ".join(painted) if painted else "") + ".")
+    elif pics.get("result"):
+        info(f"Colours left as the 3D model made them: {pics['result']}.")
     g = qa.get("godot")
     if g and g.get("ok"):
         ok(f"Godot {g.get('godot', '')} imports it: {g.get('meshes')} mesh, {g.get('triangles'):,} triangles"
@@ -6991,9 +8221,11 @@ def send_to_godot(settings, aid, quiet=False):
     if not valid_asset_id(aid):
         err(f"'{clean_text(str(aid))[:60]}' is not an asset name (see menu 6 or assets/).")
         return None
-    why = godot_project_problem(settings.get("godot_project"))
+    project = RT.overrides.get("godot_project") or settings.get("godot_project")
+    why = godot_project_problem(project)
     if why:
-        err(f"Cannot send to Godot: {why}. Menu 6 -> Choose the Godot project folder (or --godot-project PATH).")
+        err(f"Cannot send to Godot: {why}. Menu 6 -> Choose the Godot project folder (or --godot-project PATH).",
+            code="no_project")
         return None
     src = os.path.join(PATHS.assets, aid, "exports", f"{aid}.glb")
     if not os.path.isfile(src):
@@ -7004,7 +8236,7 @@ def send_to_godot(settings, aid, quiet=False):
         fix = ("menu 6 -> Check an asset again (or --recheck " + aid + ")") if state != "fail" else \
               "fix it (assets/" + aid + "/qa.json lists why) or make it again"
         if RT.noninteractive:
-            err(f"Not sent: {aid} {why}. {fix[0].upper() + fix[1:]}.")
+            err(f"Not sent: {aid} {why}. {fix[0].upper() + fix[1:]}.", code="not_sent")
             return None
         warn(f"{aid}: {why}. Usually: {fix}.")
         if not yes(f"Send {aid} to the Godot project anyway?", False):
@@ -7014,32 +8246,40 @@ def send_to_godot(settings, aid, quiet=False):
         name, src = f"{aid}_rigged", rig_paths(aid)[0]
     elif rs[0] != "none":
         warn(f"{aid}: {rs[1]}; sending the model without a skeleton. To rig it again: --rig {aid} (or menu 6).")
-    proj = os.path.abspath(os.path.expanduser(settings.get("godot_project")))
+    proj = os.path.abspath(os.path.expanduser(project))
     sub = (settings.get("godot_folder") or "assets/misa").strip("/\\")
     dest_dir = os.path.abspath(os.path.join(proj, sub))
     if os.path.commonpath([dest_dir, proj]) != proj:
         err("The Godot folder must be inside the project.")
         return None
+    stage("send", "Copying the model into the Godot project")
     os.makedirs(dest_dir, exist_ok=True)
     dest = os.path.join(dest_dir, f"{name}.glb")
     if os.path.isfile(dest):
         if filecmp.cmp(src, dest, shallow=False):
             ok(f"Already in the project: res://{sub}/{name}.glb")
+            RT.sent = {"file": dest, "res_path": f"res://{sub}/{name}.glb"}
             return dest
         if not yes(f"res://{sub}/{name}.glb exists and is different. Replace it?", False):
             i = 2
             while os.path.exists(os.path.join(dest_dir, f"{name}_v{i}.glb")):
                 i += 1
             dest = os.path.join(dest_dir, f"{name}_v{i}.glb")
-    shutil.copy2(src, dest + ".tmp")
-    os.replace(dest + ".tmp", dest)
+    try:
+        shutil.copy2(src, dest + ".tmp")
+        os.replace(dest + ".tmp", dest)
+    except BaseException:                               # cancelled or a full disk: nothing half-copied stays in the game
+        with contextlib.suppress(OSError):
+            os.remove(dest + ".tmp")
+        raise
     rel = os.path.relpath(dest, proj).replace(os.sep, "/")
     if name != aid and not os.path.exists(dest + ".import"):     # never over import settings that are already there
         with open(dest + ".import", "w", encoding="utf-8") as f:
-            f.write(godot_rig_import("res://" + rel))
+            f.write(godot_rig_import("res://" + rel, glb_bones(dest)))
     ok(f"Sent to Godot: res://{rel} (Godot imports it when the editor next has focus).")
     if name != aid:
         print("    Drag it into a scene; its AnimationPlayer has idle, walk and run.")
+    RT.sent = {"file": dest, "res_path": "res://" + rel}
     return dest
 
 
@@ -9441,6 +10681,9 @@ Command line
   ./misa.sh --recheck ASSET          run Blender, the Godot import check and QA again on an asset
   ./misa.sh --rig ASSET              a standing character -> exports/ASSET_rigged.glb: quad mesh, skeleton with Godot's
                                      humanoid bones, idle/walk/run (new characters get this by themselves)
+  ./misa.sh --cancel                 stop the 3D job that runs in this folder (from another window or program)
+  ... --jsonl                        for other programs: any 3D command above with one JSON object per line as its output
+                                     (progress, messages, and the result last); docs/ADDON.md
   ./misa.sh --install-tools          download (or update) Misa's own Blender and Godot
   ./misa.sh --generate "prompt" [--seed N] [--count N] [--steps N] [--size WxH] [--neg "..."] [--model FILE]
   ./misa.sh --generate "prompt" --init picture.png [--denoise 0.6]   change a picture (0.1 = a little, 1 = all)
@@ -9542,7 +10785,7 @@ SETTING_ROWS = [  # (label, key, advanced)
     ("Automatic ComfyUI updates", "auto_update", False), ("Misa self-update check", "misa_update", False),
     ("Offline mode", "offline", False), ("Load custom nodes", "custom_nodes", False),
     ("3D: TRELLIS.2 file", "model_3d", True), ("3D: engine", "engine_3d", True), ("3D: kind of asset", "kind_3d", True),
-    ("3D: rig characters", "rig_3d", True), ("Blender program", "blender", True), ("Godot program", "godot", True),
+    ("3D: rig characters", "rig_3d", True), ("3D: colours from the picture", "match_picture_3d", True), ("Blender program", "blender", True), ("Godot program", "godot", True),
     ("AMD hipBLASLt", "hipblaslt", True), ("Misa update source", "misa_origin", True),
     ("Attention", "attention", True), ("VAE precision", "vae_precision", True), ("Reserve graphics memory (GB)", "reserve_vram_gb", True),
     ("Text encoders (override)", "text_encoders", True), ("VAE file (override)", "vae_file", True),
@@ -10002,11 +11245,69 @@ def acquire_instance_lock():
     return True
 
 
+def note_job(**facts):
+    """Say in the lock file who holds it (pid, whether --cancel may end it, the Blender or Godot that runs now)."""
+    if RT.lock is None or IS_WIN:
+        return
+    RT.job.update(facts)
+    with contextlib.suppress(OSError, ValueError):
+        RT.lock.seek(0)
+        RT.lock.truncate()
+        RT.lock.write(json.dumps(RT.job))
+        RT.lock.flush()
+
+
+def read_job():
+    try:
+        job = json.loads(read_small(os.path.join(PATHS.conf, "misa.lock")) or "{}")
+        return job if isinstance(job, dict) else {}
+    except ValueError:
+        return {}
+
+
+def cancel_job(pid=None):
+    """--cancel [PID]: end the 3D job that runs in this folder and wait until it has cleaned up. Also clears up after a
+    job that was killed hard and could not do it itself. Returns the exit code: 0 = nothing runs any more."""
+    if not acquire_instance_lock():
+        job = {}
+        for _ in range(10):                      # a job that starts right now has not said who it is yet
+            job = read_job()
+            if job.get("pid") and any(os.path.basename(a) == "misa.py" for a in _cmdline(job["pid"]) or []):
+                break
+            job = {}
+            time.sleep(0.2)
+        if job and pid and job["pid"] != pid:
+            info("That job is over already. Another one is running; it was not touched.")
+            return 0
+        if job.get("job") != "3d":
+            err("Misa is open in another window and is not making a 3D model there; nothing was stopped.", code="busy")
+            return 3
+        info("Cancelling the running job ...")
+        with contextlib.suppress(OSError):
+            os.kill(job["pid"], signal.SIGTERM)
+        end = time.time() + 45
+        while not acquire_instance_lock():
+            if time.time() > end:
+                err("The job did not stop within 45 s.", code="cancel_failed")
+                return 1
+            time.sleep(0.2)
+        ok("Cancelled.")
+    tool = read_job().get("tool")
+    if tool and any(a.startswith(PATHS.data) for a in _cmdline(tool) or []):       # Misa's Blender or Godot, still busy
+        kill_group(tool)
+    drop_unfinished(read_job().get("asset"))
+    if own_server_alive() and not (load_state().get("server") or {}).get("keep"):
+        stop_server(load_settings(), quiet=True)
+        ok("Stopped the ComfyUI an earlier job left behind.")
+    return 0
+
+
+COMMANDS_3D = frozenset({"--make3d", "--prompt3d", "--send", "--recheck", "--rig", "--install-tools", "--godot-project"})
 FLAGS_WITH_VALUE = ("--generate", "--workflow", "--seed", "--count", "--steps", "--size", "--neg", "--model", "--out",
                     "--selftest", "--rollback", "--init", "--denoise", "--make3d", "--prompt3d", "--name", "--res", "--engine3d", "--kind",
-                    "--faces", "--texture-size", "--size-m", "--send", "--godot-project", "--recheck", "--rig")
+                    "--faces", "--texture-size", "--size-m", "--send", "--godot-project", "--recheck", "--rig", "--cancel")
 KNOWN_FLAGS = FLAGS_WITH_VALUE + ("--help", "-h", "--version", "--picture-prompt", "--report", "--status", "--scan", "--yes", "-y", "--json", "--upscale",
-                                  "--update", "--gpu-check", "--uninstall", "--no-texture", "--no-rig", "--install-tools")
+                                  "--update", "--gpu-check", "--uninstall", "--no-texture", "--no-rig", "--install-tools", "--jsonl")
 
 
 def parse_cli(args):
@@ -10023,7 +11324,7 @@ def parse_cli(args):
                 if i + 1 < len(args) and args[i + 1] not in KNOWN_FLAGS:
                     values[a] = args[i + 1]
                     i += 1
-                elif a not in ("--rollback", "--selftest", "--workflow", "--send"):
+                elif a not in ("--rollback", "--selftest", "--workflow", "--send", "--cancel"):
                     raise ValueError(f"{a} needs a value")
         else:
             pos.append(a)
@@ -10136,21 +11437,26 @@ def cli_generate(settings, hw, cli):
 
 
 def cli_3d(settings, hw, cli):
-    """--make3d / --prompt3d / --send / --recheck / --install-tools / --godot-project from the command line."""
+    """--make3d / --prompt3d / --send / --recheck / --install-tools / --godot-project from the command line.
+    Exit code 0 = done, 1 = could not do it, 2 = wrong command line, 4 = a model was made but failed its check."""
     v, fl = cli["values"], cli["flags"]
+    ov = {}
     if "--godot-project" in v:
         why = godot_project_problem(v["--godot-project"])
         if why:
-            err(why)
+            err(why, code="no_project")
             return 2
-        settings["godot_project"] = os.path.abspath(os.path.expanduser(v["--godot-project"]))
-        save_settings(settings)
-        ok(f"Godot project: {settings['godot_project']}")
+        project = os.path.abspath(os.path.expanduser(v["--godot-project"]))
+        if RT.events:                            # another program's project is for this run only, not the owner's choice
+            ov["godot_project"] = project
+        else:
+            settings["godot_project"] = project
+            save_settings(settings)
+        ok(f"Godot project: {project}")
     if "--install-tools" in fl:
         good = bool(install_tool(settings, "blender")) & bool(install_tool(settings, "godot"))
         if not fl & {"--make3d", "--prompt3d", "--send", "--recheck", "--rig"}:
             return 0 if good else 1
-    ov = {}
     try:
         if "--engine3d" in v:
             if v["--engine3d"] not in SETTING_CHOICES["engine_3d"][1:]:
@@ -10195,13 +11501,15 @@ def cli_3d(settings, hw, cli):
             if not os.path.isfile(os.path.join(PATHS.assets, aid, "raw", f"{aid}_raw.glb")):
                 err(f"No asset {v['--recheck']} with a raw model in assets/.")
                 return 1
+            RT.asset = aid
             recheck_asset(settings, hw, aid)
-            return 0 if qa_state(aid)[0] == "ok" else 1
+            return 0 if qa_state(aid)[0] == "ok" else QA_EXIT
         if "--rig" in v:
             aid = v["--rig"] if valid_asset_id(v["--rig"]) else asset_slug(v["--rig"])
             if not os.path.isfile(os.path.join(PATHS.assets, aid, "exports", f"{aid}.glb")):
                 err(f"No asset {v['--rig']} with a game file in assets/.")
                 return 1
+            RT.asset = aid
             rig_asset(settings, hw, aid)
             if rig_state(aid)[0] != "ok":
                 return 1
@@ -10209,7 +11517,7 @@ def cli_3d(settings, hw, cli):
             return 0 if "--send" not in fl or send_to_godot(settings, aid) else 1
         if fl & {"--make3d", "--prompt3d"}:
             if not engine_installed():
-                err("ComfyUI is not installed yet: start ./misa.sh once (or ./misa.sh --yes 7).")
+                err("ComfyUI is not installed yet: start ./misa.sh once (or ./misa.sh --yes 7).", code="not_installed")
                 return 1
             if "--make3d" in v:
                 aid = make_3d(settings, hw, v["--make3d"], name=v.get("--name"), seed=seed)
@@ -10221,9 +11529,10 @@ def cli_3d(settings, hw, cli):
             if not aid:
                 return 1
             print(os.path.join(PATHS.assets, aid, "exports", f"{aid}.glb"))
-            if "--send" in fl and not send_to_godot(settings, aid):
+            passed = qa_state(aid)[0] == "ok"
+            if "--send" in fl and not send_to_godot(settings, aid) and passed:
                 return 1
-            return 0 if qa_state(aid)[0] == "ok" else 1
+            return 0 if passed else QA_EXIT
         if "--send" in fl:
             if not v.get("--send"):
                 items = list_assets()
@@ -10231,6 +11540,7 @@ def cli_3d(settings, hw, cli):
                     err("No assets yet.")
                     return 1
                 v["--send"] = items[0][0]
+            RT.asset = v["--send"] if valid_asset_id(v["--send"]) else None
             return 0 if send_to_godot(settings, v["--send"]) else 1
         return 0
     finally:
@@ -10276,9 +11586,14 @@ def main():
     try:
         cli = parse_cli(args)
     except ValueError as e:
+        if RT.events:
+            RT.events.say("error", str(e), "usage")
         print(f"{e}\nUse --help to see what Misa understands.")
         sys.exit(2)
     fl, vals = cli["flags"], cli["values"]
+    if RT.events and not fl & (COMMANDS_3D | {"--cancel"}):
+        err("--jsonl works with the 3D commands: " + ", ".join(sorted(COMMANDS_3D | {"--cancel"})) + ".", code="usage")
+        sys.exit(2)
     if "--version" in fl:
         print(f"Misa {MISA_VERSION}")
         return
@@ -10296,9 +11611,8 @@ def main():
         RT.json_out, sys.stdout = sys.stdout, sys.stderr
     read_only = bool(fl & {"--status", "--report", "--scan"})
     RT.read_only = read_only
-    RT.noninteractive = bool(fl & {"--yes", "-y", "--status", "--report", "--scan", "--json", "--generate", "--workflow",
-                                   "--update", "--selftest", "--gpu-check", "--make3d", "--prompt3d", "--send", "--recheck", "--rig",
-                                   "--install-tools", "--godot-project"})
+    RT.noninteractive = bool(fl & ({"--yes", "-y", "--status", "--report", "--scan", "--json", "--generate", "--workflow",
+                                   "--update", "--selftest", "--gpu-check", "--cancel"} | COMMANDS_3D))
     if not read_only:
         ensure_dirs()
     settings = load_settings()
@@ -10307,15 +11621,24 @@ def main():
             print("Misa is open in another window; close it first.")
             sys.exit(3)
         sys.exit(0 if act_uninstall(settings, confirmed=bool(fl & {"--yes", "-y"})) else 1)
+    if "--cancel" in fl:
+        n = vals.get("--cancel")
+        if n is not None and not is_uint(n):
+            err("--cancel takes the pid from the job's start event, or nothing.", code="usage")
+            sys.exit(2)
+        sys.exit(cancel_job(int(n) if n else None))
     if "--rollback" in fl:
         n = vals.get("--rollback", "1")
         act_rollback_misa(pick=int(n) if is_uint(n) else 1)
         return
     if not read_only and not acquire_instance_lock():
+        if RT.events:
+            RT.events.say("error", "Misa is already open for this folder (another window or a running job).", "busy")
         print("Misa is already open for this folder (another window or a running job).\n"
               "Close it first, or use --status / --report, which can run alongside it.")
         sys.exit(3)
     install_exit_hooks()
+    note_job(pid=os.getpid(), job="3d" if fl & COMMANDS_3D else "")
     hw = scan_hardware(quiet=read_only or RT.noninteractive)
     if "--status" in fl:
         if "--json" in fl:
@@ -10350,11 +11673,11 @@ def main():
     if "--selftest" in fl:
         passed = act_selftest(settings, hw, vals.get("--selftest") or "quick", confirmed=True)
         sys.exit(0 if passed in (True, None) else 1)
-    if fl & {"--make3d", "--prompt3d", "--send", "--recheck", "--rig", "--install-tools", "--godot-project"}:
+    if fl & COMMANDS_3D:
         sys.exit(cli_3d(settings, hw, cli))     # the exit hook stops Misa's ComfyUI unless it runs for others (menu 3)
     if fl & {"--generate", "--workflow"}:
         if not engine_installed():
-            err("ComfyUI is not installed yet: start ./misa.sh once (or ./misa.sh --yes 7).")
+            err("ComfyUI is not installed yet: start ./misa.sh once (or ./misa.sh --yes 7).", code="not_installed")
             sys.exit(1)
         sys.exit(cli_generate(settings, hw, cli))
     direct = next((a for a in cli["positional"] if is_uint(a)), None)
@@ -10376,17 +11699,88 @@ def main():
 
 
 CRASH_EXIT = 70     # an unexpected error (a bug); misa.sh offers --rollback only for this
+QA_EXIT = 4         # a model was made, but it failed its check
+CANCELLED = (129, 130, 143)     # ended by a closed terminal, Ctrl+C, or a termination signal (--cancel)
+
+
+def job_result(code):
+    """The facts of the last --jsonl line: what this run made, where it is, and what went wrong."""
+    status = {0: "done", 2: "usage", 3: "busy", QA_EXIT: "quality_failed", CRASH_EXIT: "crashed"}.get(
+        code, "cancelled" if code in CANCELLED else "failed")
+    out = {"ok": code == 0, "status": status, "exit_code": code, "asset": RT.asset, "asset_dir": None, "glb": None,
+           "rigged_glb": None, "previews": [], "qa": None, "rig": None, "godot": RT.sent, "error": None}
+    if RT.asset:
+        adir = os.path.join(PATHS.assets, RT.asset)
+        glb = os.path.join(adir, "exports", f"{RT.asset}.glb")
+        brief = {n: load_json(os.path.join(adir, n + ".json"), {}) for n in ("qa", "rig")}
+        out.update({"asset_dir": adir, "glb": glb if os.path.isfile(glb) else None,
+                    "rigged_glb": rig_paths(RT.asset)[0] if rig_state(RT.asset)[0] == "ok" else None,
+                    "previews": sorted(glob.glob(os.path.join(glob.escape(adir), "previews", "*.png"))),
+                    **{n: {k: q.get(k) for k in ("verdict", "fails", "warnings")} if q else None for n, q in brief.items()}})
+    if code:
+        e = dict(RT.events.errors[-1]) if RT.events.errors else {"code": "failed", "message": "Misa stopped.", "help": ""}
+        if status == "cancelled":
+            e = {"code": "cancelled", "message": "Cancelled.",
+                 "help": f"The model is there but not checked: --recheck {RT.asset} finishes it." if RT.asset and qa_state(RT.asset)[0] != "ok" else ""}
+        elif status == "quality_failed":
+            e = {"code": "quality_failed", "message": "The model was made but failed its check: "
+                 + "; ".join((out["qa"] or {}).get("fails") or ["see qa.json"]), "help": ""}
+        elif status in ("usage", "busy") and e["code"] == "failed":
+            e["code"] = status
+        e["help"] = "\n".join(ln.strip() for ln in clean_text(e["help"]).splitlines() if ln.strip())
+        out["error"] = e
+    return out
+
+
+def end_events(code):
+    """The end of a --jsonl run: ComfyUI is stopped first, so that the graphics card is free when the result arrives."""
+    if not IS_WIN:
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(sig, signal.SIG_IGN)
+    if RT.server_proc is not None:
+        stage("finish", "Stopping ComfyUI")
+        _stop_own_server_at_exit()
+    try:
+        result = job_result(code)
+    except Exception as e:  # noqa: BLE001 - the last line must come whatever happens
+        dbg("job_result", e)
+        result = {"ok": False, "status": "crashed", "exit_code": code,
+                  "error": {"code": "crash", "message": f"{type(e).__name__}: {e}", "help": ""}}
+    RT.events.finish(**result)
+
+
+def run():
+    """main() and its exit code. With --jsonl the last line on standard output is always the result."""
+    if "--jsonl" in sys.argv[1:]:
+        for stream in (sys.stdout, sys.stderr):
+            with contextlib.suppress(AttributeError, ValueError, OSError):
+                stream.reconfigure(errors="replace")
+        install_signal_handlers()
+        RT.events = Events(sys.stdout.fileno(), sys.stderr)
+        sys.stdout, sys.stderr = RT.events.out, RT.events.log
+        RT.events.emit("start", api=EVENTS_API, misa=MISA_VERSION, pid=os.getpid())
+    code = 0
+    try:
+        main()
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else int(e.code is not None)
+    except KeyboardInterrupt:
+        print()
+        code = 130
+    except Exception as e:   # noqa: BLE001 - last resort: say what happened and where the details are
+        import traceback
+        code = CRASH_EXIT
+        traceback.print_exc()
+        dbg("crash", e)
+        print(f"\nMisa {MISA_VERSION} hit an unexpected error (a bug). The details are above and in "
+              "logs/misa-debug.log; please send them.", file=sys.stderr)
+        if RT.events:
+            RT.events.say("error", f"Misa hit an unexpected error (a bug): {type(e).__name__}: {e}", "crash")
+            RT.events.errors[-1]["help"] = "The details are in logs/misa-debug.log in the Misa folder."
+    if RT.events:
+        end_events(code)
+    sys.exit(code)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print()
-    except Exception:   # noqa: BLE001 - last resort: say what happened and where the details are
-        import traceback
-        traceback.print_exc()
-        dbg("crash", sys.exc_info()[1])
-        print(f"\nMisa {MISA_VERSION} hit an unexpected error (a bug). The details are above and in "
-              "logs/misa-debug.log; please send them.", file=sys.stderr)
-        sys.exit(CRASH_EXIT)
+    run()

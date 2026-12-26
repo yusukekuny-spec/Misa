@@ -3,6 +3,7 @@
 job.json` does what misa_blender.py promises: a game GLB scaled to size_m with its base at 0, previews, a .blend and
 the report. Behaviour from the FAKE_BLENDER environment variable (JSON): {"crash": true} exits without a report,
 {"error": "text"} reports an error and writes no GLB, {"warn": "text"} adds a warning, {"version": "4.2.0"},
+{"hang": seconds} starts a helper program (its pid goes into helper.pid next to the report) and waits,
 {"crash_after_export": true} exports, saves the interim report, then dies while "rendering" like a GPU driver crash."""
 import json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -17,6 +18,12 @@ if "--" not in argv or "--python" not in argv:
     print("fake blender: nothing to do")
     sys.exit(0)
 job = json.load(open(argv[argv.index("--") + 1]))
+if mode.get("hang"):
+    import subprocess, time
+    h = subprocess.Popen(["sleep", str(mode["hang"])])
+    with open(os.path.join(os.path.dirname(job["report"]), "helper.pid"), "w") as f:
+        f.write(str(h.pid))
+    time.sleep(mode["hang"])
 if mode.get("crash"):
     print("Segmentation fault (core dumped)")
     sys.exit(139)

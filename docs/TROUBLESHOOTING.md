@@ -6,6 +6,8 @@ ignored on purpose), `logs/misa-selftest-*.txt`. Menu 10 (Status) lists what is 
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| "Only the front view is used" | the multi-view model is missing, or TRELLIS.2 is set as the 3D engine | menu 5 -> Download a starter model -> Pixal3D multi-view; or Manual Settings -> 3D engine = auto |
+| "Colours left as the 3D model made them" | the picture's background is not plain, or the model's outline is too different from the picture | give pictures on a plain or transparent background, all four views |
 | "ComfyUI is not installed" | first start, or `bin/` was deleted | menu 1 or 7 (Update), or say yes on the first start |
 | "The 3D models are not all there" | the TRELLIS.2 set is missing a file | menu 1 offers the download; or menu 5 -> Download a starter model -> TRELLIS.2 3D set |
 | The PyTorch install downloads `rocm_sdk_device_gfx1010`, `gfx942` ... (all AMD cards) | an install by Misa before this fix, or the one-card install failed and Misa fell back to the full set | works anyway; Manual Settings -> Free disk space -> "PyTorch's GPU libraries for other AMD card generations" removes the extra ~6 GB+ |
@@ -45,7 +47,9 @@ ignored on purpose), `logs/misa-selftest-*.txt`. Menu 10 (Status) lists what is 
 | "moge_2_vitl_normal_fp16.safetensors: No such file or directory" | Misa 0.1.4 and older did not create `models/geometry_estimation` | update Misa (menu 7), or run `mkdir -p models/geometry_estimation` in the Misa folder; then menu 5 -> Download a starter model -> Pixal3D 3D set (finished files are kept) |
 | Download fails with HTTP 401/403 | a gated model (licence to accept on Hugging Face) | accept the licence on the model's page, make a read token, start Misa with `HF_TOKEN=<token> ./misa.sh` |
 | "The internet connection failed ... the install continues where it stopped" | the connection (or a proxy) broke during the first install | run `./misa.sh` again when online; ComfyUI is not downloaded again (`bin/.install-incomplete` marks the unfinished install) |
-| Rig note: "the ... arm is not separate from the body" | the arm touches the body in the model | use a picture with the arms 30-45 degrees away from the body and make the model again |
+| Rig note: "the ... arm is not separate from the body" | the arm touches the body in the model and there is no crease to cut along | use a picture with the arms 30-45 degrees away from the body and make the model again |
+| Rig note: "the ... arm lay against the body; it was cut free" | the arm and the body were one piece in the model | nothing, if the armpits look right in `previews/*_rig_walk.png`; else a picture with the arms held away |
+| A rigged character has no finger bones | a fist, a mitten, fused fingers, or a hand that holds something | a picture with open hands and the fingers apart |
 | Rig note: "no clean quad mesh for this model" | the quad remesher lost parts in all 6 attempts (thin or nested parts) | the original triangles are rigged instead and work the same in Godot; try `--rig ASSET` once more, results vary |
 | Rig note: "the legs are hidden" / "the neck is hidden" | a robe, long hair or a hood covers them | the bones are placed by normal proportions; check the rig previews, adjust in `work/<id>_rigged.blend` if needed |
 | "the model is hollow or has large holes" | the generated surface is not closed | make the model again (another seed), then rig it |
