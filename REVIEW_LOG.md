@@ -184,3 +184,12 @@ heavy, tall), then robe, child and the figures a, t and down again on the final 
 measured figures at most 4.4 cm off; Godot: 22 bones, none missing, 3 looping clips, no lost tracks, bone map applied.
 Robe: no quads (all attempts lost parts), rigged as triangles, hem looks rough when running.
 Not verified: a real Pixal3D/TRELLIS.2 character (none available here), and how it looks in the Godot editor.
+
+## Round 15 (2026-12-26, owner's first Pixal3D download: MoGe failed with "No such file or directory")
+1. `geometry_estimation` was missing from `MODEL_DIRS`, so `models/geometry_estimation` was never created and
+   `download` could not open its `.part` file. It was the only starter or 3D-role folder missing. Added (it is now also
+   in "Check every model file", the self-test and the older-ComfyUI model paths file), and `download` creates its folder.
+2. The Pixal3D offer comes only once, so after a failed download it now says where to finish it (menu 5).
+Proof: two new tests in `test_review011.PinnedModels` (every starter/3D folder is known and created; a missing folder is
+created and a second run fetches only the missing file) fail on the 0.1.4 code and pass now; full suite passes.
+Not verified: the real 631 MB MoGe download (Hugging Face's file server is blocked in the test environment).
