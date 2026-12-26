@@ -12,4 +12,5 @@ decisions and what is verified, and `DONE_CRITERIA.md` for what the current mile
   real-ComfyUI check described in DEVELOPING.md.
 - Never ask the owner to run tests on their PC; test here, document the rest. The one owner-run check is
   `./misa.sh --gpu-check` (a real GPU cannot be tested here): ask for its log, nothing more.
+  Exception: when the owner asks for a PC test run, use the kit in `tests/pc/` (see its README).
 - Record every review round with its proof in `REVIEW_LOG.md`, and each version in `docs/WORKLOG-claude.md`.

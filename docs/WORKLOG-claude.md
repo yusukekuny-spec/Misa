@@ -64,9 +64,11 @@
   Godot bone map on send; clean-up no longer drops UV patches as floaters. Checks: `tests/run_tests.py`,
   `tests/real/run_rig.py` (new) with real Blender 5.3.1 + Godot 4.8. The test bodies came from the `anny` package on
   PyPI (Apache 2.0), not kept in the repository; the four built-in figures are made by `tests/real/rig_figure.py`.
+- 2026-12-23: review round 14. PC test kit in `tests/pc/` (no version change). Checks: full suite; two rehearsals with real Blender + Godot.
 - 2026-12-26: 0.1.7, review round 15. Pixal3D set download fixed (missing `models/geometry_estimation`). 0.1.5 and 0.1.6
   are the rigging and Fyia pull requests, still open then. Checks: full suite passes.
 - 2026-12-26: 0.1.8, review round 16. View sets use Pixal3D multi-view without MoGe, the menu offers its download, the
-  texture takes the pictures' colours (and detail with multi-view), larger previews. 0.1.5 and 0.1.6 are
-  still open pull requests. Checks: `tests/run_tests.py`, `tests/real/run_pictures.py` (new), `tests/real/validate_graphs.py`, real
-  Blender 5.3.1 + Godot 4.8 on the owner's sana_rill_001.
+  texture takes the pictures' colours (and detail with multi-view), larger previews. Checks: `tests/run_tests.py`,
+  `tests/real/run_pictures.py` (new), `tests/real/validate_graphs.py`, real Blender 5.3.1 + Godot 4.8 on the owner's sana_rill_001.
+- 2026-12-26: review round 17. Pull requests 2, 3, 4 and 6 merged together as 0.1.8. Checks: full suite; rig, pictures, graph and
+  add-on checks with the real programs (details: REVIEW_LOG round 17).

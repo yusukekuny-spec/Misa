@@ -126,6 +126,7 @@ PC, Misa offers to tune again.
 # Changelog
 
 ## New in 0.1.8
+- Also includes everything listed under 0.1.5 and 0.1.6 below, which were never published on their own.
 - Views named front/left/back/right are used together as soon as the *Pixal3D multi-view* file is there. Before, a
   missing MoGe or single-picture Pixal3D file made Misa drop three of the four pictures. Without the multi-view file
   the menu now offers the download on the spot.

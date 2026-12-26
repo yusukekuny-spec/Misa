@@ -3,6 +3,7 @@ A GLB with a square texture is the truth: it is photographed from the four rig c
 and blurred the way the 3D models return it, and Misa's own finish_asset has to bring the colours back. A second run
 gives it pictures whose drawing sits 4 % lower on the body: nothing may be painted twice.
 Usage: BLENDER=... GODOT=... python3 tests/real/run_pictures.py <misa.py> <scratch dir> <model.glb>
+<model.glb> is a raw model as the engine makes it (assets/<id>/raw/*_raw.glb, about 1 unit big), not a scaled export.
 Must end with PICTURES CHECK PASS. About a minute."""
 import json, os, subprocess, sys
 

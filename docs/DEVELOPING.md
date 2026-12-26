@@ -95,6 +95,13 @@ It is Airi's design with ComfyUI as the engine; where the two match, the same ru
   what it does (see its docstring). `_load.make_root()` builds an Misa folder with it and a pip-less venv holding a
   stand-in `torch`.
 
+- `test_pc.py`: the PC test kit (`tests/pc/`), a whole run against the fakes: update from the kit, every step, result
+  zips without private paths, forced runs that leave the settings alone, refused updates.
+
+### On the owner's PC
+`tests/pc/` is a test run for the real card, driven by Claude Code there. `python3 tests/pc/make_kit.py OUT.zip` builds
+the kit from `origin/main`; the owner pastes `PROMPT.md` and sends back the result zips. See `tests/pc/README.md`.
+
 ### Testing against the real ComfyUI
 Unit tests and fakes hide real bugs. After a change to the engine, server, API or graph code, run the real thing:
 1. A fresh folder with `misa.py`, then `./misa.sh --yes 7` (installs real ComfyUI + PyTorch).
@@ -116,7 +123,7 @@ Unit tests and fakes hide real bugs. After a change to the engine, server, API o
    stretch; must end with `RIG CHECK PASS` (about a minute per pose on 4 cores). Give it `.glb` files to try others, and
    look at `previews/*_rig_*.png`.
 7. After changes to `do_pictures` (colours and detail from the pictures, in `BLENDER_SCRIPT`): `BLENDER=<blender>
-   GODOT=<godot> python3 tests/real/run_pictures.py misa.py <scratch dir> <any textured .glb>`; must end with
+   GODOT=<godot> python3 tests/real/run_pictures.py misa.py <scratch dir> <a raw .glb from assets/<id>/raw>`; must end with
    `PICTURES CHECK PASS` (about a minute). It needs numpy in the Python that runs it.
 8. After changes to `--jsonl`, `--cancel` or how programs are started: `python3 tests/real/run_addon.py misa.py
    <that folder> <scratch dir>` lets the real Godot run Misa like an add-on (whole run, two cancels, a hard kill); about

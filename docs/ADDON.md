@@ -1,6 +1,6 @@
 # Running Misa from another program
 
-For an add-on such as Fyia's Godot plugin (Misa 0.1.6 and newer, Linux). The other program starts `misa.sh`, reads one
+For an add-on such as Fyia's Godot plugin (Misa 0.1.8 and newer, Linux). The other program starts `misa.sh`, reads one
 JSON object per line, and gets a last line that says what was made or what went wrong.
 `tests/real/addon_client.gd` is a small working client in GDScript.
 
