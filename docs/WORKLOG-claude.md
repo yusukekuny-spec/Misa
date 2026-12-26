@@ -14,6 +14,11 @@
   exactly like the owner's (backtracking into pydantic) before and resolved after; new real-pip test
   RocmMetadataAfterOneCard; `python3 tests/run_tests.py misa.py` all pass.
 
+## 0.1.6
+- 2026-12-24: review round 13. Misa for other programs (Fyia): `--jsonl`, `--cancel`, exit codes 4 and 130, `docs/ADDON.md`.
+  Checks: full suite 289 pass; `tests/real/run_addon.py` with real Godot, ComfyUI and Blender passes; rig check passes.
+  (0.1.5 is the rigging work in its own pull request.)
+
 ## 0.1.5
 - 2026-12-24: review round 12. Rigging: quads and smooth cloth for robes and skirts, arms that touch the body are cut
   free, finger bones (15 per hand, 12 with four fingers), cleaner baked maps. Checks: full suite passes; real Blender

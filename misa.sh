@@ -3,6 +3,10 @@
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR" || exit 1
 export PYTHONUTF8=1 PYTHONUNBUFFERED=1
+# --jsonl (another program runs Misa): standard output is only for Misa's events, so this script talks on standard error
+JSONL=""
+for a in "$@"; do [ "$a" = "--jsonl" ] && JSONL=1; done
+[ -n "$JSONL" ] && exec 3>&1 1>&2
 # Only wait for a keypress when a person is at the keyboard (not in scripts or pipes)
 pause() { if [ -t 0 ] && [ -t 1 ]; then read -r -p "Press Enter to close..." _; fi; }
 if [ -x "$DIR/runtime/python/bin/python3" ]; then
@@ -61,6 +65,8 @@ if [ "$1" = "--rollback" ]; then
     pause
     exit 0
 fi
+# ... and Misa takes this script's place, so that a signal to the process that was started reaches Misa itself
+[ -n "$JSONL" ] && exec "$PY" "$DIR/misa.py" "$@" 1>&3 3>&-
 "$PY" "$DIR/misa.py" "$@"
 status=$?
 # keep a double-click window open if Misa stopped with an error (130/143 = Ctrl+C or window closed)

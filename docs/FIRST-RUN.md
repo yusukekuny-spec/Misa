@@ -139,6 +139,13 @@ PC, Misa offers to tune again.
   `models/geometry_estimation` was never created. Misa now creates it at start, and every download creates its folder.
   To finish a set that stopped: menu 5 -> Download a starter model -> Pixal3D 3D set; finished files are kept.
 
+## New in 0.1.6
+- Other programs (Fyia's Godot plugin) can run Misa: `--jsonl` gives progress at least every 5 seconds and a last line
+  with the model's path or what went wrong. See `docs/ADDON.md`.
+- `./misa.sh --cancel` stops a running 3D job from another window. A cancel now also ends Blender and its helpers, and
+  leaves no half-made asset behind.
+- Exit codes: a 3D model that failed its check ends with 4 (it was 1), and Ctrl+C with 130 (it was 0).
+
 ## New in 0.1.5
 - Rigged characters can have fingers: when a hand's fingers stand apart, each gets its bones (Godot's names), and the
   hands close a little in the idle, walk and run clips.

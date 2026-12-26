@@ -823,7 +823,7 @@ class Flow3D(unittest.TestCase):
     def test_broken_glb_fails_qa_and_is_not_sent(self):
         L.set_mode(self.root, glb_cut=True)
         rc, out = self.misa("--make3d", self.pic, "--godot-project", self.proj, "--send")
-        self.assertEqual(rc, 1, out)
+        self.assertEqual(rc, 4, out)                                       # made, but failed its check
         self.assertIn("QA FAIL", out)
         self.assertFalse(os.path.exists(os.path.join(self.proj, "assets")))
 
