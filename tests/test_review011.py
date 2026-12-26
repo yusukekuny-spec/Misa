@@ -1,7 +1,8 @@
 """Misa 0.1.1: the fixes from the independent review (2026-12-19). QA fails closed (see test_3d), Godot's exit codes,
 GLB references, a chosen engine is strict, the GPU check names the engine in use, view zips are bounded, an update
 needs its tests, and the 3D model files come from pinned Hugging Face commits."""
-import json, os, struct, sys, tempfile, unittest, zipfile
+import contextlib, hashlib, io, json, os, struct, sys, tempfile, unittest, zipfile
+from unittest import mock
 import _load as L
 sys.path.insert(0, L.FAKE)
 import glb_tools as G
@@ -227,6 +228,40 @@ class PinnedModels(Base):
         finally:
             for k, v in saved.items():
                 setattr(A, k, v)
+
+    def test_every_folder_a_model_goes_into_is_known_and_created(self):
+        for st in A.STARTER:
+            for _, path, folder in st["files"]:
+                self.assertIn(folder, A.MODEL_DIRS, (st["id"], path))
+        for role, folders, _, _ in A.ROLES_3D + A.ROLES_PIXAL3D:
+            for folder in folders:
+                self.assertIn(folder, A.MODEL_DIRS, role)
+                self.assertTrue(os.path.isdir(os.path.join(A.PATHS.models, folder)), folder)
+
+    def test_download_creates_a_missing_folder_and_a_second_run_fetches_only_what_is_missing(self):
+        data = {"a.safetensors": b"first file", "b.safetensors": b"second file"}
+        asked, broken = [], {"b.safetensors"}
+
+        def fake_open(url, timeout, local=False, headers=None):
+            name = url.rsplit("/", 1)[-1]
+            asked.append(name)
+            if name in broken:
+                raise OSError(2, "No such file or directory")
+            r = io.BytesIO(data[name])
+            r.headers, r.status = {"Content-Length": str(len(data[name]))}, 200
+            return r
+
+        pick = {"files": [("x/y", "f/a.safetensors", "folder_one"), ("x/y", "f/b.safetensors", "folder_two")]}
+        pins = {("x/y", "f/" + n): ("a" * 40, hashlib.sha256(d).hexdigest(), len(d)) for n, d in data.items()}
+        with mock.patch.object(A, "http_open", fake_open), mock.patch.dict(A.HF_PINNED, pins), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(A.download_starter(pick))
+            broken.clear()
+            got = A.download_starter(pick)
+        self.assertEqual(asked, ["a.safetensors", "b.safetensors", "b.safetensors"])     # a is not fetched again
+        for p, want in zip(got, data.values()):
+            with open(p, "rb") as f:
+                self.assertEqual(f.read(), want)
 
     def test_every_3d_starter_file_is_pinned(self):
         for st in A.STARTER:

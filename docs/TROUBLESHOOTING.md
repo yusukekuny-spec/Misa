@@ -44,6 +44,7 @@ ignored on purpose), `logs/misa-selftest-*.txt`. Menu 10 (Status) lists what is 
 | "Port 8188 is used by another program" | a ComfyUI you started yourself, or another app | Misa uses the next free port this time; or change Manual Settings -> Port (advanced) |
 | "the model file is damaged" / "cut short" | download or copy not finished | download/copy it again; menu 5 -> Check shows every file |
 | "the download stopped at ... run it again to continue" | the connection broke | run the same download again: it continues from the `.part` file instead of starting over |
+| "moge_2_vitl_normal_fp16.safetensors: No such file or directory" | Misa 0.1.4 and older did not create `models/geometry_estimation` | update Misa (menu 7), or run `mkdir -p models/geometry_estimation` in the Misa folder; then menu 5 -> Download a starter model -> Pixal3D 3D set (finished files are kept) |
 | Download fails with HTTP 401/403 | a gated model (licence to accept on Hugging Face) | accept the licence on the model's page, make a read token, start Misa with `HF_TOKEN=<token> ./misa.sh` |
 | "The internet connection failed ... the install continues where it stopped" | the connection (or a proxy) broke during the first install | run `./misa.sh` again when online; ComfyUI is not downloaded again (`bin/.install-incomplete` marks the unfinished install) |
 | Rig note: "the ... arm is not separate from the body" | the arm touches the body in the model | use a picture with the arms 30-45 degrees away from the body and make the model again |

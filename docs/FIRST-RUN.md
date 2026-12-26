@@ -134,6 +134,11 @@ PC, Misa offers to tune again.
   model's texture stays. *Check an asset again* (menu 6) recolours an asset made before.
 - Previews are 1024 px, fill the picture and no longer burn out white cloth.
 
+## New in 0.1.7
+- Fixed: the Pixal3D 3D set stopped at its second file (MoGe) with "No such file or directory", because its folder
+  `models/geometry_estimation` was never created. Misa now creates it at start, and every download creates its folder.
+  To finish a set that stopped: menu 5 -> Download a starter model -> Pixal3D 3D set; finished files are kept.
+
 ## New in 0.1.4
 - Characters are rigged: next to the plain model Misa writes `exports/<id>_rigged.glb` with a clean quad mesh, a
   22-bone skeleton that uses Godot's humanoid bone names, skin weights, and looping idle, walk and run clips. The
