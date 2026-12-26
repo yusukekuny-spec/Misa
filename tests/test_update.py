@@ -138,6 +138,36 @@ class MisaSelfUpdate(unittest.TestCase):
         self.assertEqual(A.update_misa(A.Settings()), "failed")
         self.assertNotIn("def broken(", open(os.path.join(self.root, "misa.py")).read())
 
+    def test_a_launcher_changed_by_the_desktop_does_not_block_the_update(self):
+        settings = getattr(self, "s", None) or A.Settings()              # the ZIP copy knows its own origin
+        dev, mine = os.path.join(self.dev, "Misa.desktop"), os.path.join(self.root, "Misa.desktop")
+        next_ = lambda a, b: self.push(lambda s: s.replace(f'MISA_VERSION = "{a}"', f'MISA_VERSION = "{b}"'))
+        with open(dev, "w") as f:
+            f.write("[Desktop Entry]\nName=Misa\n")
+        git("add", "-A", cwd=self.dev)
+        next_(A.MISA_VERSION, "9.8.1")
+        self.assertEqual(A.update_misa(settings), "updated")
+        with open(mine, "a") as f:
+            f.write("Icon=mine\n")
+        next_("9.8.1", "9.8.2")
+        self.assertEqual(A.update_misa(settings), "updated")
+        self.assertIn("Icon=mine", open(mine).read())                   # the new version does not touch it: it stays
+        with open(dev, "a") as f:
+            f.write("Comment=new\n")
+        next_("9.8.2", "9.8.3")
+        self.assertEqual(A.update_misa(settings), "updated")
+        self.assertIn("Comment=new", open(mine).read())
+        kept = [n for n in os.listdir(A.PATHS.versions) if n.startswith("Misa.desktop-")]
+        self.assertEqual(len(kept), 1)
+        self.assertIn("Icon=mine", open(os.path.join(A.PATHS.versions, kept[0])).read())
+        os.remove(mine)                                                 # deleted is no obstacle either
+        next_("9.8.3", "9.8.4")
+        self.assertEqual(A.update_misa(settings), "updated")
+        with open(os.path.join(self.root, "tests", "run_tests.py"), "a") as f:
+            f.write("# mine\n")
+        next_("9.8.4", "9.8.5")
+        self.assertEqual(A.update_misa(settings), "failed")         # any other file still counts as a hand edit
+
     def test_failing_tests_refuse_update(self):
         open(os.path.join(self.dev, "tests", "run_tests.py"), "w").write("import sys\nsys.exit(1)\n")
         self.push(lambda s: s.replace(f'MISA_VERSION = "{A.MISA_VERSION}"', 'MISA_VERSION = "9.9.8"'))
