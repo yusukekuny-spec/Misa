@@ -48,7 +48,7 @@ class Flow(unittest.TestCase):
 
     def misa(self, *args, timeout=120):
         env = dict(os.environ, MISA_NO_DEBUG_LOG="1", NO_COLOR="1")
-        r = subprocess.run([sys.executable, "-I", os.path.join(self.root, "misa.py")] + list(args), capture_output=True,
+        r = subprocess.run(L.cpu_engine_command(self.root) + list(args), capture_output=True,
                            text=True, timeout=timeout, env=env, cwd=self.tmp, stdin=subprocess.DEVNULL)
         return r.returncode, r.stdout + r.stderr
 
