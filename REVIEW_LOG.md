@@ -267,10 +267,24 @@ Proof, all on the merged `misa.py`: `run_tests.py` all 16 files pass; `run_rig.p
 `run_addon.py` ADDON CHECK PASS (longest silence 5.0 s).
 Not verified: anything on a real graphics card, above all a real Pixal3D multi-view result.
 
-## Round 18 (2026-12-26, owner interrupted a download and asked how to check that every file is there; 0.1.9)
+## Round 18 (2026-12-26, owner's first real Pixal3D multi-view result: "it got a bit worse"; 0.1.10)
+All four pictures were used, on 0.1.8. Compared by eye from eight angles with the pictures and the older model.
+1. **The shape is better, the texture was worse.** The model's own eyes (thick black rings) stayed and patches of picture
+   showed on hair, vest, cape and trousers, because `do_pictures` painted only where the texture already agreed (7 to 15 %).
+   Now whole views, nudged into place (NOTES), 50 to 58 % of what each camera sees; unseen parts follow their surroundings.
+   Tried and dropped: demanding agreement along every outline (the eyes sit beside hair and were lost again).
+2. **One bad remesher attempt ended all of them** (`to_real`: a point that is not a number has no nearest face).
+   `mend_points` repairs a few such points or skips that attempt.
+Proof: full suite, 16 files, `test_rig.QuadAttempts` new; `run_pictures.py` PICTURES CHECK PASS (texture error
+0.146 -> 0.031, was 0.040; a drawing shifted 4 % is not painted); the owner's raw model through Blender 5.3.1 and Godot 4.8.
+Still open: no clean quads for this model (fingers pinch, about 31 mm), so triangles are rigged; the measuring-tape ribbon
+is broken pieces in the generated shape itself, which painting cannot mend. Not verified: other multi-view characters.
+
+## Round 19 (2026-12-26, owner interrupted a download and asked how to check that every file is there; 0.1.11)
 1. *Check every model file* listed only finished files, never `.part` files, and its last line "every TRELLIS.2 file is
    there" said nothing about Pixal3D multi-view. `check_sets_3d` now names missing, unfinished and damaged files per set.
 2. Menu 1 offered "a folder/.zip of views" but answered a folder with "Not found" (`isfile`); `make_3d` could read it.
 3. Found on the way: menu 5 raised KeyError when Pixal3D was complete without the TRELLIS.2 diffusion model.
-Proof: `test_review011.ModelCheck` (4) and `MenuTakesAFolder`; they fail on the 0.1.8 `misa.py`; full suite passes.
+Proof: `test_review011.ModelCheck` (4) and `MenuTakesAFolder`; they fail on the 0.1.8 `misa.py`; full suite passes, run
+again after merging 0.1.10 (this was pull request 7, first numbered 0.1.9, which was never published).
 No engine, API or graph change, so the real-ComfyUI check was not run.

@@ -126,11 +126,19 @@ PC, Misa offers to tune again.
 
 # Changelog
 
-## New in 0.1.9
+## New in 0.1.11
 - Menu 5 -> *Check every model file* ends with each 3D set (TRELLIS.2, Pixal3D multi-view, Pixal3D): complete, or which
   files are missing, damaged or only partly downloaded, with their sizes.
 - Menu 1 takes a folder of views, as it says; before, a folder was answered with "Not found" (a .zip already worked).
 - Fixed: menu 5 crashed when Pixal3D was complete but the TRELLIS.2 diffusion model was not there.
+
+## New in 0.1.10
+- With Pixal3D multi-view, your pictures are now painted onto the whole visible model, each nudged into place first.
+  0.1.8 painted only small patches, which left the 3D model's own eyes and blotches on hair and clothes. If the pictures
+  do not line up with the shape, only the colours are used.
+- What no picture shows takes on the colours around it.
+- To repair a model made with 0.1.8: menu 6 -> *Check an asset again*, then *Rig a character*.
+- Fixed: one bad attempt of the quad remesher ("not enough values to unpack") threw away all the good ones.
 
 ## New in 0.1.8
 - Also includes everything listed under 0.1.5 and 0.1.6 below, which were never published on their own.
