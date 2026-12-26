@@ -107,7 +107,10 @@ Unit tests and fakes hide real bugs. After a change to the engine, server, API o
    makes figures in four poses with known joints, rigs them through `rig_asset`, and measures joints, maps and skin
    stretch; must end with `RIG CHECK PASS` (about a minute per pose on 4 cores). Give it `.glb` files to try others, and
    look at `previews/*_rig_*.png`.
-7. Blender/Godot downloads: `install_tool` in a scratch folder (see WORKLOG 0.1.0 for the exact call) downloads the
+7. After changes to `do_pictures` (colours and detail from the pictures, in `BLENDER_SCRIPT`): `BLENDER=<blender>
+   GODOT=<godot> python3 tests/real/run_pictures.py misa.py <scratch dir> <any textured .glb>`; must end with
+   `PICTURES CHECK PASS` (about a minute). It needs numpy in the Python that runs it.
+8. Blender/Godot downloads: `install_tool` in a scratch folder (see WORKLOG 0.1.0 for the exact call) downloads the
    newest of each, checks the published sum, and proves the program starts.
 
 ## How to add things

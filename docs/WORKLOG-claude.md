@@ -54,3 +54,7 @@
   Godot bone map on send; clean-up no longer drops UV patches as floaters. Checks: `tests/run_tests.py`,
   `tests/real/run_rig.py` (new) with real Blender 5.3.1 + Godot 4.8. The test bodies came from the `anny` package on
   PyPI (Apache 2.0), not kept in the repository; the four built-in figures are made by `tests/real/rig_figure.py`.
+- 2026-12-26: 0.1.8, review round 16. View sets use Pixal3D multi-view without MoGe, the menu offers its download, the
+  texture takes the pictures' colours (and detail with multi-view), larger previews. Based on 0.1.4; 0.1.5-0.1.7 are open pull
+  requests. Checks: `tests/run_tests.py`, `tests/real/run_pictures.py` (new), `tests/real/validate_graphs.py`, real
+  Blender 5.3.1 + Godot 4.8 on the owner's sana_rill_001.

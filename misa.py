@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.1.4"
+MISA_VERSION = "0.1.8"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -202,6 +202,7 @@ DEFAULT_SETTINGS = {
     "texture_3d": True,           # PBR textures (off = shape only, much faster)
     "texture_size_3d": "auto",    # auto | 512 | 1024 | 2048 | 4096
     "bake_3d": True,              # also bake normal + ambient-occlusion maps from the dense mesh
+    "match_picture_3d": True,     # give the texture the picture's colours (and its detail where the shape lines up)
     "remove_bg_3d": True,         # cut the object out of its background (BiRefNet); off = use the picture's transparency
     "size_m": "1.0",              # size of the game model in metres (its longest side, or its height)
     "size_axis_3d": "longest",    # longest | height
@@ -3885,6 +3886,13 @@ def engine_3d(settings, chosen=None):
     return "pixal3d" if chosen.get("pixal3d") and chosen.get("moge") else "trellis2"
 
 
+def multiview_3d(settings, chosen):
+    """True when view sets go to Pixal3D multi-view. It needs its own file and the files shared with TRELLIS.2, not
+    Pixal3D's single-picture model or MoGe (its cameras are fixed). Off when TRELLIS.2 is chosen by hand."""
+    want = RT.overrides.get("engine_3d") or settings.get("engine_3d") or "auto"
+    return want != "trellis2" and "pixal3d_mv" in chosen
+
+
 def comfy_version_tuple():
     v = comfy_version()
     m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", v or "")
@@ -4438,6 +4446,17 @@ def character_preset(settings):
             if k not in RT.overrides and settings.get(k) == DEFAULT_SETTINGS[k]}
 
 
+def offer_multiview(settings):
+    """In the menu, a set of views without the multi-view model: offer it now instead of quietly dropping three of
+    the four pictures. True when it is there afterwards."""
+    if RT.noninteractive or (RT.overrides.get("engine_3d") or settings.get("engine_3d")) == "trellis2":
+        return False
+    warn("Pixal3D multi-view is not installed: without it Misa uses the front picture only and guesses the rest.")
+    if not yes("Download it now (5.6 GB, from Hugging Face, checked with SHA256)?", True):
+        return False
+    return bool(download_starter(next(x for x in STARTER if x["id"] == "pixal3d_mv")))
+
+
 def make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=None):
     """make_3d with the per-asset preset kept to this asset (RT.overrides is put back afterwards)."""
     saved = dict(RT.overrides)
@@ -4456,7 +4475,7 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
     models, _ = models_3d(settings)
     original = os.path.expanduser(picture)
     views = None
-    multiview = engine_3d(settings, models) == "pixal3d" and "pixal3d_mv" in models
+    multiview = multiview_3d(settings, models)
     try:
         vs = view_set(original)
     except ValueError as e:
@@ -4467,12 +4486,16 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
         name = name or base
         original = picture = found["front"]
         info(f"Views of '{base}': " + ", ".join(v for v in MV_VIEWS if v in found) + ".")
+        if len(found) > 1 and not multiview and offer_multiview(settings):
+            models, _ = models_3d(settings)
+            multiview = multiview_3d(settings, models)
         if len(found) > 1 and multiview:
             views = {v: found[v] for v in MV_VIEWS if v in found}
             ok(f"Using {len(views)} views together (Pixal3D multi-view).")
         elif len(found) > 1:
-            warn("Only the front view is used: the other views need Pixal3D multi-view (menu 5 -> Download a "
-                 "starter model -> Pixal3D 3D set and Pixal3D multi-view).")
+            warn("Only the front view is used, so the sides and the back are guessed: " + (
+                "TRELLIS.2 is the chosen 3D engine and takes one picture." if "pixal3d_mv" in models else
+                "the other views need Pixal3D multi-view (menu 5 -> Download a starter model -> Pixal3D multi-view)."))
     elif os.path.isdir(original) or original.lower().endswith(".zip"):
         err(f"No views found in {os.path.basename(original)}: name the pictures <name>_front.png, <name>_left.png, "
             "<name>_back.png, <name>_right.png (the front is needed).")
@@ -4512,9 +4535,11 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
     ref = os.path.join(adir, "reference", os.path.basename(original))
     shutil.copy2(original, ref)
     cropped = os.path.abspath(os.path.expanduser(picture)) != os.path.abspath(original)
+    kept = {"front": ref}
     if cropped or views:
         for v, p in (views or {"front": picture}).items():
-            shutil.copy2(p, os.path.join(adir, "reference", f"used-{v}-" + os.path.basename(p)))
+            kept[v] = os.path.join(adir, "reference", f"used-{v}-" + os.path.basename(p))
+            shutil.copy2(p, kept[v])
     seed = random.randint(0, 2**31 - 1) if seed is None else int(seed)
     spec = {"id": aid, "created": time.strftime("%Y-%m-%d %H:%M:%S"), "reference": rel_to_root(ref), "seed": seed,
             "source": source or dict({"picture": os.path.basename(original)},
@@ -4522,6 +4547,7 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
                                         if cropped or views else {})),
             "kind": kind, "size_axis": RT.overrides.get("size_axis_3d", settings.get("size_axis_3d")),
             "floater_ratio": CHARACTER_FLOATER_RATIO if kind == "character" else 0.005,
+            "views": {v: rel_to_root(p) for v, p in kept.items()},
             "engine": unet_role, "engine_chosen_by": "command line" if forced_engine else
             ("setting" if settings.get("engine_3d") in ("pixal3d", "trellis2") else "auto"),
             "size_m": to_num(RT.overrides.get("size_m", settings.get("size_m")), 1.0),
@@ -4536,6 +4562,8 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
         p3 = compute_plan3d(settings, hw, plan)
         if upscale:
             p3["upscale"] = upscale
+        if staged_views:                      # the multi-view model works without the single-picture one
+            p3["engine"] = "pixal3d"
         models, _ = models_3d(settings)
         port = ensure_server(settings, hw, plan, quiet=quiet)
         if not port:
@@ -4543,7 +4571,8 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
         g = build_graph3d(models, p3, image, seed, prefix=f"misa-3d/{aid}", views=staged_views)
         for nt in p3["notes"]:
             info(nt)
-        info(f"Making the 3D model: TRELLIS.2 at {p3['res']}, "
+        label = {"pixal3d_mv": "Pixal3D multi-view", "pixal3d": "Pixal3D"}.get(unet_role, "TRELLIS.2")
+        info(f"Making the 3D model: {label} at {p3['res']}, "
              + (f"{p3['texture_size']} px PBR textures" + (" + normal/AO maps" if p3["bake"] else "") if p3["texture"] else "no texture")
              + f", up to {p3['faces']:,} triangles ...")
         t0 = time.time()
@@ -5134,6 +5163,7 @@ import contextlib, json, math, os, sys, time, traceback
 
 import bpy
 import bmesh
+import numpy as np
 from mathutils import Vector, Matrix
 
 job = json.load(open(sys.argv[sys.argv.index("--") + 1], encoding="utf-8"))
@@ -5270,6 +5300,297 @@ def do_decimate(obj):
         rep["decimated"] = {"from": tris, "to": tri_count(obj.data), "budget": budget}
 
 
+# ---- colours and detail from the pictures ------------------------------------------------------------------------
+# The 3D models return darker, shifted colours and a soft face. The pictures the asset was made from know better:
+# (1) a colour curve fitted between the model as each picture's camera sees it and the picture itself, for the whole
+# texture; (2) the picture's own pixels, only where the model shows the same thing in the same place. Shape is not
+# changed. Pure numpy: every texel becomes a 3D point, the points are the depth buffer.
+AZIMUTH = {"front": 0.0, "left": 90.0, "back": 180.0, "right": 270.0}
+
+
+def box_blur(a, r):
+    """Mean over (2r+1)^2 pixels, edges repeated; a is [H,W] or [H,W,C]."""
+    for ax in (0, 1):
+        n = a.shape[ax]
+        pad = [(0, 0)] * a.ndim
+        pad[ax] = (r + 1, r)
+        s = np.cumsum(np.pad(a, pad, mode="edge"), axis=ax, dtype=np.float64)
+        hi = np.take(s, np.arange(2 * r + 1, n + 2 * r + 1), axis=ax)
+        a = ((hi - np.take(s, np.arange(0, n), axis=ax)) / (2 * r + 1)).astype(np.float32)
+    return a
+
+
+def shrink(mask, r):
+    return box_blur(mask.astype(np.float32), r) > 0.999
+
+
+def pixels_of(img):
+    w, h = img.size
+    a = np.empty(w * h * img.channels, dtype=np.float32)
+    img.pixels.foreach_get(a)
+    return a.reshape(h, w, img.channels)             # row 0 is the bottom
+
+
+def load_picture(path):
+    """(rgb, subject mask) of a picture, or raises when the background is neither transparent nor plain."""
+    img = bpy.data.images.load(path, check_existing=False)
+    try:
+        a = pixels_of(img)
+    finally:
+        bpy.data.images.remove(img)
+    if a.shape[2] < 3:
+        raise ValueError("not a colour picture")
+    if a.shape[2] == 4 and float((a[..., 3] < 0.1).mean()) > 0.05:
+        return a[..., :3], a[..., 3] > 0.5
+    a = a[..., :3]
+    b = max(2, min(a.shape[:2]) // 100)
+    rim = np.concatenate([a[-b:].reshape(-1, 3), a[:, :b].reshape(-1, 3), a[:, -b:].reshape(-1, 3)])
+    bg = np.median(rim, axis=0)
+    if float((np.abs(rim - bg).max(1) < 0.06).mean()) < 0.9:
+        raise ValueError("its background is not plain")
+    m = box_blur((np.abs(a - bg).max(2) > 0.07).astype(np.float32), 1) > 0.5
+    return a, m
+
+
+def texel_points(obj, n):
+    """For an n x n texture: (rows, cols, positions, normals) of every texel a triangle covers."""
+    me = obj.data
+    me.calc_loop_triangles()
+    nt = len(me.loop_triangles)
+    tl, tv = np.empty(nt * 3, np.int32), np.empty(nt * 3, np.int32)
+    me.loop_triangles.foreach_get("loops", tl)
+    me.loop_triangles.foreach_get("vertices", tv)
+    uv = np.empty(len(me.loops) * 2, np.float32)
+    me.uv_layers.active.data.foreach_get("uv", uv)
+    co = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    T = uv.reshape(-1, 2)[tl].reshape(-1, 3, 2) * n - 0.5
+    V = co.reshape(-1, 3)[tv].reshape(-1, 3, 3)
+    N = np.cross(V[:, 1] - V[:, 0], V[:, 2] - V[:, 0])
+    N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-20)
+    lo = np.floor(T.min(1)).astype(np.int64)
+    span = (np.ceil(T.max(1)).astype(np.int64) - lo).max(1) + 1
+    d1, d2 = T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]
+    det = d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]
+    ok = np.abs(det) > 1e-9
+    out, size, prev = [], 2, 0
+    while prev < span.max():
+        ids = np.nonzero(ok & (span > prev) & (span <= size))[0]
+        g = np.stack(np.meshgrid(np.arange(size), np.arange(size), indexing="ij"), -1).reshape(-1, 2)   # x, y
+        per = max(1, 4_000_000 // len(g))
+        for s in range(0, len(ids), per):
+            i = ids[s:s + per]
+            p = lo[i][:, None] + g[None]
+            q = p - T[i, 0][:, None]
+            b1 = (q[..., 0] * d2[i, 1][:, None] - q[..., 1] * d2[i, 0][:, None]) / det[i][:, None]
+            b2 = (q[..., 1] * d1[i, 0][:, None] - q[..., 0] * d1[i, 1][:, None]) / det[i][:, None]
+            k, m = np.nonzero((b1 >= -1e-4) & (b2 >= -1e-4) & (b1 + b2 <= 1.0001) & (p >= 0).all(2) & (p < n).all(2))
+            w1, w2 = b1[k, m][:, None], b2[k, m][:, None]
+            t = i[k]
+            pos = V[t, 0] * (1 - w1 - w2) + V[t, 1] * w1 + V[t, 2] * w2
+            out.append((p[k, m, 1].astype(np.int32), p[k, m, 0].astype(np.int32), pos.astype(np.float32), N[t]))
+        prev, size = size, size * 2
+    r, c, pos, nrm = (np.concatenate(x) for x in zip(*out))
+    _, first = np.unique(r.astype(np.int64) * n + c, return_index=True)       # a texel on a shared edge once
+    return r[first], c[first], pos[first], nrm[first]
+
+
+def bilinear(a, x, y):
+    h, w = a.shape[:2]
+    x, y = np.clip(x, 0, w - 1.001), np.clip(y, 0, h - 1.001)
+    x0, y0 = x.astype(np.int32), y.astype(np.int32)
+    fx, fy = (x - x0)[:, None].astype(np.float32), (y - y0)[:, None].astype(np.float32)
+    return ((a[y0, x0] * (1 - fx) + a[y0, x0 + 1] * fx) * (1 - fy) + (a[y0 + 1, x0] * (1 - fx) + a[y0 + 1, x0 + 1] * fx) * fy)
+
+
+def curve_terms(a):
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    return np.stack([np.ones_like(r), r, g, b, r * g, g * b, r * b, r * r, g * g, b * b], -1)
+
+
+def see(view, path, P, N, rig):
+    """How one picture sees the model: a dict with the picture, the texels it shows, and both as half-size images."""
+    pic, mask = load_picture(path)
+    ys, xs = np.nonzero(mask)
+    if len(xs) < 2000:
+        raise ValueError("no subject found in it")
+    x0, x1, y0, y1 = np.percentile(xs, 0.02), np.percentile(xs, 99.98), np.percentile(ys, 0.02), np.percentile(ys, 99.98)
+    az = math.radians(AZIMUTH[view])
+    right, back = np.array([math.cos(az), math.sin(az), 0], np.float32), np.array([math.sin(az), -math.cos(az), 0], np.float32)
+    x, y, toward = P @ right, P[:, 2], P @ back
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    if rig:                      # the camera the multi-view model was given: 20 degrees, the subject at 1/1.1 of the frame
+        dist = 1.1 * 0.5 / math.tan(math.radians(10))
+        s = 1.1 * max(x1 - x0, y1 - y0) / (2 * math.tan(math.radians(10)))
+        depth = dist - toward
+        px, py = cx + x / depth * s, cy + y / depth * s
+        rays = np.stack([-P[:, 0] + back[0] * dist, -P[:, 1] + back[1] * dist, -P[:, 2]], 1)
+        cos = (N * rays).sum(1) / np.linalg.norm(rays, axis=1)
+    else:                        # no known camera: a long lens, fitted to the subject's height and middle
+        unit = (y1 - y0) / max(float(np.ptp(y)), 1e-6)
+        px, py = cx + (x - (x.min() + x.max()) / 2) * unit, cy + (y - (y.min() + y.max()) / 2) * unit
+        depth, cos = -toward, N @ back
+    k = max(1, int(round(max(x1 - x0, y1 - y0) / 700)))           # the comparison runs at about 700 px
+    h, w = pic.shape[0] // k, pic.shape[1] // k
+    small = pic[:h * k, :w * k].reshape(h, k, w, k, 3).mean((1, 3))
+    m = mask[:h * k, :w * k].reshape(h, k, w, k).mean((1, 3)) > 0.5
+    size = float(np.ptp(P[:, 2]))
+    fits = [(px, py)]
+    if rig:                      # the same camera, moved and zoomed so that the outlines' height and middle meet
+        z = (y1 - y0) / max(float(np.ptp(py)), 1e-6)
+        fits.append((cx + (px - (px.min() + px.max()) / 2) * z, cy + (py - (py.min() + py.max()) / 2) * z))
+    iou = -1.0
+    for qx, qy in fits:          # the one whose outline matches the picture better
+        at = np.clip((qy / k).astype(np.int32), 0, h - 1).astype(np.int64) * w + np.clip((qx / k).astype(np.int32), 0, w - 1)
+        zb = np.full(h * w, np.inf, np.float32)
+        np.minimum.at(zb, at, depth.astype(np.float32))
+        cover = box_blur(np.isfinite(zb.reshape(h, w)).astype(np.float32), 1) > 0.5
+        score = float((cover & m).sum() / max(1, (cover | m).sum()))
+        if score > iou:
+            iou, px, py, cell, near, hit = score, qx, qy, at, zb, cover
+    seen = (depth < near[cell] + 0.006 * size) & (cos > 0.05)
+    near = near.reshape(h, w)
+    # not at outlines or where one part passes in front of another: a pixel's shift there paints the wrong part
+    d = np.where(np.isfinite(near), near, np.nan)
+    pad = np.pad(d, 2, constant_values=np.nan)
+    with np.errstate(invalid="ignore"):
+        jump = np.zeros((h, w), bool)
+        for dy, dx in ((0, 4), (4, 0), (0, 0), (4, 4), (2, 0), (0, 2), (2, 4), (4, 2)):
+            jump |= np.abs(pad[dy:dy + h, dx:dx + w] - d) > 0.02 * size
+    inner = shrink(m & hit, 3) & shrink(~jump, 1)
+    return {"view": view, "pic": pic, "small": small, "k": k, "px": px, "py": py, "cell": cell, "seen": seen, "cos": cos,
+            "inner": inner, "hw": (h, w), "iou": iou}
+
+
+def as_seen(v, colours):
+    """The model in these texel colours, as this picture's camera sees it (half size), and where it is covered."""
+    h, w = v["hw"]
+    s = v["seen"]
+    n = np.bincount(v["cell"][s], minlength=h * w).astype(np.float32)
+    a = np.stack([np.bincount(v["cell"][s], weights=colours[s, c], minlength=h * w) for c in range(3)], 1).astype(np.float32)
+    n = box_blur(n.reshape(h, w), 1)
+    a = box_blur(a.reshape(h, w, 3), 1)
+    return a / np.maximum(n, 1e-6)[..., None], n > 1e-3
+
+
+def same_drawing(a, b, r=10):
+    """Where two pictures show the same lines in the same place (local correlation), or the second is plain there:
+    a mouth 2 cm lower on the model has the right colour but would end up painted twice."""
+    a, b = box_blur(a.mean(2), 2), box_blur(b.mean(2), 2)            # the model is softer than the picture
+    ma, mb = box_blur(a, r), box_blur(b, r)
+    va, vb = box_blur(a * a, r) - ma * ma, box_blur(b * b, r) - mb * mb
+    cc = (box_blur(a * b, r) - ma * mb) / np.sqrt(np.maximum(va * vb, 1e-10))
+    return (cc > 0.55) | (vb < 0.02 ** 2)
+
+
+def do_pictures(obj):
+    pics = {v: p for v, p in (job.get("pictures") or {}).items() if v in AZIMUTH and os.path.isfile(p)}
+    if not pics:
+        return
+    t0 = time.time()
+    mats = [m for m in obj.data.materials if m and m.node_tree]
+    bsdf = next((n for n in mats[0].node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None) if len(mats) == 1 else None
+    link = bsdf.inputs["Base Color"].links if bsdf else ()
+    img = link[0].from_node.image if link and link[0].from_node.type == "TEX_IMAGE" else None
+    if img is None or not obj.data.uv_layers or img.size[0] != img.size[1]:
+        return
+    tex = pixels_of(img)
+    n = tex.shape[0]
+    base = tex[..., :3].copy()
+    r, c, P, N = texel_points(obj, n)
+    col = base[r, c]
+    out = rep["pictures"] = {"views": {}}
+    views = []
+    for name in AZIMUTH:
+        if name in pics:
+            try:
+                v = see(name, pics[name], P, N, bool(job.get("rig_camera")))
+            except (ValueError, RuntimeError) as e:
+                out["views"][name] = {"skipped": str(e)}
+                continue
+            views.append(v)
+            out["views"][name] = {"outline_match": round(v["iou"], 3)}
+    # (1) one colour curve for the whole texture
+    X, Y = [], []
+    for v in views:
+        if v["iou"] >= 0.6:
+            a, on = as_seen(v, col)
+            keep = on & v["inner"]
+            X.append(box_blur(a, 2)[keep])
+            Y.append(box_blur(v["small"], 2)[keep])
+    if not X or sum(map(len, X)) < 3000:
+        out["result"] = ("; ".join(f"the {k} picture was skipped, {d['skipped']}" for k, d in out["views"].items() if "skipped" in d)
+                         or "the model's outline is too different from the picture")
+        return
+    X, Y = np.concatenate(X), np.concatenate(Y)
+    step_ = max(1, len(X) // 200_000)
+    X, Y = X[::step_].astype(np.float64), Y[::step_].astype(np.float64)
+    F = curve_terms(X)
+    same = np.zeros((10, 3))
+    same[1:4] = np.eye(3)                             # little evidence pulls to "no change"
+    ridge = np.eye(10) * 0.002 * len(X)
+    w = np.ones(len(X))
+    for _ in range(15):                               # parts that do not line up count less and less
+        W = np.linalg.solve((F * w[:, None]).T @ F + ridge, (F * w[:, None]).T @ Y + ridge @ same)
+        err = np.abs(F @ W - Y).max(1)
+        w = 1 / (1 + (err / 0.06) ** 2)
+    fits = float((err < 0.12).mean())
+    out.update(colour_error_before=round(float(np.median(np.abs(X - Y).max(1))), 3),
+               colour_error_after=round(float(np.median(err)), 3), fits=round(fits, 3))
+    if fits < 0.5 or out["colour_error_after"] >= out["colour_error_before"]:
+        out["result"] = "the colours do not follow the pictures"
+        return
+    new = np.clip(base + np.clip(curve_terms(base) @ W.astype(np.float32) - base, -0.3, 0.3), 0, 1)
+    # (2) the pictures' own pixels where model and picture agree
+    col = new[r, c]
+    num, den = np.zeros_like(col), np.zeros(len(col), np.float32)
+    best = np.zeros(len(col), np.float32)
+    for v in views:
+        if v["iou"] < 0.8 or v["view"] not in (job.get("paint_views") or ()):
+            continue
+        a, on = as_seen(v, col)
+        diff = np.abs(box_blur(a, 4) - box_blur(v["small"], 4)).max(2)
+        good = box_blur(shrink(on & v["inner"] & (diff < 0.13) & same_drawing(a, v["small"]), 2).astype(np.float32), 3)
+        good = np.clip((good - 0.3) / 0.6, 0, 1)
+        h, wd = v["hw"]
+        g = bilinear(good[..., None], v["px"] / v["k"] - 0.5, v["py"] / v["k"] - 0.5)[:, 0]
+        g = g * v["seen"] * np.clip((v["cos"] - 0.25) / 0.35, 0, 1)
+        wt = g * np.maximum(v["cos"], 0) ** 4
+        s = wt > 0
+        num[s] += bilinear(v["pic"], v["px"][s], v["py"][s]) * wt[s, None]
+        den[s] += wt[s]
+        best = np.maximum(best, g)
+        out["views"][v["view"]]["painted"] = round(float((g[v["seen"]] > 0.5).mean()), 3)
+    s = den > 0
+    new[r[s], c[s]] = col[s] * (1 - best[s, None]) + num[s] / den[s, None] * best[s, None]
+    # the gutter between UV islands takes its neighbours' colour, else seams show
+    known = np.zeros((n, n), bool)
+    known[r, c] = True
+    for _ in range(max(2, n // 512)):
+        cnt = box_blur(known.astype(np.float32), 1) * 9
+        ring = ~known & (cnt > 0.5)
+        new[ring] = (box_blur(new * known[..., None], 1) * 9)[ring] / cnt[ring][:, None]
+        known |= ring
+    tex[..., :3] = np.clip(new, 0, 1)
+    img.pixels.foreach_set(tex.ravel())
+    img.update()
+    img.pack()
+    out["result"] = "matched"
+    out["seconds"] = round(time.time() - t0, 1)
+
+
+def match_pictures(obj):
+    """Never a reason to lose the model: any failure leaves the texture as it was and is noted."""
+    try:
+        t0 = time.time()
+        do_pictures(obj)
+        rep["steps"]["pictures"] = round(time.time() - t0, 2)
+    except Exception as e:    # noqa: BLE001 - it goes into the report
+        traceback.print_exc()
+        rep["steps"]["pictures"] = "failed"
+        rep["warnings"].append(f"the colours were not matched to the picture ({type(e).__name__}: {e})")
+
+
 @step("scale")
 def do_scale(obj):
     lo, hi = world_bbox(obj)
@@ -5392,17 +5713,17 @@ def do_render(obj):
         world.use_nodes = True
     bg = world.node_tree.nodes.get("Background")
     if bg:
-        bg.inputs[0].default_value = (0.42, 0.44, 0.47, 1.0)
-        bg.inputs[1].default_value = 0.6
+        bg.inputs[0].default_value = (0.55, 0.56, 0.58, 1.0)
+        bg.inputs[1].default_value = 0.8
     lo, hi = world_bbox(obj)
     center = (lo + hi) / 2
     radius = max((hi - lo).length / 2, 1e-3)
-    # key, fill and rim lights scaled to the object
-    for name, energy, d in (("Key", 380, Vector((1.0, -1.2, 1.4))), ("Fill", 130, Vector((-1.4, -0.6, 0.6))),
-                            ("Rim", 220, Vector((0.2, 1.5, 1.0)))):
+    # soft key, fill and rim lights scaled to the object; white cloth must not burn out
+    for name, energy, d in (("Key", 130, Vector((0.7, -1.4, 1.0))), ("Fill", 80, Vector((-1.4, -0.8, 0.4))),
+                            ("Rim", 130, Vector((0.2, 1.5, 1.0)))):
         ld = bpy.data.lights.new(name, "AREA")
         ld.energy = energy * radius * radius
-        ld.size = radius * 1.5
+        ld.size = radius * 3
         lo_ = bpy.data.objects.new(name, ld)
         scene.collection.objects.link(lo_)
         lo_.location = center + d.normalized() * radius * 4
@@ -5412,14 +5733,18 @@ def do_render(obj):
     cam = bpy.data.objects.new("MisaCam", cam_d)
     scene.collection.objects.link(cam)
     scene.camera = cam
-    fov = cam_d.angle
-    dist = radius / math.sin(fov / 2) * 1.08
+    half = math.tan(cam_d.angle / 2) / 1.06              # 6 % air around the object
+    pts = np.array([v.co for v in obj.data.vertices], dtype=np.float64) - np.array(center)
     views = {"front": (0, -1, 0.25), "right": (1, 0, 0.25), "back": (0, 1, 0.25), "three_quarter": (0.8, -0.8, 0.6)}
     files = []
     for name in job.get("views") or views:
         v = Vector(views[name]).normalized()
+        turn = (-v).to_track_quat("-Z", "Y")
+        right, up = np.array(turn @ Vector((1, 0, 0))), np.array(turn @ Vector((0, 1, 0)))
+        toward = pts @ np.array(v)                       # as near as every point still fits in the picture
+        dist = float((np.maximum(np.abs(pts @ right), np.abs(pts @ up)) / half + toward).max())
         cam.location = center + v * dist
-        cam.rotation_euler = (center - cam.location).to_track_quat("-Z", "Y").to_euler()
+        cam.rotation_euler = turn.to_euler()
         cam_d.clip_start, cam_d.clip_end = dist / 100, dist * 10
         path = os.path.join(job["previews_dir"], f"{job['name']}_{name}.png")
         scene.render.filepath = path
@@ -5444,6 +5769,7 @@ if meshes:
     if obj:
         do_clean(obj)
         do_decimate(obj)
+        match_pictures(obj)
         do_scale(obj)
         do_shading(obj)
         do_inspect(obj)
@@ -6712,6 +7038,20 @@ def godot_check(exe, glb, timeout=600, rigged=False):
     return out
 
 
+def reference_views(adir, spec):
+    """{view: picture} an asset was made from. Assets from before 0.1.8 recorded only the first picture."""
+    ref = os.path.join(adir, "reference")
+    views = spec.get("views")
+    if not isinstance(views, dict):
+        used = sorted(glob.glob(os.path.join(glob.escape(ref), "used-front-*")))
+        views = {"front": used[0] if used else str(spec.get("reference") or "")}
+        for v in MV_VIEWS[1:]:
+            for p in sorted(glob.glob(os.path.join(glob.escape(ref), f"used-{v}-*")))[:1]:
+                views[v] = p
+    out = {v: os.path.join(ref, os.path.basename(str(p))) for v, p in views.items() if v in MV_VIEWS and p}
+    return {v: p for v, p in out.items() if os.path.isfile(p)}
+
+
 def finish_asset(settings, hw, aid, quiet=False):
     """Blender clean-up + previews + .blend, the game GLB, the Godot import check and qa.json for an asset whose
     raw GLB exists. Safe to run again (menu 6 -> Check an asset again)."""
@@ -6735,8 +7075,13 @@ def finish_asset(settings, hw, aid, quiet=False):
         job = {"input": raw, "output": export + ".tmp.glb", "blend": os.path.join(adir, "work", f"{aid}.blend"),
                "previews_dir": os.path.join(adir, "previews") if settings.get("previews_3d") else "",
                "report": os.path.join(adir, "work", "blender-report.json"), "name": aid, "size_m": size_m,
-               "size_axis": spec.get("size_axis") or settings.get("size_axis_3d"), "max_triangles": budget, "preview_px": 512, "samples": 24,
+               "size_axis": spec.get("size_axis") or settings.get("size_axis_3d"), "max_triangles": budget, "preview_px": 1024, "samples": 24,
                "drop_floaters": True, "floater_ratio": to_num(spec.get("floater_ratio"), 0.005), "device": "auto"}
+        if settings.get("match_picture_3d"):
+            job["pictures"] = reference_views(adir, spec)
+            used = (spec.get("generate") or {}).get("engine") or spec.get("engine")
+            if used == "pixal3d_mv":          # made to fit these pictures from known cameras: their detail fits too
+                job.update(rig_camera=True, paint_views=sorted(job["pictures"]))
         rep, why = run_blender(exe, job, os.path.join(adir, "work", "blender.log"))
         qa["blender"] = rep or {"errors": [why]}
         if rep and os.path.isfile(job["output"]) and os.path.getsize(job["output"]) > 100:
@@ -6963,6 +7308,12 @@ def print_asset_summary(aid, qa):
         err(f)
     for w in qa["warnings"]:
         warn(w)
+    pics = (qa.get("blender") or {}).get("pictures") or {}
+    if pics.get("result") == "matched":
+        painted = [v for v, d in (pics.get("views") or {}).items() if d.get("painted")]
+        ok("Colours matched to your picture" + ("s; detail painted on from: " + ", ".join(painted) if painted else "") + ".")
+    elif pics.get("result"):
+        info(f"Colours left as the 3D model made them: {pics['result']}.")
     g = qa.get("godot")
     if g and g.get("ok"):
         ok(f"Godot {g.get('godot', '')} imports it: {g.get('meshes')} mesh, {g.get('triangles'):,} triangles"
@@ -9539,7 +9890,7 @@ SETTING_ROWS = [  # (label, key, advanced)
     ("Automatic ComfyUI updates", "auto_update", False), ("Misa self-update check", "misa_update", False),
     ("Offline mode", "offline", False), ("Load custom nodes", "custom_nodes", False),
     ("3D: TRELLIS.2 file", "model_3d", True), ("3D: engine", "engine_3d", True), ("3D: kind of asset", "kind_3d", True),
-    ("3D: rig characters", "rig_3d", True), ("Blender program", "blender", True), ("Godot program", "godot", True),
+    ("3D: rig characters", "rig_3d", True), ("3D: colours from the picture", "match_picture_3d", True), ("Blender program", "blender", True), ("Godot program", "godot", True),
     ("AMD hipBLASLt", "hipblaslt", True), ("Misa update source", "misa_origin", True),
     ("Attention", "attention", True), ("VAE precision", "vae_precision", True), ("Reserve graphics memory (GB)", "reserve_vram_gb", True),
     ("Text encoders (override)", "text_encoders", True), ("VAE file (override)", "vae_file", True),

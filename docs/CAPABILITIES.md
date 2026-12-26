@@ -1,6 +1,6 @@
 # Misa: capabilities and technical details
 
-Misa 0.1.4 as of 2026-12-23. Misa is a portable, offline-first local AI that turns pictures,
+Misa 0.1.8 as of 2026-12-26. Misa is a portable, offline-first local AI that turns pictures,
 view sets or prompts into game-ready 3D models (GLB) for Godot. It runs on your own graphics card.
 
 ## At a glance
@@ -24,13 +24,16 @@ view sets or prompts into game-ready 3D models (GLB) for Godot. It runs on your 
 2. **Background removal and crop.** BiRefNet, or the picture's own transparency, then a square 1024 px crop with a 1.1 margin (ComfyUI template values).
 3. **3D generation in ComfyUI** (native nodes, no custom nodes, no CUDA-only extensions):
    - *Pixal3D:* MoGe v2 estimates the camera's field of view, and Pixal3DConditioning projects each picture pixel into 3D, so the front matches the picture.
-   - *Pixal3D multi-view:* front/left/back/right views at 90 degrees apart (fov 20), one cut-out per view.
+   - *Pixal3D multi-view:* front/left/back/right views at 90 degrees apart (fov 20), one cut-out per view. Needs only its own file and the TRELLIS.2 set, not MoGe or the single-picture model.
    - *TRELLIS.2:* DINOv3 conditioning.
    - All of them run sparse structure, then shape, then upsample (at resolution 1024 and up), then PBR texture. The sampler settings are the template's.
 4. **Mesh processing in ComfyUI.** Remesh (768 at 1024+, 512 at 512), decimate to the triangle budget, smooth normals, UV unwrap, then bake base colour, metallic and roughness from the voxels, plus a normal map and ambient occlusion from the dense mesh.
 5. **Blender clean-up** (portable Blender, background mode):
    - Joins into one object and removes floaters.
    - Enforces the triangle budget.
+   - Matches the texture to the pictures: one colour curve for the whole texture and, with Pixal3D multi-view, the
+     pictures' own pixels where shape and drawing line up. The shape is not changed. Needs a plain or transparent
+     background. *3D: colours from the picture* (advanced) switches it off.
    - Scales to the size in metres (longest side or height), puts the origin at the bottom centre, Y-up for Godot.
    - Renders 4 previews (front, right, back, three-quarter) in true colours (Standard view) and saves a `.blend`.
    - Falls back to a CPU render if the GPU render fails. If Blender crashes after exporting, the export is kept.

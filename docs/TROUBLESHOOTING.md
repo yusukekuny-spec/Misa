@@ -6,6 +6,8 @@ ignored on purpose), `logs/misa-selftest-*.txt`. Menu 10 (Status) lists what is 
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| "Only the front view is used" | the multi-view model is missing, or TRELLIS.2 is set as the 3D engine | menu 5 -> Download a starter model -> Pixal3D multi-view; or Manual Settings -> 3D engine = auto |
+| "Colours left as the 3D model made them" | the picture's background is not plain, or the model's outline is too different from the picture | give pictures on a plain or transparent background, all four views |
 | "ComfyUI is not installed" | first start, or `bin/` was deleted | menu 1 or 7 (Update), or say yes on the first start |
 | "The 3D models are not all there" | the TRELLIS.2 set is missing a file | menu 1 offers the download; or menu 5 -> Download a starter model -> TRELLIS.2 3D set |
 | The PyTorch install downloads `rocm_sdk_device_gfx1010`, `gfx942` ... (all AMD cards) | an install by Misa before this fix, or the one-card install failed and Misa fell back to the full set | works anyway; Manual Settings -> Free disk space -> "PyTorch's GPU libraries for other AMD card generations" removes the extra ~6 GB+ |

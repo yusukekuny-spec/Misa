@@ -6,9 +6,8 @@ Ordered by value. The top unblocked item is worked on next. 0.1 details: `DONE_C
 - Nothing. (GPU check passed 2026-12-18.)
 
 ## Now (faces and detail, from the research doc "Misa: better faces and detail")
-1. Face paint-back in Blender after Pixal3D: project the (upscaled) picture onto front-facing, unoccluded surface
-   with Pixal3D's own camera (MoGe FOV, pad 1.1), keep the outline fit as a check, before/after face crop in QA.
-   Prototype on TRELLIS.2 output worked where geometry lined up (eyes, mouth), ghosted where the head was 11 % off.
+1. Face paint-back: DONE in 0.1.8 for Pixal3D multi-view (and the colours for every engine). Still open: look at it on a
+   real multi-view result; single-picture Pixal3D with MoGe's camera.
 2. Character preset: DONE in 0.1.2 (60,000 triangles, remesh 1024, 1.8 m by height, thin parts kept). Upscaling small
    pictures before 3D: DONE in 0.1.3. Still open: more profiles (weapon: pivot at the grip,
    wall-mounted: pivot at the back) from the review's MISA-007.

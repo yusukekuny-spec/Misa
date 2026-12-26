@@ -184,3 +184,20 @@ heavy, tall), then robe, child and the figures a, t and down again on the final 
 measured figures at most 4.4 cm off; Godot: 22 bones, none missing, 3 looping clips, no lost tracks, bone map applied.
 Robe: no quads (all attempts lost parts), rigged as triangles, hem looks rough when running.
 Not verified: a real Pixal3D/TRELLIS.2 character (none available here), and how it looks in the Godot editor.
+
+## Round 16 (2026-12-26, owner's first character set of four views, "sana_rill": output checked against the pictures; 0.1.8)
+1. **Three of four views were dropped although the multi-view model was installed.** `_make_3d` asked for
+   `engine_3d == "pixal3d"`, which needs MoGe and the single-picture model; MoGe's download had failed. Multi-view uses
+   neither. Now `multiview_3d`; the graph is told `engine: pixal3d` whenever views are staged; the menu offers the missing
+   download. Proof: `test_views_need_only_the_multiview_file` (real process), `test_missing_multiview_is_offered...`.
+2. **Colours were darker and shifted** (median error 0.131 -> 0.040 on the owner's model) and nothing in QA said so.
+   `do_pictures`, reported in `qa.json` (`blender.pictures`) and in one line. Failures never cost the model.
+3. **Plain projection of the pictures ghosts** when shape and picture differ (looked at: second mouth, eyes on hair).
+   Hence the colour + line agreement test, and painting only with the multi-view cameras.
+4. Previews: a 1.8 m figure filled half of a 512 px picture and white cloth burnt out. Now fitted, 1024 px, softer light.
+Proof: full suite, then test_menus and test_3d (52) again after the setting moved to the advanced rows (menu numbers must
+not shift); `tests/real/run_pictures.py` (new) PICTURES CHECK PASS: texture error 0.146 -> 0.040 with true pictures,
+painted share 0.31 against 0.12 when the drawing is moved 4 %; owner's model through real Blender 5.3.1 + Godot 4.8:
+QA PASS, rig pass with notes; `validate_graphs.py` against ComfyUI 0.49.3: bad 0.
+Not verified: a real Pixal3D multi-view result (no graphics card here). Still open: no clean quads for this model (fingers
+pinch, up to 33 mm; 0.1.5's rig script gives the same), rigged as triangles.

@@ -125,6 +125,15 @@ PC, Misa offers to tune again.
 
 # Changelog
 
+## New in 0.1.8
+- Views named front/left/back/right are used together as soon as the *Pixal3D multi-view* file is there. Before, a
+  missing MoGe or single-picture Pixal3D file made Misa drop three of the four pictures. Without the multi-view file
+  the menu now offers the download on the spot.
+- The texture gets your pictures' colours (the 3D models return them darker and shifted). With all views and Pixal3D
+  multi-view, the pictures' own detail (eyes, trim) is painted on where shape and drawing line up; elsewhere the
+  model's texture stays. *Check an asset again* (menu 6) recolours an asset made before.
+- Previews are 1024 px, fill the picture and no longer burn out white cloth.
+
 ## New in 0.1.4
 - Characters are rigged: next to the plain model Misa writes `exports/<id>_rigged.glb` with a clean quad mesh, a
   22-bone skeleton that uses Godot's humanoid bone names, skin weights, and looping idle, walk and run clips. The
