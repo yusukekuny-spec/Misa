@@ -38,6 +38,7 @@ class AMDPlanning(unittest.TestCase):
 class Projection(unittest.TestCase):
     def test_blender_script(self):
         compile(m["BLENDER_SCRIPT"], "blender.py", "exec")
+        compile(m["RIG_SCRIPT"], "rig.py", "exec")
 
     def test_depth_paths(self):
         try:
@@ -57,3 +58,21 @@ class Projection(unittest.TestCase):
         expected = ~mask
         expected[2, [1, 7]] = expected[4, 1] = False
         np.testing.assert_array_equal(scope["clear_projection"](mask, move), expected)
+
+    def test_bake_retry(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("requires NumPy from Blender or the test environment")
+        script = m["RIG_SCRIPT"]
+        scope = {}
+        exec(script[script.index("def merge_bake_pass("):script.index("def bake_textures(")], scope)
+        merge = scope["merge_bake_pass"]
+        first = np.array([[.5,.5,.1,1], [.5,.5,1,1], [0,0,1,0]], np.float32)
+        second = np.array([[.4,.4,.9,1]] * 3, np.float32)
+        best = np.zeros_like(first)
+        self.assertEqual(merge(best, first, True), 1)
+        self.assertEqual(merge(best, second, True), 2)
+        np.testing.assert_array_equal(best[1], first[1])
+        np.testing.assert_array_equal(best[[0,2]], second[[0,2]])
+        self.assertEqual(merge(np.zeros_like(first), first, False), 2)
