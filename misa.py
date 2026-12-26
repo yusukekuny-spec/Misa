@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.1.8"
+MISA_VERSION = "0.1.9"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -8328,10 +8328,12 @@ def act_make3d(settings, hw):
     pic = ask_picture("Picture, turnaround sheet, <name>_front.png, or a folder/.zip of views (drag it in, or type its path)")
     if not pic:
         return
-    if not os.path.isfile(pic):
+    if not os.path.exists(pic):
         err(f"Not found: {pic}")
         return pause()
-    name = ask("Name for the asset (letters, numbers, _)", asset_slug(os.path.splitext(os.path.basename(pic))[0]))
+    base = os.path.basename(os.path.abspath(pic))          # abspath: a dragged folder can end with "/"
+    name = ask("Name for the asset (letters, numbers, _)",
+               asset_slug(base if os.path.isdir(pic) else os.path.splitext(base)[0]))
     aid = make_3d(settings, hw, pic, name=name)
     if aid:
         qa = load_json(os.path.join(PATHS.assets, aid, "qa.json"), {})
@@ -8936,7 +8938,8 @@ def act_models(settings, hw):
     while True:
         print(c("  Models", "b") + c(f"  (folder: {rel_to_root(PATHS.models)}/)", "dim"))
         m3, miss3 = models_3d(settings)
-        print("   3D:      " + (f"TRELLIS.2 ready ({m3['trellis2']['name']})" if not miss3 else
+        eng = engine_3d(settings, m3)
+        print("   3D:      " + (f"{'Pixal3D' if eng == 'pixal3d' else 'TRELLIS.2'} ready ({m3[eng]['name']})" if not miss3 else
                                  "missing " + ", ".join(ROLE_LABEL_3D[r] for r in miss3) + " -> Download a starter model"))
         print(f"   picture: {model_display(settings)}")
         i = choose("Choose", ["Pick the model to use", "Check every model file (damaged, incomplete, what is missing)",
@@ -9005,13 +9008,57 @@ def select_model(settings, hw):
             warn("It also needs " + role_help(r))
 
 
+# The sets Misa's 3D step uses and the role each of their files fills, in the order of the set's "files" in STARTER
+SETS_3D = (
+    ("trellis2", "TRELLIS.2 3D set", ("trellis2", "shape_vae", "texture_vae", "dino", "bg_removal"), "needed for every 3D model"),
+    ("pixal3d_mv", "Pixal3D multi-view", ("pixal3d_mv",), "optional: uses front/left/back/right pictures together"),
+    ("pixal3d", "Pixal3D 3D set", ("pixal3d", "moge"), "optional: a single picture's front matches better"),
+)
+
+
+def check_sets_3d():
+    """Say for each 3D set whether it is complete, and name every missing, unfinished or damaged file in it. A file
+    counts as there when a readable file fills its role (another precision is fine). Returns the .part files named."""
+    found, named = scan_3d(), set()
+    for sid, label, roles, what in SETS_3D:
+        files = next(s for s in STARTER if s["id"] == sid)["files"]
+        gone, started = [], False
+        for (repo, path, folder), role in zip(files, roles):
+            dest = os.path.join(PATHS.models, folder, os.path.basename(path))
+            part = dest + ".part"
+            if os.path.isfile(part):
+                named.add(part)
+            if found.get(role):
+                started = True
+                continue
+            size = human_mb(HF_PINNED[(repo, path)][2] / 2**20)
+            if os.path.isfile(dest):          # a download never leaves this (it is checked first); a copy can
+                started = True
+                gone.append(f"damaged: {folder}/{os.path.basename(path)} (delete it, then download the set again)")
+            elif os.path.isfile(part):
+                started = True
+                gone.append(f"unfinished: {folder}/{os.path.basename(path)} "
+                            f"({human_mb(os.path.getsize(part) / 2**20)} of {size})")
+            else:
+                gone.append(f"missing: {folder}/{os.path.basename(path)} ({size})")
+        if not gone:
+            ok(f"{label}: complete ({len(files)} file{'s' if len(files) > 1 else ''}).")
+        elif started or sid == "trellis2":
+            warn(f"{label}: not complete ({what})")
+            for g in gone:
+                print(f"     - {g}")
+            print(f"    Download a starter model -> {label} gets the rest: finished files are kept, unfinished ones continue.")
+        else:
+            info(f"{label}: not installed ({what}).")
+    return named
+
+
 def check_models(settings, hw):
     files = []
     for sub in MODEL_DIRS:
         files += _walk_models(sub)
     if not files:
-        info("models/ is empty.")
-        return []
+        info("No finished model files in models/ yet.")
     bad = []
     for p in files:
         mi = model_info(p)
@@ -9038,11 +9085,11 @@ def check_models(settings, hw):
             ok(f"{label}: {mi['role']}")
         else:
             warn(f"{label}: unknown file")
-    _, missing3 = models_3d(settings)
-    if missing3:
-        warn("3D: missing " + ", ".join(ROLE_LABEL_3D[r] for r in missing3) + " (Download a starter model -> TRELLIS.2 3D set)")
-    else:
-        ok("3D: every TRELLIS.2 file is there.")
+    named = check_sets_3d()
+    for p in sorted(glob.glob(os.path.join(glob.escape(PATHS.models), "**", "*.part"), recursive=True)):
+        if p not in named:
+            warn(f"unfinished download: {os.path.relpath(p, PATHS.models)} ({human_mb(os.path.getsize(p) / 2**20)} so far): "
+                 "download the same model again to continue it, or Manual Settings -> Free disk space removes it")
     return bad
 
 

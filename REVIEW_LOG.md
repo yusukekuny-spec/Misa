@@ -266,3 +266,11 @@ Proof, all on the merged `misa.py`: `run_tests.py` all 16 files pass; `run_rig.p
 `run_pictures.py` PICTURES CHECK PASS (0.146 -> 0.040, painted 0.31 against 0.12); `validate_graphs.py` bad 0;
 `run_addon.py` ADDON CHECK PASS (longest silence 5.0 s).
 Not verified: anything on a real graphics card, above all a real Pixal3D multi-view result.
+
+## Round 18 (2026-12-26, owner interrupted a download and asked how to check that every file is there; 0.1.9)
+1. *Check every model file* listed only finished files, never `.part` files, and its last line "every TRELLIS.2 file is
+   there" said nothing about Pixal3D multi-view. `check_sets_3d` now names missing, unfinished and damaged files per set.
+2. Menu 1 offered "a folder/.zip of views" but answered a folder with "Not found" (`isfile`); `make_3d` could read it.
+3. Found on the way: menu 5 raised KeyError when Pixal3D was complete without the TRELLIS.2 diffusion model.
+Proof: `test_review011.ModelCheck` (4) and `MenuTakesAFolder`; they fail on the 0.1.8 `misa.py`; full suite passes.
+No engine, API or graph change, so the real-ComfyUI check was not run.

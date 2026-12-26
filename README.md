@@ -11,7 +11,7 @@ Misa is the sister of [Airi](https://github.com/yusukekuny-spec/Airi), [Nana](ht
 and [Aria](https://github.com/yusukekuny-spec/Aria): one file, standard-library Python, a numbered menu, a planner, Tune,
 self-updates with rollback. It started as a copy of Aria 1.1.0, whose ComfyUI engine it shares.
 
-Version **0.1.8.** Target: Linux with an AMD Radeon (ROCm), reference PC RX 7900 XTX 24 GB; NVIDIA and CPU-only
+Version **0.1.9.** Target: Linux with an AMD Radeon (ROCm), reference PC RX 7900 XTX 24 GB; NVIDIA and CPU-only
 second. Godot 4.8 or newer. Windows and macOS are not goals for now.
 
 ## What it does

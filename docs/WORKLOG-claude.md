@@ -72,3 +72,5 @@
   `tests/real/run_pictures.py` (new), `tests/real/validate_graphs.py`, real Blender 5.3.1 + Godot 4.8 on the owner's sana_rill_001.
 - 2026-12-26: review round 17. Pull requests 2, 3, 4 and 6 merged together as 0.1.8. Checks: full suite; rig, pictures, graph and
   add-on checks with the real programs (details: REVIEW_LOG round 17).
+- 2026-12-26: 0.1.9, review round 18. Model check names missing/unfinished files per 3D set, menu 1 takes a folder of views,
+  menu 5 crash fixed. Checks: full suite.
