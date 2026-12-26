@@ -585,7 +585,7 @@ class Flow3D(unittest.TestCase):
 
     def misa(self, *args, timeout=180, env=None):
         e = dict(os.environ, MISA_NO_DEBUG_LOG="1", NO_COLOR="1", **(env or {}))
-        r = subprocess.run([sys.executable, "-I", os.path.join(self.root, "misa.py")] + list(args), capture_output=True,
+        r = subprocess.run(L.cpu_engine_command(self.root) + list(args), capture_output=True,
                            text=True, timeout=timeout, env=e, cwd=self.tmp, stdin=subprocess.DEVNULL)
         return r.returncode, r.stdout + r.stderr
 

@@ -143,3 +143,18 @@ def make_fake_venv(path):
 def set_mode(root, **mode):
     with open(os.path.join(root, "bin", "ComfyUI", "mode.json"), "w") as f:
         json.dump(mode, f)
+
+
+def cpu_engine_command(root):
+    """Run the real entry point with an OS inventory matching our CPU-only FAKE_TORCH."""
+    launcher = """
+import importlib.util, sys
+sys.argv.pop(0)
+spec = importlib.util.spec_from_file_location("misa", sys.argv[0])
+app = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = app
+spec.loader.exec_module(app)
+app.detect_gpus_os = lambda: []
+app.run()
+"""
+    return [sys.executable, "-I", "-c", launcher, os.path.join(root, "misa.py")]

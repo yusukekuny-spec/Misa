@@ -7,6 +7,7 @@ target = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(her
 env = dict(os.environ, MISA_TARGET=target, MISA_NO_DEBUG_LOG="1", NO_COLOR="1")
 only = set(sys.argv[2:])
 bad = 0
+failures = []
 for name in sorted(f for f in os.listdir(here) if f.startswith("test_") and f.endswith(".py") and (not only or f in only)):
     r = subprocess.run([sys.executable, "-I", "-W", "ignore", "-m", "unittest", "discover", "-s", here, "-p", name],
                        capture_output=True, text=True, timeout=1200, env=env)
@@ -15,6 +16,12 @@ for name in sorted(f for f in os.listdir(here) if f.startswith("test_") and f.en
     print(("PASS " if r.returncode == 0 else "FAIL ") + f"{name}: {ran} {last}")
     if r.returncode:
         bad += 1
+        cases = [ln.split()[1] for ln in r.stderr.splitlines()
+                 if ln.startswith(("FAIL: ", "ERROR: ")) and len(ln.split()) > 1]
+        failures.append(name + (": " + ", ".join(dict.fromkeys(cases)) if cases else ""))
         print((r.stdout + r.stderr)[-3000:])
+# Older updaters only show the last 800 characters of output.
+if failures:
+    print("Failed tests (first 700 characters):\n" + "\n".join(failures)[:700])
 print("ALL TESTS PASSED" if not bad else f"{bad} TEST FILE(S) FAILED")
 sys.exit(1 if bad else 0)
