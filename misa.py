@@ -942,22 +942,31 @@ def scan_hardware(quiet=False):
 
 
 def best_torch_device(hw):
-    """(index, count) of the PyTorch device with the most memory; (0, 0) when PyTorch's view is not known yet."""
+    """(index, count) of the preferred PyTorch device; (0, 0) when PyTorch's view is not known yet."""
     dev = [d for d in (hw.get("engine_devices") or {}).get("devices") or []
            if isinstance(d, dict) and d.get("type") not in (None, "cpu")]
     if not dev or any(d.get("type") != "cuda" for d in dev):
         return 0, 0                 # --cuda-device (CUDA/HIP_VISIBLE_DEVICES) only steers CUDA and ROCm devices
-    best = max(range(len(dev)), key=lambda i: (dev[i].get("vram_total") or 0, -i))
+    # ROCm exposes both integrated and discrete GPUs as cuda. Shared RAM can exceed dedicated VRAM.
+    archs = [(d.get("arch") or "").split(":")[0] for d in dev]
+    discrete = [i for i, arch in enumerate(archs) if arch.startswith("gfx") and arch not in AMD_APU_GFX]
+    candidates = discrete if discrete and all(archs) else range(len(dev))
+    best = max(candidates, key=lambda i: (dev[i].get("vram_total") or 0, -i))
     return best, len(dev)
 
 
 def pick_gpu(hw):
-    """The card ComfyUI will use: PyTorch's own view when known (exact free memory), else the largest OS card."""
+    """The card ComfyUI will use: PyTorch device when known, else the largest OS card."""
     dev = (hw.get("engine_devices") or {}).get("devices") or []
     gpus = hw.get("gpus") or []
     best = max(gpus, key=lambda g: g.get("vram_mb") or 0) if gpus else None
     if dev and isinstance(dev[0], dict) and dev[0].get("type") not in (None, "cpu"):
         d = dev[best_torch_device(hw)[0]]
+        arch = (d.get("arch") or "").split(":")[0]
+        if arch.startswith("gfx"):
+            matches = [card for card in gpus if card.get("gfx") == arch]
+            if len(matches) == 1:
+                best = matches[0]
         g = dict(best or {})
         g.update({"name": d.get("name") or g.get("name", "GPU"),
                   "vram_mb": int((d.get("vram_total") or 0) / 2**20) or g.get("vram_mb"),
@@ -1506,8 +1515,8 @@ def compute_plan(settings, hw, mi):
     if n_dev > 1 and not cpu_only:
         # several cards (e.g. a Ryzen iGPU next to a Radeon): ComfyUI would take device 0, which may be the small one
         launch += ["--cuda-device", str(dev_i)]
-        notes.append(f"{n_dev} graphics devices: ComfyUI uses device {dev_i} ({(gpu or {}).get('name')}), the one with "
-                     "the most memory")
+        notes.append(f"{n_dev} graphics devices: ComfyUI uses device {dev_i} ({(gpu or {}).get('name')}), selected by "
+                     "device type and memory")
     vram = (gpu or {}).get("vram_mb") or 0
     if gpu and not vram and not cpu_only:
         # unknown size: a real NVIDIA/AMD card is usually 8 GB+, anything else is most likely integrated/shared
@@ -4028,11 +4037,22 @@ def compute_plan3d(settings, hw, plan):
     free = plan.get("free_mb") or 0
     cpu = plan.get("vram_mode") == "cpu"
     notes = []
+    # Cap automatic 3D detail at the OS snapshot. The desktop reserve already covers some usage.
+    # Cached torch free memory may be from another session. APU carve-outs exclude shared RAM.
+    gpu = pick_gpu(hw) or {}
+    available = gpu.get("free_mb")
+    cards = [g for g in (hw.get("gpus") or []) if g.get("vendor") == "amd"]
+    capped = (not cpu and gpu.get("vendor") == "amd" and not gpu.get("unified") and len(cards) == 1
+            and isinstance(available, int) and 0 <= available < free
+            and (settings.get("res3d") == "auto" or settings.get("texture_size_3d") == "auto"))
+    if capped:
+        free = available
+        notes.append(f"automatic 3D detail uses the AMD memory reading at detection ({free} MiB free)")
     res = settings.get("res3d")
     if res == "auto":
         # 1536 is the resolution ComfyUI's own template uses (the most detail); it needs a 24 GB-class card. 1024 is
         # the middle, small cards and the CPU start at 512. Running out of memory steps down once and is remembered.
-        res = 512 if cpu or (free and free < 14000) else (1536 if free >= 20000 else 1024)
+        res = 512 if cpu or ((capped or free) and free < 14000) else (1536 if free >= 20000 else 1024)
         if res == 512 and not cpu:
             notes.append(f"3D resolution 512 (the card has {human_mb(free)} free; 1024 wants about 14 GB)")
         elif not free and not cpu:            # unknown free memory is not plenty: the middle, never 1536
@@ -5611,8 +5631,22 @@ def see(view, path, P, N, rig):
     with np.errstate(invalid="ignore"):
         behind = near - front > 0.06 * size
     return {"view": view, "pic": pic, "small": small, "k": k, "px": px, "py": py, "cell": cell, "seen": seen, "cos": cos,
-            "inner": inner, "behind": behind,
+            "inner": inner, "behind": behind, "jump": jump,
             "solid": shrink(m, 2).astype(np.float32), "hw": (h, w), "iou": iou}
+
+
+def clear_projection(jump, move):
+    """Reject alignment paths crossing a depth break, including thin strands between endpoints."""
+    h, w = jump.shape
+    yy, xx = np.ogrid[:h, :w]
+    clear = ~jump
+    steps = int(np.ceil(np.abs(move).max()))
+    for i in range(1, steps + 1):
+        dx, dy = np.rint(move * (i / steps)).astype(np.int32).transpose(2, 0, 1)
+        x, y = xx + dx, yy + dy
+        clear &= (x >= 0) & (x < w) & (y >= 0) & (y < h)
+        clear &= ~jump[y.clip(0, h - 1), x.clip(0, w - 1)]
+    return clear
 
 
 def as_seen(v, colours):
@@ -5746,6 +5780,10 @@ def do_pictures(obj):
             continue
         a, on = as_seen(v, col)
         h, wd = v["hw"]
+        rows = np.nonzero(on & v["inner"])[0]
+        if not rows.size or np.ptp(rows) == 0:
+            out["views"][v["view"]]["skipped"] = "no usable interior for alignment"
+            continue
         tall = float(np.ptp(np.nonzero(v["inner"])[0]))
         move = line_up(a, v["small"], on & v["inner"], 0.02 * tall)
         at = v["px"] / v["k"] - 0.5, v["py"] / v["k"] - 0.5
@@ -5759,7 +5797,9 @@ def do_pictures(obj):
         agree = float((np.abs(box_blur(a, 3) - box_blur(there, 3)).max(2)[sure] < 0.16).mean())
         far = float(np.percentile(np.abs(move[v["inner"]]).max(1), 95)) / tall
         out["views"][v["view"]].update(agrees=round(agree, 3), moved=round(far, 4))
-        v.update(at=at, x=x, y=y, lines_up=agree > 0.87 and far < 0.019,
+        clear = clear_projection(v["jump"], move)
+        out["views"][v["view"]]["blocked_by_depth_or_frame"] = int((sure & ~clear).sum())
+        v.update(clear=clear, at=at, x=x, y=y, lines_up=agree > 0.87 and far < 0.019,
                  good=box_blur(shrink(on & v["inner"] & ~(v["behind"] & odd), 1).astype(np.float32), 3))
         # how the surface around a texel faces the camera: a crease beside the nose belongs to the face, not to a side view
         turn, _on = as_seen(v, np.repeat(v["cos"][:, None], 3, 1).astype(np.float32))
@@ -5774,6 +5814,8 @@ def do_pictures(obj):
         g = bilinear(v["good"][..., None], *at)[:, 0]
         g = g * bilinear(v["solid"][..., None], x / v["k"] - 0.5, y / v["k"] - 0.5)[:, 0]
         g = np.clip((g - 0.2) / 0.6, 0, 1) * v["seen"] * np.clip((np.maximum(v["cos"], v["facing"]) - 0.2) / 0.3, 0, 1)
+        # Apply after feathering so adjacent colours cannot reopen a blocked path.
+        g *= v["clear"].ravel()[v["cell"]]
         wt = g * np.maximum(np.maximum(v["cos"], v["facing"]), 0) ** 4
         s = wt > 0
         num[s] += bilinear(v["pic"], x[s], y[s]) * wt[s, None]
