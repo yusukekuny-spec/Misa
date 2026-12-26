@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.1.13"
+MISA_VERSION = "0.1.14"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -6102,12 +6102,12 @@ def do_import():
 
 
 # ---- quad mesh --------------------------------------------------------------------------------------------------
-def solid_copy(src, height):
-    """A closed, single-surface copy: what the quad remesher, the voxel grid and the skinning all need."""
-    ob = bpy.data.objects.new("solid", src.data.copy())
+def welded_copy(src, height, name):
+    """The model without its UV seams and small holes: a voxel copy of it must not leak."""
+    ob = bpy.data.objects.new(name, src.data.copy())
     bpy.context.scene.collection.objects.link(ob)
     ob.data.materials.clear()
-    bm = bmesh.new()                              # weld the UV seams and close small holes: the solid must not leak
+    bm = bmesh.new()
     bm.from_mesh(ob.data)
     bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=height * 1e-5)
     rep["open_edges"] = sum(1 for e in bm.edges if e.is_boundary)
@@ -6116,6 +6116,12 @@ def solid_copy(src, height):
     bmesh.ops.triangulate(bm, faces=[f for f in bm.faces if len(f.verts) > 4])
     bm.to_mesh(ob.data)
     bm.free()
+    return ob
+
+
+def solid_copy(src, height):
+    """A closed, single-surface copy: what the quad remesher, the voxel grid and the skinning all need."""
+    ob = welded_copy(src, height, "solid")
     select_only(ob)
     ob.data.remesh_voxel_size = height / 300
     bpy.ops.object.voxel_remesh()
@@ -6128,7 +6134,14 @@ def quad_worker():
     """One attempt at the quad mesh, in its own Blender (see make_quads): npz in, npz out."""
     d = np.load(job["solid"])
     me = bpy.data.meshes.new("q")
-    me.from_pydata((d["v"] * 100).tolist(), [], d["f"].tolist())    # QuadriFlow calls edges under 0.1 mm "not manifold"
+    v, e = d["v"] * 100, np.unique(np.sort(half_edges(d["f"])[0], axis=1), axis=0)    # it calls edges under 0.1 mm "not manifold"
+    rng = np.random.default_rng(0)
+    for _i in range(10):                                 # a needle of a triangle gives edges without length: move them apart
+        short = np.unique(e[np.linalg.norm(v[e[:, 0]] - v[e[:, 1]], axis=1) < 5e-4])
+        if not len(short):
+            break
+        v[short] += rng.uniform(-2e-3, 2e-3, (len(short), 3))
+    me.from_pydata(v.tolist(), [], d["f"].tolist())
     ob = bpy.data.objects.new("q", me)
     bpy.context.scene.collection.objects.link(ob)
     select_only(ob)
@@ -6233,8 +6246,8 @@ def hand_points(P, e, vox, side, J, marks):
             return has
 
 
-def grow_hands(P, e, body, J, marks, by=1.7):
-    """The same points with bigger hands. All quads of a mesh are one size, about 1 cm: too coarse for fingers, and on
+def grow_parts(P, e, body, J, marks, by=2.3, head=1.5):
+    """The same points with bigger hands and a bigger head. All quads of a mesh are one size, about 1 cm: too coarse for fingers, and on
     a wide robe coarser still. So the remesher gets a model with big hands, and to_real takes its result back."""
     out = P.copy()
     vox = None
@@ -6247,22 +6260,118 @@ def grow_hands(P, e, body, J, marks, by=1.7):
         d = P - J[side + "Hand"]
         far = d @ (axis / np.linalg.norm(axis))
         out += d * ((by - 1) * ramp(far / (0.035 * marks["nz"])) * hand_points(P, e, vox, side, J, marks))[:, None]
+    # the head too, for the face and the hair: from just under the neck joint every level grows and moves up by an amount
+    # that depends on its height alone, so nothing can run into anything else
+    neck, nz = J["Neck"], marks["nz"]
+    low = neck[2] - 0.07 * nz
+    up = out[:, 2] > low
+    if up.any():
+        z = np.linspace(low, out[:, 2].max(), 2000)
+        size = 1 + (head - 1) * ramp((z - low) / (0.07 * nz))
+        rise = low + np.concatenate([[0], np.cumsum((size[1:] + size[:-1]) / 2 * np.diff(z))])
+        out[up, :2] = neck[:2] + (out[up, :2] - neck[:2]) * np.interp(out[up, 2], z, size)[:, None]
+        out[up, 2] = np.interp(out[up, 2], z, rise)
     return out
+
+
+def no_needles(bm, height):
+    """Faces without an area have no direction and no inside: nothing can be measured on them."""
+    bmesh.ops.triangulate(bm, faces=[f for f in bm.faces if len(f.verts) > 3])
+    bmesh.ops.dissolve_degenerate(bm, edges=bm.edges[:], dist=height * 1e-4)
+    bmesh.ops.triangulate(bm, faces=[f for f in bm.faces if len(f.verts) > 3])
+
+
+def close_up(me, height):
+    """The remesher needs a surface without open or shared edges. Where the model has one, the faces around it are made
+    new. False when that does not help."""
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    try:
+        bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=height * 1e-4)
+        for _i in range(6):
+            no_needles(bm, height)
+            bad = {v for v in bm.verts if not v.is_manifold} | {v for e in bm.edges if not e.is_manifold for v in e.verts}
+            if not bad:
+                bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+                bm.to_mesh(me)
+                me.update()
+                return True
+            bmesh.ops.delete(bm, geom=list({f for v in bad for f in v.link_faces}), context="FACES")
+            bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_faces], context="VERTS")
+            bmesh.ops.holes_fill(bm, edges=[e for e in bm.edges if e.is_boundary], sides=0)
+        return False
+    finally:
+        bm.free()
+
+
+def big_copy(src, height, body, J, marks):
+    """What the remesher gets: the model's own surface with big hands and a big head. (The solid copy is made of voxels,
+    which glue fingers together and make holes in a cape.) (points, where they are on the real model, quads), or None
+    when the surface is not closed or an arm could not be cut free from it."""
+    ob = welded_copy(src, height, "big")
+    try:
+        bm = bmesh.new()
+        bm.from_mesh(ob.data)
+        no_needles(bm, height)
+        bm.to_mesh(ob.data)
+        bm.free()
+        real, e = verts_np(ob.data), edges_np(ob.data)
+        tris = np.array([tuple(p.vertices) for p in ob.data.polygons])
+        big = grow_parts(real, e, body, J, marks)
+        ob.data.vertices.foreach_set("co", big.astype(np.float32).ravel())
+        ob.data.update()
+        kd = kd_of(real) if marks["cuts"] else None
+        for (_n, pts, _out), quads in zip(body.sheets, body.sheet_quads):
+            at = [kd.find(Vector(p))[1] for p in pts]
+            cut_solid(ob, pts + big[at] - real[at], quads, CUT_GAP * height)
+        if not close_up(ob.data, height):
+            return None
+        select_only(ob)
+        m = ob.modifiers.new("quads", "SUBSURF")         # each triangle becomes three quads, the shape stays
+        m.subdivision_type, m.levels = "SIMPLE", 1
+        bpy.ops.object.modifier_apply(modifier=m.name)
+        f = np.array([tuple(p.vertices) for p in ob.data.polygons])
+        v = verts_np(ob.data)
+
+        def area(p):
+            return np.linalg.norm(np.cross(p[tris[:, 1]] - p[tris[:, 0]], p[tris[:, 2]] - p[tris[:, 0]]), axis=1)
+        tris = tris[np.minimum(area(big), area(real)) > 1e-9 * height ** 2]        # the way back needs faces with an area
+        tree = BVHTree.FromPolygons([Vector(p) for p in big], tris.tolist())
+        size = np.sqrt(np.maximum(area(big), 1e-14) / np.maximum(area(real), 1e-14))
+        back = np.empty_like(v)
+        for i, p in enumerate(v):
+            hit = tree.find_nearest(Vector(p))
+            t = tris[hit[2]]
+            at = barycentric_transform(hit[0], *(Vector(big[k]) for k in t), *(Vector(real[k]) for k in t))
+            back[i] = np.array(at) + (p - np.array(hit[0])) / size[hit[2]]
+        return v, back, f
+    finally:
+        bpy.data.objects.remove(ob, do_unlink=True)
 
 
 def to_real(me, grown, real, quads):
     """Points of a quad mesh made on the model with big hands, taken back to the real one (through the solid's faces)."""
     tris = np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])
+    area = np.linalg.norm(np.cross(grown[tris[:, 1]] - grown[tris[:, 0]], grown[tris[:, 2]] - grown[tris[:, 0]]), axis=1)
+    tris = tris[area > 1e-5 * np.median(area)]
     tree = BVHTree.FromPolygons([Vector(p) for p in grown], tris.tolist())
 
     def back(hit):
         a, b, c = tris[hit[2]]
         return np.array(barycentric_transform(hit[0], *(Vector(grown[k]) for k in (a, b, c)), *(Vector(real[k]) for k in (a, b, c))))
-    out = np.array([back(tree.find_nearest(v.co)) for v in me.vertices])
+
+    def here(v):
+        """The nearest place on the same side: from the outside of a cape, its inside can be nearer."""
+        hit = tree.find_nearest(v.co)
+        if hit[1].dot(v.normal) > 0:
+            return hit
+        near = [h for h in tree.find_nearest_range(v.co, reach / 2) if h[1].dot(v.normal) > 0.2]
+        return min(near, key=lambda h: h[3]) if near else hit
+    reach = float(np.ptp(real[:, 2])) * 0.03
+    out = np.array([back(here(v)) for v in me.vertices])
     # a big hand can dip into the thigh or the robe beside it, and a point there lands on the wrong one: its edges are
     # far too long. Of all places nearby, it belongs to the one next to its neighbours.
     e = edges_np(me)
-    reach = float(np.ptp(real[:, 2])) * 0.03
     for _i in range(4):
         long = np.linalg.norm(out[e[:, 0]] - out[e[:, 1]], axis=1)
         off = e[long > 4 * np.median(long)]
@@ -6282,24 +6391,365 @@ def to_real(me, grown, real, quads):
     return out
 
 
-def make_quads(solid, src, height, tris, body, J, marks):
+def mesh_distance(n, e, w, start, reach):
+    """Distance along the mesh from the points in start (as far as reach); inf beyond."""
+    d = np.full(n, np.inf)
+    d[start] = 0
+    while True:
+        a, b = d[e[:, 0]] + w, d[e[:, 1]] + w
+        new = d.copy()
+        np.minimum.at(new, e[:, 1], np.where(a <= reach, a, np.inf))
+        np.minimum.at(new, e[:, 0], np.where(b <= reach, b, np.inf))
+        if (new == d).all():
+            return d
+        d = new
+
+
+def half_edges(f):
+    """Every face's edges in its own direction, (n, 2), and the face of each."""
+    a = np.concatenate([np.stack([f[:, i], f[:, (i + 1) % 4]], 1) for i in range(4)])
+    face = np.tile(np.arange(len(f)), 4)
+    # a triangle is (a, b, c, -1): its third edge goes back to a
+    third = a[2 * len(f):3 * len(f)]
+    third[:, 1] = np.where(third[:, 1] < 0, f[:, 0], third[:, 1])
+    ok = (a >= 0).all(1)
+    return a[ok], face[ok]
+
+
+def open_edges(f):
+    he = half_edges(f)[0]
+    n = int(he.max(initial=0)) + 1
+    return {(int(a), int(b)) for a, b in he[~np.isin(he[:, 0] * n + he[:, 1], he[:, 1] * n + he[:, 0])]}
+
+
+def rims(f, but=()):
+    """The open borders of a piece of mesh as loops of points, in the direction of its faces. None if one crosses
+    itself. but: open edges it had before."""
+    nxt = {}
+    for a, b in open_edges(f):
+        if (a, b) not in but:
+            if a in nxt:
+                return None
+            nxt[a] = b
+    loops = []
+    while nxt:
+        a, b = nxt.popitem()
+        loop = [a]
+        while b != a:
+            loop.append(b)
+            if b not in nxt:
+                return None
+            b = nxt.pop(b)
+        loops.append(loop)
+    return loops
+
+
+def zip_rims(v, a, b):
+    """Faces between two borders that run side by side in the same direction: quads where both step on, else triangles."""
+    A, B = v[a], v[b]
+    k = np.linalg.norm(B - A[0], axis=1).argmin()
+    b, B = b[k:] + b[:k], np.roll(B, -k, axis=0)
+    a, b, A, B = a + a[:1], b + b[:1], np.vstack([A, A[:1]]), np.vstack([B, B[:1]])
+    # the cheapest way through, by the length of the cross edges
+    n, m = len(a), len(b)
+    D = np.linalg.norm(A[:, None] - B[None], axis=2)
+    cost, way = np.full((n, m), np.inf), np.zeros((n, m), dtype=np.int8)
+    cost[0, 0] = 0
+    for i in range(n):
+        for j in range(m):
+            if i + j:
+                c = (cost[i - 1, j - 1] + 0.8 * D[i, j] if i and j else np.inf, cost[i - 1, j] + D[i, j] if i else np.inf,
+                     cost[i, j - 1] + D[i, j] if j else np.inf)
+                way[i, j] = w = int(np.argmin(c))
+                cost[i, j] = c[w]
+    out, i, j = [], n - 1, m - 1
+    while i or j:
+        w = way[i, j]
+        if w == 0:
+            out.append((a[i], a[i - 1], b[j - 1], b[j]))
+            i, j = i - 1, j - 1
+        elif w == 1:
+            out.append((a[i], a[i - 1], b[j], -1))
+            i -= 1
+        else:
+            out.append((b[j - 1], b[j], a[i], -1))
+            j -= 1
+    return out
+
+
+def pieces(f, n):
+    """A number per face: faces that hang together share it."""
+    lab = np.arange(n)
+    he, _face = half_edges(f)
+    while True:
+        new = lab.copy()
+        np.minimum.at(new, he[:, 0], lab[he[:, 1]])
+        np.minimum.at(new, he[:, 1], lab[he[:, 0]])
+        new = new[new]
+        if (new == lab).all():
+            return lab[f[:, 0]]
+        lab = new
+
+
+def gap(tree, p, n, allowed):
+    """How far the mesh is from a point, and the face there. Only its side with the same direction counts: when one side
+    of a cape falls onto the other, it is lost even though the other is close."""
+    hit = tree.find_nearest(Vector(p))
+    if hit[3] is None or hit[3] > allowed or hit[1].dot(n) > -0.3:
+        return (hit[3] or 0.0), hit[2]
+    near = [h for h in tree.find_nearest_range(Vector(p), 2 * allowed) if h[1].dot(n) > -0.3]
+    if not near:
+        return 2 * allowed, hit[2]
+    hit = min(near, key=lambda h: h[3])
+    return hit[3], hit[2]
+
+
+def gaps(tree, P, N, allowed):
+    return np.array([gap(tree, p, Vector(n), float(a))[0] for p, n, a in zip(P, N, allowed)])
+
+
+def tree_of(v, f):
+    return BVHTree.FromPolygons([Vector(p) for p in v], [tuple(int(i) for i in q if i >= 0) for q in f])
+
+
+def point_normals(v, f):
+    c = np.where(f[:, 3] < 0, f[:, 0], f[:, 3])
+    fn = np.cross(v[f[:, 2]] - v[f[:, 0]], v[c] - v[f[:, 1]])
+    n = np.zeros_like(v)
+    for i in range(4):
+        np.add.at(n, np.where(f[:, i] < 0, f[:, 0], f[:, i]), fn)
+    return n / (np.linalg.norm(n, axis=1, keepdims=True) + 1e-12)
+
+
+def middles(v, f):
+    return np.where(f[:, 3:] < 0, v[f[:, :3]].mean(1), v[f].mean(1))
+
+
+class Solid:
+    """The solid copy as the remesher gets it, and how far a quad mesh is from it. tol: how far each point may be off."""
+
+    def __init__(self, v, f, tol):
+        self.v, self.f, self.tol, self.tree = v, f, tol, tree_of(v, f)
+        self.height = float(np.ptp(v[:, 2]))
+        n = np.cross(v[f[:, 2]] - v[f[:, 0]], v[f[:, 3]] - v[f[:, 1]])
+        self.normal = n / (np.linalg.norm(n, axis=1, keepdims=True) + 1e-12)
+        self.n = point_normals(v, f)
+        self.e = np.unique(np.sort(half_edges(f)[0], axis=1), axis=0)
+        self.w = np.linalg.norm(v[self.e[:, 0]] - v[self.e[:, 1]], axis=1)
+        lab = np.zeros(len(v), dtype=np.int64)
+        for i in range(4):
+            lab[f[:, i]] = pieces(f, len(v))
+        self.shown = np.where(np.bincount(lab, minlength=len(v))[lab] < 60, 0, -1)       # specks beside the model
+
+    def forgive(self, off):
+        """Nothing is lost where nobody can see it: in a pocket under the hair, or on a speck."""
+        for i in np.where((off > 0.7) & (self.shown < 0))[0]:
+            self.shown[i] = in_sight(self.tree, self.v[i], self.height * 3e-4)
+        off[self.shown == 0] = 0
+
+    def distance(self, start, reach):
+        lo, hi = self.v[start].min(0) - reach, self.v[start].max(0) + reach
+        near = ((self.v >= lo) & (self.v <= hi)).all(1)[self.e].all(1)
+        return mesh_distance(len(self.v), self.e[near], self.w[near], start, reach)
+
+    def face_at(self, p, n):
+        """The face a point of a quad mesh stands for: near, and on the same side of a thin part."""
+        hit = self.tree.find_nearest(Vector(p))
+        if self.normal[hit[2]] @ n < 0.2:
+            near = [h for h in self.tree.find_nearest_range(Vector(p), 0.007 * self.height) if self.normal[h[2]] @ n > 0.2]
+            hit = min(near, key=lambda h: h[3]) if near else hit
+        return hit[2]
+
+    def webs(self, v, f):
+        """What the remesher made up, such as a web between two fingers: (face of the solid copy, how far off)."""
+        out = []
+        c = np.where(f[:, 3] < 0, f[:, 0], f[:, 3])
+        normal = np.cross(v[f[:, 2]] - v[f[:, 0]], v[c] - v[f[:, 1]])
+        normal /= np.linalg.norm(normal, axis=1, keepdims=True) + 1e-12
+        for p, n in zip(middles(v, f), normal):
+            allowed = float(self.tol[self.f[self.tree.find_nearest(Vector(p))[2]]].min())
+            d, face = gap(self.tree, p, Vector(n), allowed)
+            if d > allowed:
+                out.append((face, d))
+        return out
+
+    def off(self, v, f):
+        """For each point, how far the quad mesh is from it, as a share of what is allowed."""
+        off = gaps(tree_of(v, f), self.v, self.n, self.tol) / self.tol
+        for face, d in self.webs(v, f):
+            q = self.f[face]
+            off[q] = np.maximum(off[q], d / self.tol[q])
+        self.forgive(off)
+        return off
+
+
+def mend_quads(v, f, solid, off, others, height):
+    """Put back what the remesher lost. It has one size of quad for everything, so what is thinner (the tips of hair, a
+    collar, a finger) collapses, often in every attempt. There the faces of another attempt take the place of the lost
+    ones, or if they all lost it those of the solid copy; a narrow strip of faces joins the two.
+    off, others: solid.off() of this mesh; and the other attempts as (points, faces, off)."""
+    quad = float(np.median(np.linalg.norm(v[f[:, 0]] - v[f[:, 1]], axis=1)))
+    cache = {}
+
+    def reached(v, f, d, box, key):
+        """d, known on the solid copy, for the points of a quad mesh inside the box; inf for the others."""
+        at, n = cache.setdefault(key, (np.full(len(v), -1), point_normals(v, f)))
+        near = np.where(((v > box[0]) & (v < box[1])).all(1))[0]
+        for i in near[at[near] < 0]:
+            at[i] = solid.face_at(v[i], n[i])
+        out = np.full(len(v) + 1, np.inf)
+        out[near] = d[solid.f[at[near]]].mean(1)
+        return out
+
+    def holes(f, key):
+        if (key, "holes") not in cache:
+            cache[key, "holes"] = open_edges(f)
+        return cache[key, "holes"]
+
+    def tidy(take, f, d, r):
+        """A bay or an island of a few faces at the border only makes trouble."""
+        rest = np.where(~take & (d[f] < r + 2 * quad).all(1))[0]
+        if len(rest):
+            whole = np.where(~take & (d[f] < np.inf).any(1))[0]
+            lab = pieces(f[whole], len(d))
+            inside = (d[f[whole]] < r + 2 * quad).all(1)
+            for one in np.unique(lab[inside]):
+                if inside[lab == one].all():
+                    take[whole[lab == one]] = True
+        return take
+
+    def patch(other, core, r):
+        """The mesh with the faces of another one within r of the points in core, or None if they do not fit in."""
+        d = solid.distance(core, r + 6 * quad)
+        spots = solid.v[d < r + 4 * quad]
+        box = spots.min(0) - 2 * quad, spots.max(0) + 2 * quad
+        if other is None:
+            nv, nf, nd = solid.v, solid.f, np.append(d, np.inf)
+        else:
+            nv, nf = others[other][:2]
+            nd = reached(nv, nf, d, box, other)
+        take = tidy((nd[nf] < r).all(1), nf, nd, r)
+        if not take.any():
+            return None
+        new = nf[take]
+        dq = reached(v, f, d, box, "this")
+        gone = tidy((dq[f] < r + 0.6 * quad).any(1), f, dq, r)
+        ends = rims(new, holes(nf, other) if other is not None else ())
+        if not ends and (ends is None or gone.any() or other is not None):
+            return None
+        keep = f[~gone]
+        ra = rims(keep, holes(f, "this"))
+        if ra is None or len(ra) != len(ends):
+            return None
+        used = np.unique(new[new >= 0])
+        at = np.full(len(nv) + 1, -1)
+        at[used] = np.arange(len(used)) + len(v)
+        allv = np.vstack([v, nv[used]])
+        strips, open_ = [], [[int(at[i]) for i in loop][::-1] for loop in ends]
+        for a in ra:
+            gap = [np.linalg.norm(allv[a][:, None] - allv[b][None], axis=2) for b in open_]
+            far = [max(g.min(0).max(), g.min(1).max()) for g in gap]
+            k = int(np.argmin(far))
+            if far[k] > 4 * quad:
+                return None
+            strips += zip_rims(allv, a, open_.pop(k))
+        out = np.vstack([keep, at[new]] + ([np.array(strips)] if strips else []))
+        used, back = np.unique(out, return_inverse=True)
+        back = back.reshape(out.shape)
+        if used[0] == -1:
+            used, back = used[1:], back - 1
+        return allv[used], back
+
+    def better(got, near, box):
+        mid = middles(*got)
+        lo, hi = solid.v[box].min(0), solid.v[box].max(0)
+        tree = tree_of(got[0], got[1][((mid > lo - 3 * quad) & (mid < hi + 3 * quad)).all(1)])
+        if (gaps(tree, solid.v[near], solid.n[near], solid.tol[near]) > solid.tol[near]).sum() > 0.1 * (off[near] > 1).sum():
+            return None
+        new = off.copy()
+        new[box] = gaps(tree, solid.v[box], solid.n[box], solid.tol[box]) / solid.tol[box]
+        for face, d in solid.webs(got[0], got[1][((mid > lo) & (mid < hi)).all(1)]):
+            q = solid.f[face]
+            new[q] = np.maximum(new[q], d / solid.tol[q])
+        solid.forgive(new)
+        # judged by this place alone: other lost places in the box have their own turn, or had it
+        gain = (off[box] > 1).sum() - (new[box] > 1).sum()
+        return new if gain >= max(1, 0.5 * (off[near] > 1).sum()) else None
+
+    off = off.copy()
+    todo, mended, left = off.copy(), 0, []
+    for _round in range(80):
+        if todo.max() <= 1:
+            break
+        seed = int(todo.argmax())
+        lost = np.where(todo > 0.7)[0]
+        near = lost[solid.distance([seed], 0.035 * height)[lost] < np.inf]
+        box = np.where((abs(solid.v - solid.v[seed]) < 0.1 * height).all(1))[0]
+        good = sorted((k for k in range(len(others)) if others[k][2][near].max() <= 1), key=lambda k: others[k][2][near].mean())
+        for other, r in [(k, r) for k in good[:3] for r in (1.5, 3, 5)] + [(None, r) for r in (1.5, 2.2, 3, 1, 4, 5.5, 7)]:
+            got = patch(other, near, r * quad)
+            new = better(got, near, box) if got else None
+            if new is not None:
+                (v, f), off = got, new
+                cache.pop("this", None)
+                cache.pop(("this", "holes"), None)
+                todo[box] = np.minimum(todo[box], off[box])        # places given up stay given up
+                mended += 1
+                break
+        else:
+            left.append([*solid.v[seed].round(3).tolist(), round(float(todo[seed]), 1)])
+        todo[near] = 0
+    return v, f, off, mended, left
+
+
+SPHERE = [Vector((math.cos(a) * math.sqrt(1 - z * z), math.sin(a) * math.sqrt(1 - z * z), z))        # 64 even directions
+          for a, z in ((math.pi * (1 + 5 ** 0.5) * (k + 0.5), 1 - (2 * k + 1) / 64) for k in range(64))]
+
+
+def in_sight(tree, p, reach):
+    """Can a point be seen from anywhere outside, but for a slit?"""
+    return sum(tree.ray_cast(Vector(p) + d * reach, d)[0] is None for d in SPHERE) >= 0.05 * len(SPHERE)
+
+
+def make_quads(solid, src, height, tris, body, J, marks, own=True):
     """QuadriFlow makes a good mesh most of the time, but now and then it pinches a finger or an arm shut. So several
-    attempts run side by side, each is measured against the model, and the best one is kept (or none)."""
+    attempts run side by side, each is measured against the solid copy, the best one is mended and kept if it is close
+    to the model (or none). They work on the model's own surface (own), or on the solid copy where that is refused."""
     tmp = tempfile.mkdtemp(prefix="quads-", dir=os.path.dirname(job["report"]))
     runs = []
     try:
         f = np.array([tuple(p.vertices) if len(p.vertices) == 4 else tuple(p.vertices) + (-1,) for p in solid.data.polygons])
         if (f < 0).any():
             raise RuntimeError("the solid copy is not all quads")
-        real = verts_np(solid.data)
-        grown = grow_hands(real, edges_np(solid.data), body, J, marks)
+        real, e = verts_np(solid.data), edges_np(solid.data)
+        big = big_copy(src, height, body, J, marks) if own else None
+        rep["big_copy"] = big is not None
+        if big:
+            grown, real, f = big
+            e = np.unique(np.sort(half_edges(f)[0], axis=1), axis=0)
+        else:
+            grown = grow_parts(real, e, body, J, marks, by=1.7)
         np.savez(os.path.join(tmp, "solid.npz"), v=grown, f=f)
+        # what may be off: 0.7 % of the height, and less where the model is made bigger, so that no two fingers become one
+        size = np.bincount(e.ravel(), np.repeat(np.linalg.norm(grown[e[:, 0]] - grown[e[:, 1]], axis=1), 2), len(real))
+        size /= np.bincount(e.ravel(), np.repeat(np.linalg.norm(real[e[:, 0]] - real[e[:, 1]], axis=1), 2), len(real)) + 1e-12
+        whole = Solid(grown, f, 0.007 * height / np.clip(size, 1, 4) ** 0.6)
         faces = max(500, tris // 2)
         n = int(job.get("quad_tries", 6))
-        waiting = [{"seed": i, "faces": int(faces * (1.0, 1.0, 1.1, 0.9, 1.0, 1.05)[i % 6])} for i in range(n)]
+        waiting = [{"seed": i, "faces": int(faces * (0.95, 0.95, 1.0, 0.9, 0.97, 0.93)[i % 6])} for i in range(n)]
         workers = max(1, min(6, os.cpu_count() or 1, int(free_gb() / 1.5)))    # an attempt takes about 1.2 GB
         samples = [Vector(p) for p in verts_np(src.data)[::max(1, len(src.data.vertices) // 15000)]]
-        best = None
+        facing = [v.normal.copy() for v in list(src.data.vertices)[::max(1, len(src.data.vertices) // 15000)]]
+        around = bvh_of(src.data)
+
+        def score(v, f):
+            """What the model has and the quads do not: (points, the worst)."""
+            tree = tree_of(v, f)
+            off = np.array([gap(tree, p, n, 0.007 * height)[0] for p, n in zip(samples, facing)]) / height
+            for i in np.where(off > 0.007)[0]:
+                if not in_sight(around, samples[i], height * 3e-4):          # a pocket that the solid copy closed
+                    off[i] = 0
+            return int((off > 0.007).sum()), float(off.max())
         running, t_end = [], time.time() + float(job.get("quad_timeout", 600))
         while (waiting or running) and time.time() < t_end:
             while waiting and len(running) < workers:
@@ -6322,51 +6772,69 @@ def make_quads(solid, src, height, tris, body, J, marks):
                 pts = mend_points(d["v"], d["f"])
                 if pts is None:
                     continue
-                me = quad_mesh("try", pts, d["f"])
-                w["v"], w["f"] = to_real(me, grown, real, f), d["f"]
-                me.vertices.foreach_set("co", w["v"].ravel())
-                me.update()
-                tree = bvh_of(me)
-                off = np.array([tree.find_nearest(p)[3] for p in samples]) / height
-                me_n = len(me.polygons)
-                bpy.data.meshes.remove(me)
-                w["score"] = (int((off > 0.007).sum()), float(off.max()))
-                if me_n >= 200 and (best is None or w["score"] < best["score"]):
-                    best = w
-            if best and best["score"][1] < 0.007:
+                w["v"], w["f"] = pts, d["f"].astype(np.int64)
+                w["off"] = whole.off(w["v"], w["f"])
+                w["score"] = (int((w["off"] > 1).sum()), float(w["off"].max()))
+            if any(w["score"][0] == 0 for w in runs if "score" in w):
                 break                                    # nothing lost anywhere: no need for the other attempts
-        if not best:
+        ranked = sorted((w for w in runs if "score" in w and len(w["f"]) >= 200), key=lambda w: w["score"])
+        if not ranked and big:
+            return make_quads(solid, src, height, tris, body, J, marks, own=False)
+        if not ranked:
             raise RuntimeError("the quad remesher gave no mesh")
-        rep["quad_tries"] = {str(w["seed"]): [w["score"][0], round(w["score"][1] * height * 1000, 1)] for w in runs if "score" in w}
-        lost, worst = best["score"]
+        rep["quad_tries"] = {str(w["seed"]): [w["score"][0], round(w["score"][1], 1)] for w in runs if "score" in w}
+        for i, w in enumerate(ranked[:2]):
+            if w["score"][0] and (not i or (ranked[0]["off"] > 1).sum() > 0.002 * len(real)):
+                others = [(o["v"], o["f"], o["off"]) for o in ranked if o is not w and o["score"][0] < 0.1 * len(real)]
+                w["v"], w["f"], w["off"], w["mended"], w["left"] = mend_quads(w["v"], w["f"], whole, w["off"], others, height)
+        best = min(ranked[:2], key=lambda w: int((w["off"] > 1).sum()))
+        me = quad_mesh("try", best["v"], best["f"])
+        best["v"] = to_real(me, grown, real, f)
+        bpy.data.meshes.remove(me)
+        lost, worst = score(best["v"], best["f"])
         if lost > 0.004 * len(samples) or worst > 0.035:
             raise RuntimeError(f"the best of {len(rep['quad_tries'])} quad meshes loses parts (up to {worst * height * 1000:.0f} mm off)")
-        me = quad_mesh(job["name"], best["v"], best["f"])
     finally:
         for w in runs:
             if w["proc"].poll() is None:
                 w["proc"].kill()
                 w["proc"].wait()
         shutil.rmtree(tmp, ignore_errors=True)
-    ob = bpy.data.objects.new(job["name"], me)
+    ob, inner = fit_quads(best["v"], best["f"], src, height, marks["cuts"])
+    quads = sum(1 for p in ob.data.polygons if len(p.vertices) == 4)
+    rep["quads"] = {"faces": len(ob.data.polygons), "quad_share": round(quads / len(ob.data.polygons), 4),
+                    "triangles": tri_count(ob.data), "worst_mm": round(worst * height * 1000, 1), "spots": lost,
+                    "mended": best.get("mended", 0), "not_mended": best.get("left", [])}
+    return ob, inner
+
+
+def fit_quads(v, f, src, height, cuts):
+    """The quad mesh, laid back onto the model's own surface. Also: which points lie on a cut (see free_arms), where the
+    model has no surface to go back to."""
+    ob = bpy.data.objects.new(job["name"], quad_mesh(job["name"], v, f))
     bpy.context.scene.collection.objects.link(ob)
     select_only(ob)
     # back onto the original surface, without the solid copy's small rounding
-    m = ob.modifiers.new("fit", "SHRINKWRAP")
-    m.target, m.wrap_method = src, "NEAREST_SURFACEPOINT"
     before = verts_np(ob.data)
-    bpy.ops.object.modifier_apply(modifier=m.name)
-    # where an arm was cut free the model has no surface to go back to
-    shape, inner = verts_np(ob.data), np.zeros(len(before), dtype=bool)
-    if marks["cuts"]:
-        sheet = np.concatenate(marks["cuts"])
+    shape = before.copy()
+    around, thin, far = bvh_of(src.data), 0.002 * height, np.full(len(before), height)
+    for i, n in enumerate(point_normals(before, np.array(f, dtype=np.int64))):
+        p, n = Vector(before[i]), Vector(n)              # on the same side: a cape is thinner than a quad
+        near = [h for h in around.find_nearest_range(p, 0.005 * height) if h[1].dot(n) > 0.3]
+        if near:
+            p, _n, _face, far[i] = min(near, key=lambda h: h[3])
+            # quads are flat: on cloth of a millimetre the inside would show through the outside, so it gets a little thicker
+            across = around.ray_cast(p - n * 1e-5 * height, -n, thin)
+            if across[0] is not None and across[1].dot(n) < -0.3:
+                p = p + n * (thin - across[3]) / 2
+            shape[i] = p
+    inner = np.zeros(len(before), dtype=bool)
+    if cuts:
+        sheet = np.concatenate(cuts)
         kd = kd_of(sheet)
-        inner = np.array([kd.find(Vector(p))[2] < 0.008 * height for p in before])
+        inner = np.array([kd.find(Vector(p))[2] < 0.008 * height for p in before]) & (far > 0.003 * height)
     shape[inner] = before[inner]
     ob.data.polygons.foreach_set("use_smooth", [True] * len(ob.data.polygons))
-    quads = sum(1 for p in ob.data.polygons if len(p.vertices) == 4)
-    rep["quads"] = {"faces": len(ob.data.polygons), "quad_share": round(quads / len(ob.data.polygons), 4),
-                    "triangles": tri_count(ob.data), "worst_mm": round(worst * height * 1000, 1), "spots": lost}
     ob.data.vertices.foreach_set("co", shape.ravel())
     ob.data.update()
     return ob, inner
@@ -6447,6 +6915,80 @@ def fill_gaps(img, normal):
     img.update()
 
 
+def part_overlaps(me, grid=4096):
+    """Smart UV Project looks at directions only: a cape and the sleeve under it, joined at the hem, land on the same
+    spot of the texture and one gets the colours of the other. Such an island is taken apart into pieces that do not
+    overlap (moved out of the way; the caller packs them). Returns how many pieces were split off."""
+    uv = np.empty(len(me.loops) * 2, dtype=np.float32)
+    layer = me.uv_layers.active.data
+    layer.foreach_get("uv", uv)
+    uv = uv.reshape(-1, 2).astype(np.float64)
+    polys = [list(p.loop_indices) for p in me.polygons]
+    verts = [list(p.vertices) for p in me.polygons]
+    cells = []
+    for ls in polys:                                        # the grid points inside each face
+        t = uv[ls] * grid
+        lo, hi = np.floor(t.min(0)).astype(int), np.ceil(t.max(0)).astype(int)
+        X, Y = (a.ravel() for a in np.meshgrid(np.arange(lo[0], hi[0] + 1), np.arange(lo[1], hi[1] + 1)))
+        hit = np.zeros(len(X), dtype=bool)
+        for k in range(1, len(ls) - 1):
+            a, b, c = t[0], t[k], t[k + 1]
+            det = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
+            if abs(det) > 1e-9:
+                u = ((X - a[0]) * (c[1] - a[1]) - (Y - a[1]) * (c[0] - a[0])) / det
+                w = ((b[0] - a[0]) * (Y - a[1]) - (b[1] - a[1]) * (X - a[0])) / det
+                hit |= (u > 0.02) & (w > 0.02) & (u + w < 0.98)
+        cells.append((Y[hit] * (grid + 1) + X[hit]).tolist())
+    owner, shared = {}, set()
+    for i, own in enumerate(cells):
+        for c in own:
+            if owner.setdefault(c, i) != i:
+                shared.update((i, owner[c]))
+    if not shared:
+        return 0
+    edges = {}                                              # faces that hang together in the texture
+    beside = [[] for _p in polys]
+    for i, (ls, vs) in enumerate(zip(polys, verts)):
+        for k in range(len(ls)):
+            ends = sorted(((vs[j], *np.round(uv[ls[j]], 6)) for j in (k, (k + 1) % len(ls))))
+            j = edges.setdefault(tuple(ends), i)
+            if j != i:
+                beside[i].append(j)
+                beside[j].append(i)
+    done, split = set(), 0
+    for start in sorted(shared):
+        if start in done:
+            continue
+        island, todo = {start}, [start]
+        while todo:
+            for j in beside[todo.pop()]:
+                if j not in island:
+                    island.add(j)
+                    todo.append(j)
+        first = True
+        while island:                                       # grow a piece until it would cover itself
+            seed = min(island)
+            piece, taken, queue, seen = [], set(), [seed], {seed}
+            while queue:
+                i = queue.pop(0)
+                if not taken.isdisjoint(cells[i]):
+                    continue
+                piece.append(i)
+                taken.update(cells[i])
+                for j in beside[i]:
+                    if j in island and j not in seen:
+                        seen.add(j)
+                        queue.append(j)
+            island.difference_update(piece)
+            done.update(piece)
+            if not first:
+                split += 1
+                uv[[k for i in piece for k in polys[i]]] += (1.5 * split, 0)
+            first = False
+    layer.foreach_set("uv", uv.astype(np.float32).ravel())
+    return split
+
+
 def bake_textures(src, dst, height, inner):
     """New UVs for the quad mesh, then colour, metallic/roughness/occlusion and normals baked from the source."""
     select_only(dst)
@@ -6454,6 +6996,13 @@ def bake_textures(src, dst, height, inner):
     bpy.ops.mesh.select_all(action="SELECT")
     bpy.ops.uv.smart_project(angle_limit=math.radians(66), island_margin=0.003, area_weight=0.0)
     bpy.ops.object.mode_set(mode="OBJECT")
+    rep["uv_split"] = part_overlaps(dst.data)
+    if rep["uv_split"]:
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.uv.select_all(action="SELECT")
+        bpy.ops.uv.pack_islands(margin=0.003)
+        bpy.ops.object.mode_set(mode="OBJECT")
     sizes = [max(i.size) for i in bpy.data.images if i.size[0]]
     if not sizes or not src.data.uv_layers:
         dst.data.materials.clear()
@@ -6512,8 +7061,18 @@ def bake_textures(src, dst, height, inner):
             elif name == "orm":
                 t.links.new(orm.outputs[0], em.inputs["Color"])
             t.links.new((bs if name == "normal" else em).outputs[0], out.inputs["Surface"])
-        bpy.ops.object.bake(type=kind, use_selected_to_active=True, cage_extrusion=height * 0.008,
-                            max_ray_distance=height * 0.03, margin=max(4, px // 128))
+        # from close by first: from further off, a ray to the cheek stops at the hair in front of it
+        best = np.zeros((px * px, 4), dtype=np.float32)
+        for out_, ray in ((0.001, 0.0025), (0.003, 0.007), (0.008, 0.03)):
+            bpy.ops.object.bake(type=kind, use_selected_to_active=True, cage_extrusion=height * out_,
+                                max_ray_distance=height * ray, margin=0 if ray < 0.03 else max(4, px // 128))
+            now = np.empty(px * px * 4, dtype=np.float32)
+            img.pixels.foreach_get(now)
+            now = now.reshape(-1, 4)
+            free = best[:, 3] < 0.5
+            best[free] = now[free]
+        img.pixels.foreach_set(best.ravel())
+        img.update()
         fill_gaps(img, name == "normal")
         if inner.any():
             paint_inner(dst.data, img, inner, flat=name == "normal")
@@ -6572,6 +7131,7 @@ class Body:
                     self.occ[i, ja:jb + 1, k] = True
         self.n = n
         self.whole = self.occ                           # as modelled; `occ` can lose voxels where an arm is cut free
+        self.sheet_quads = []
         self.label, self.sheets = None, []              # and what joints() found out about that cut
         # clearance: how many voxels deep inside the body (paths run through the middle of a limb)
         self.depth = np.zeros(n, dtype=np.int16)
@@ -7071,6 +7631,30 @@ def cut_sheet(body, label, n, top):
     return pts, quads, out
 
 
+def cloth_over(src, body, pts, out):
+    """The share of the border of a cut that runs over a flat place and not along a crease: 0 to 0.1 where an arm lies
+    against the body, 0.4 and more where cloth hangs over both, which the cut would slice."""
+    P, e = verts_np(src.data), edges_np(src.data)
+    N = np.array([v.normal[:] for v in src.data.vertices])
+    kd = kd_of(pts)
+    hit = [kd.find(Vector(p)) for p in P]
+    at, near = np.array([h[1] for h in hit]), np.array([h[2] for h in hit]) < 2.2 * body.s
+    side = ((P - pts[at]) * out[at]).sum(1) / (np.linalg.norm(out[at], axis=1) + 1e-12)
+    over = e[near[e].all(1) & (side[e[:, 0]] * side[e[:, 1]] < 0)]
+    idx = np.where(near)[0]
+    if not len(over):
+        return 0.0
+    kd = kd_of(P[idx])
+    flat = []
+    for m in P[over].mean(1):
+        around = np.array([idx[i] for _co, i, _d in kd.find_range(Vector(m), 1.6 * body.s)], dtype=np.int64)
+        a, b = (N[around[sel]] for sel in (side[around] > 0.4 * body.s, side[around] < -0.4 * body.s))
+        if len(a) and len(b):
+            a, b = a.mean(0), b.mean(0)
+            flat.append(a @ b > 0.75 * np.linalg.norm(a) * np.linalg.norm(b))
+    return float(np.mean(flat)) if flat else 0.0
+
+
 def cut_solid(solid, pts, quads, gap):
     """Take a sheet of thickness `gap` out of the solid copy."""
     me = bpy.data.meshes.new("cut")
@@ -7097,16 +7681,16 @@ def cut_solid(solid, pts, quads, gap):
     bpy.data.objects.remove(ob, do_unlink=True)
 
 
-def joints(solid, body):
+def joints(solid, body, src):
     """find_joints, after cutting free any arm that is stuck to the body. When that does not work out, the arm stays
     where it is, with the note find_joints makes about it."""
     whole = solid.data.copy()
     try:
-        J, marks = free_arms(solid, body, *find_joints(body))
+        J, marks = free_arms(solid, body, src, *find_joints(body))
     except RuntimeError as e:
         print("arms not cut free:", e)
         solid.data = whole
-        body.occ, body.label, body.sheets = body.whole, None, []
+        body.occ, body.label, body.sheets, body.sheet_quads = body.whole, None, [], []
         J, marks = find_joints(body)
         marks["cuts"] = []
     rep["warnings"] += marks["notes"]
@@ -7114,7 +7698,7 @@ def joints(solid, body):
     return J, marks
 
 
-def free_arms(solid, body, J, marks):
+def free_arms(solid, body, src, J, marks):
     """Find the arms that are stuck to the body, and cut them free, in the voxels and in the solid copy."""
     cuts, sheets = split_arms(solid, body, J, marks), []
     occ = body.occ
@@ -7153,7 +7737,14 @@ def free_arms(solid, body, J, marks):
             del cuts[side]
     if not cuts:
         body.occ, sheets = occ, []
+    whole = [cloth_over(src, body, pts, out) > 0.25 for pts, _q, out in sheets]
+    for side, over in zip(cuts, whole):
+        if over:
+            marks["notes"].append(f"a cape or a sleeve lies over the {side.lower()} arm and the body; it was left in one piece, so it stretches when the arm moves")
+    cuts = {side: c for (side, c), over in zip(cuts.items(), whole) if not over}
+    sheets = [sh for sh, over in zip(sheets, whole) if not over]
     for side, (pts, quads, out) in zip(cuts, sheets):
+        body.sheet_quads.append(quads)
         body.sheets.append((1 if side == "Left" else 2, pts, out))
         body.label = label
         cut_solid(solid, pts, quads, CUT_GAP * body.h)
@@ -7383,21 +7974,13 @@ def finger_weights(P, side, hand, J, col):
     return w
 
 
-def skin(obj, arm_ob, solid, body, marks, J):
-    """Blender's heat weights, made on the closed solid copy (they need one), carried to the quad mesh; then the body
-    parts found above keep every limb from pulling on what merely hangs next to it."""
-    names = [b[0] for b in BONES]
+def heat_weights(solid, arm_ob, names):
+    """Blender's heat weights of a closed mesh: (points, bones)."""
     col = {n: i for i, n in enumerate(names)}
-    if rep.get("quads"):
-        solid.data = obj.data.copy()                 # closed and even already
-    else:
-        select_only(solid)                           # even points: a decimated flat side has none in its middle
-        solid.data.remesh_voxel_size = body.h * CUT_GAP / 3.2 if marks["cuts"] else body.h / 180
-        bpy.ops.object.voxel_remesh()
     select_only(solid, arm_ob)
     thin = [b for b in arm_ob.data.bones if any(f in b.name for f in FINGERS)]
     for b in thin:
-        b.use_deform = False                         # fingers get their own weights below
+        b.use_deform = False                             # fingers get their own weights in skin()
     bpy.ops.object.parent_set(type="ARMATURE_AUTO")
     for b in thin:
         b.use_deform = True
@@ -7407,6 +7990,20 @@ def skin(obj, arm_ob, solid, body, marks, J):
         for g in v.groups:
             if g.group in gi:
                 W[v.index, gi[g.group]] = g.weight
+    return W
+
+
+def skin(obj, arm_ob, solid, body, marks, J):
+    """Blender's heat weights, made on the closed solid copy (they need one), carried to the quad mesh; then the body
+    parts found above keep every limb from pulling on what merely hangs next to it."""
+    names = [b[0] for b in BONES]
+    col = {n: i for i, n in enumerate(names)}
+    # Not from the quads themselves: on the solid copy the layers of thin cloth over an arm are one, so they get the same
+    # weights and the sleeve stays under the cape. Its points are even: a decimated flat side has none in its middle.
+    select_only(solid)
+    solid.data.remesh_voxel_size = body.h * CUT_GAP / 3.2 if marks["cuts"] else body.h / 180
+    bpy.ops.object.voxel_remesh()
+    W = heat_weights(solid, arm_ob, names)
     good = W.sum(1) > 1e-4
     rep["heat_share"] = round(float(good.mean()), 4)
     P = verts_np(obj.data)
@@ -7727,7 +8324,7 @@ try:
     tris = int(job.get("max_triangles") or 0) or tri_count(src.data)
     solid = step("solid", solid_copy, src, height)
     body = step("voxels", Body, solid)
-    J, marks = step("joints", joints, solid, body)
+    J, marks = step("joints", joints, solid, body, src)
     step("stand", stand_on_origin, src, solid, body, J, marks)
     marks["fingers"] = step("fingers", find_fingers, src, body, J, marks, needed=False) or {}
     if not job.get("joints_only"):
@@ -8137,7 +8734,7 @@ def rig_asset(settings, hw, aid, quiet=False):
     if spec.get("kind") == "object":
         warn(f"{aid} was made as an object. Rigging is for standing characters with two arms and two legs.")
     stage("rig", "Blender: quad mesh, skeleton and animations")
-    info("Blender: quad mesh, skeleton, skin, idle/walk/run (about a minute, longer on a slow processor) ...")
+    info("Blender: quad mesh, skeleton, skin, idle/walk/run (two to four minutes) ...")
     rig = {"asset": aid, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "misa": MISA_VERSION, "fails": [], "warnings": [],
            "source_sha256": file_sha256(src)}
     work = os.path.join(adir, "work")

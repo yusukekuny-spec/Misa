@@ -1,6 +1,6 @@
 """Rig test figures with the REAL Blender and Godot, through Misa's own rig_asset, and measure the joints against the
 known ones. Usage: BLENDER=... GODOT=... python3 tests/real/run_rig.py <misa.py> <scratch dir> [pose or .glb ...]
-Poses: t a down sword close robe (default: all; about a minute each on 4 cores). A .glb is rigged the same way, unmeasured.
+Poses: t a down sword close robe (default: all; one to three minutes each on 4 cores). A .glb is rigged the same way, unmeasured.
 Must end with RIG CHECK PASS."""
 import json, math, os, shutil, subprocess, sys
 here = os.path.dirname(os.path.abspath(__file__))

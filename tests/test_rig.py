@@ -195,6 +195,70 @@ class QuadAttempts(unittest.TestCase):
         broken[:20] = np.nan                       # too many: this attempt does not count
         self.assertIsNone(space["mend_points"](broken, f))
 
+    def space(self, *names):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("needs numpy")
+        tree = ast.parse(A.RIG_SCRIPT)
+        space = {"np": np}
+        exec(compile(ast.Module([n for n in tree.body if getattr(n, "name", "") in names], []), "rig", "exec"), space)
+        return np, space
+
+    def test_a_patch_is_joined_without_a_gap(self):
+        """What the remesher lost comes from another mesh; the strip between the two leaves nothing open."""
+        np, rig = self.space("half_edges", "open_edges", "rims", "zip_rims")
+
+        def ring(n, r, z):
+            t = np.arange(n) * 2 * np.pi / n
+            return np.stack([r * np.cos(t), r * np.sin(t), np.full(n, z)], 1)
+        # two short tubes over each other, with 16 and 23 points around; the strip must join them
+        a, b = 16, 23
+        v = np.concatenate([ring(a, 1, 0), ring(a, 1, 1), ring(b, 1, 1.4), ring(b, 1, 2.4)])
+        low = np.array([(i, (i + 1) % a, a + (i + 1) % a, a + i) for i in range(a)])
+        high = np.array([(2 * a + i, 2 * a + (i + 1) % b, 2 * a + b + (i + 1) % b, 2 * a + b + i) for i in range(b)])
+        top = next(r for r in rig["rims"](low) if min(r) >= a)
+        bottom = next(r for r in rig["rims"](high) if max(r) < 2 * a + b)
+        strip = np.array(rig["zip_rims"](v, top, bottom[::-1]))
+        whole = np.vstack([low, high, strip])
+        self.assertEqual(len(rig["open_edges"](low)), 2 * a)
+        self.assertEqual(len(rig["open_edges"](whole)), a + b)         # only the two far ends
+        he = rig["half_edges"](whole)[0]
+        self.assertEqual(len(np.unique(he, axis=0)), len(he))          # and every face looks the same way
+        self.assertGreater((strip[:, 3] >= 0).sum(), a // 2)           # mostly quads
+
+    def test_a_crossing_border_is_refused(self):
+        np, rig = self.space("half_edges", "open_edges", "rims")
+        self.assertIsNone(rig["rims"](np.array([(0, 1, 2, 3), (2, 4, 5, 6)])))
+
+    def test_layers_do_not_share_a_place_in_the_texture(self):
+        """A cape and the sleeve under it were unwrapped onto the same spot (owner's sana_rill, 2026-12-26)."""
+        np, rig = self.space("part_overlaps")
+
+        class Items(list):
+            def foreach_get(self, _name, out):
+                out[:] = self.uv
+
+            def foreach_set(self, _name, new):
+                self.uv = np.array(new)
+
+        class Bag:
+            def __init__(self, **k):
+                self.__dict__.update(k)
+        # a strip of 8 faces that is folded back in the middle: faces 4 to 7 lie on faces 3 to 0
+        x = [0, 1, 2, 3, 4, 3, 2, 1, 0]
+        faces = [(i, i + 1, i + 10, i + 9) for i in range(8)]
+        uv = [((x[v % 9] + 1) / 20, (v // 9 + 1) / 20) for f in faces for v in f]
+        layer = Items()
+        layer.uv = np.array(uv, dtype=np.float32).ravel()
+        me = Bag(loops=range(32), uv_layers=Bag(active=Bag(data=layer)),
+                 polygons=[Bag(loop_indices=range(4 * i, 4 * i + 4), vertices=f) for i, f in enumerate(faces)])
+        self.assertEqual(rig["part_overlaps"](me, grid=256), 1)
+        got = layer.uv.reshape(8, 4, 2)
+        self.assertTrue(np.allclose(got[:4], np.array(uv).reshape(8, 4, 2)[:4]))
+        self.assertTrue((got[4:, :, 0] > 1).all())                     # moved away as one piece
+        self.assertEqual(rig["part_overlaps"](me, grid=256), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

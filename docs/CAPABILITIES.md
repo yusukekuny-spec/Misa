@@ -1,6 +1,6 @@
 # Misa: capabilities and technical details
 
-Misa 0.1.13 as of 2026-12-26. Misa is a portable, offline-first local AI that turns pictures,
+Misa 0.1.14 as of 2026-12-26. Misa is a portable, offline-first local AI that turns pictures,
 view sets or prompts into game-ready 3D models (GLB) for Godot. It runs on your own graphics card.
 
 ## At a glance
@@ -44,12 +44,15 @@ view sets or prompts into game-ready 3D models (GLB) for Godot. It runs on your 
    - **pass:** none of the above.
    - A failed asset is never sent to Godot.
 8. **Rig (standing characters, since 0.1.4).** A second Blender step, on the CPU, no new downloads:
-   - *Quad mesh:* Blender's QuadriFlow on a copy with bigger hands (fingers need finer quads), up to 6 attempts side by side; each is measured against the model and the best
-     is kept. If all lose parts, the original triangles are rigged and Misa says so. New UVs; colour, normal and
+   - *Quad mesh:* Blender's QuadriFlow on a copy with bigger hands and a bigger head (fingers, face and hair need finer
+     quads), up to 6 attempts side by side. Each is measured against the model; what the best one lost (tips of hair, a
+     collar, a finger) is put back from another attempt or from the model itself. If too much is still lost, the original
+     triangles are rigged and Misa says so. New UVs without overlaps; colour, normal and
      occlusion/roughness/metallic maps are baked over. (A GLB holds triangles only, so the quads are in the `.blend`.)
    - *Skeleton:* the joints are found from the body's shape (neck, crotch, how far the arms reach), 22 bones with
      Godot's SkeletonProfileHumanoid names, plus 15 per hand when the fingers stand apart (12 with four fingers). A held
-     weapon moves with the hand. An arm that touches the body is cut free along the crease, and Misa says so.
+     weapon moves with the hand. An arm that touches the body is cut free along the crease, and Misa says so. Where a cape
+     hangs over both, nothing is cut.
    - *Skin:* Blender's heat weights, kept from leaking between limbs that only hang next to each other, 4 per vertex.
      A robe or skirt swings as one piece over both legs, with smaller steps.
    - *Clips:* idle, walk and run, looping, in place; hands close a little, and more when running. Previews of each pose.

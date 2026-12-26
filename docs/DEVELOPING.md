@@ -77,6 +77,7 @@ It is Airi's design with ComfyUI as the engine; where the two match, the same ru
   Pillow (skipped without it); flows that need it put a `.pth` to it into the fake venv.
 - `test_rig.py`: the rig script's bones match the Godot bone map, `rig_state` fails closed (changed file, changed model,
   missing result), what is sent and its `.import`, finger bones only where they exist, a failed rig leaves the model alone, `--rig`.
+  `QuadAttempts` runs the quad mending and the texture-overlap check of RIG_SCRIPT without Blender.
 - `test_character.py`: FIGURES_SCRIPT's shape check on drawn pictures (characters with legs and in a robe, on white
   and transparent; crate, sword, bottle, tree are not), the preset filling only default values, remesh 1024 only at
   resolution 1024+, the upscale rule and its graph (nodes 45/46 feed the cut-out and crop); the real-process flow is `test_3d.Flow3D.test_a_standing_character_gets_the_character_settings`.
@@ -120,7 +121,7 @@ Unit tests and fakes hide real bugs. After a change to the engine, server, API o
    3 minutes; must print `QA PASS`. This proves the combo values the validator cannot.
 6. After changes to `RIG_SCRIPT`: `BLENDER=<blender> GODOT=<godot> python3 tests/real/run_rig.py misa.py <scratch dir>`
    makes figures in six poses (one with its arms grown to the body, one in a robe) with known joints, rigs them through `rig_asset`, and measures joints, maps and skin
-   stretch; must end with `RIG CHECK PASS` (about a minute per pose on 4 cores). Give it `.glb` files to try others, and
+   stretch; must end with `RIG CHECK PASS` (one to three minutes per pose on 4 cores). Give it `.glb` files to try others, and
    look at `previews/*_rig_*.png`.
 7. After changes to `do_pictures` (colours and detail from the pictures, in `BLENDER_SCRIPT`): `BLENDER=<blender>
    GODOT=<godot> python3 tests/real/run_pictures.py misa.py <scratch dir> <a raw .glb from assets/<id>/raw>`; must end with
