@@ -1,6 +1,6 @@
 # Misa: capabilities and technical details
 
-Misa 0.1.8 as of 2026-12-26. Misa is a portable, offline-first local AI that turns pictures,
+Misa 0.1.10 as of 2026-12-26. Misa is a portable, offline-first local AI that turns pictures,
 view sets or prompts into game-ready 3D models (GLB) for Godot. It runs on your own graphics card.
 
 ## At a glance
@@ -32,7 +32,7 @@ view sets or prompts into game-ready 3D models (GLB) for Godot. It runs on your 
    - Joins into one object and removes floaters.
    - Enforces the triangle budget.
    - Matches the texture to the pictures: one colour curve for the whole texture and, with Pixal3D multi-view, the
-     pictures' own pixels where shape and drawing line up. The shape is not changed. Needs a plain or transparent
+     pictures' own pixels on everything they see well, when shape and drawing line up. The shape is not changed. Needs a plain or transparent
      background. *3D: colours from the picture* (advanced) switches it off.
    - Scales to the size in metres (longest side or height), puts the origin at the bottom centre, Y-up for Godot.
    - Renders 4 previews (front, right, back, three-quarter) in true colours (Standard view) and saves a `.blend`.

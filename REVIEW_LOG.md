@@ -266,3 +266,16 @@ Proof, all on the merged `misa.py`: `run_tests.py` all 16 files pass; `run_rig.p
 `run_pictures.py` PICTURES CHECK PASS (0.146 -> 0.040, painted 0.31 against 0.12); `validate_graphs.py` bad 0;
 `run_addon.py` ADDON CHECK PASS (longest silence 5.0 s).
 Not verified: anything on a real graphics card, above all a real Pixal3D multi-view result.
+
+## Round 18 (2026-12-26, owner's first real Pixal3D multi-view result: "it got a bit worse"; 0.1.10)
+All four pictures were used, on 0.1.8. Compared by eye from eight angles with the pictures and the older model.
+1. **The shape is better, the texture was worse.** The model's own eyes (thick black rings) stayed and patches of picture
+   showed on hair, vest, cape and trousers, because `do_pictures` painted only where the texture already agreed (7 to 15 %).
+   Now whole views, nudged into place (NOTES), 50 to 58 % of what each camera sees; unseen parts follow their surroundings.
+   Tried and dropped: demanding agreement along every outline (the eyes sit beside hair and were lost again).
+2. **One bad remesher attempt ended all of them** (`to_real`: a point that is not a number has no nearest face).
+   `mend_points` repairs a few such points or skips that attempt.
+Proof: full suite, 16 files, `test_rig.QuadAttempts` new; `run_pictures.py` PICTURES CHECK PASS (texture error
+0.146 -> 0.031, was 0.040; a drawing shifted 4 % is not painted); the owner's raw model through Blender 5.3.1 and Godot 4.8.
+Still open: no clean quads for this model (fingers pinch, about 31 mm), so triangles are rigged; the measuring-tape ribbon
+is broken pieces in the generated shape itself, which painting cannot mend. Not verified: other multi-view characters.

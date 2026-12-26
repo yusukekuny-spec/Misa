@@ -174,5 +174,27 @@ class Rig(unittest.TestCase):
         self.assertNotIn("Traceback", out)
 
 
+class QuadAttempts(unittest.TestCase):
+    def test_points_that_are_not_numbers(self):
+        """One attempt of the remesher with a broken point stopped all attempts (owner's sana_rill, 2026-12-25)."""
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("needs numpy")
+        tree = ast.parse(A.RIG_SCRIPT)
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "mend_points")
+        space = {"np": np}
+        exec(compile(ast.Module([fn], []), "rig", "exec"), space)
+        n = 12
+        v = np.array([(x, y, 0) for y in range(n) for x in range(n)], dtype=float)
+        f = np.array([(y * n + x, y * n + x + 1, y * n + x + n + 1, y * n + x + n) for y in range(n - 1) for x in range(n - 1)])
+        broken = v.copy()
+        broken[5 * n + 5] = np.nan
+        got = space["mend_points"](broken, f)
+        self.assertTrue(np.allclose(got, v))
+        broken[:20] = np.nan                       # too many: this attempt does not count
+        self.assertIsNone(space["mend_points"](broken, f))
+
+
 if __name__ == "__main__":
     unittest.main()

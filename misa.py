@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.1.8"
+MISA_VERSION = "0.1.10"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -5604,8 +5604,15 @@ def see(view, path, P, N, rig):
         for dy, dx in ((0, 4), (4, 0), (0, 0), (4, 4), (2, 0), (0, 2), (2, 4), (4, 2)):
             jump |= np.abs(pad[dy:dy + h, dx:dx + w] - d) > 0.02 * size
     inner = shrink(m & hit, 3) & shrink(~jump, 1)
+    front = near.copy()
+    for _ in range(max(3, int(0.014 * (y1 - y0) / k))):           # the nearest depth around each pixel
+        g = np.pad(front, 1, mode="edge")
+        front = np.minimum.reduce([front, g[:-2, 1:-1], g[2:, 1:-1], g[1:-1, :-2], g[1:-1, 2:]])
+    with np.errstate(invalid="ignore"):
+        behind = near - front > 0.06 * size
     return {"view": view, "pic": pic, "small": small, "k": k, "px": px, "py": py, "cell": cell, "seen": seen, "cos": cos,
-            "inner": inner, "hw": (h, w), "iou": iou}
+            "inner": inner, "behind": behind,
+            "solid": shrink(m, 2).astype(np.float32), "hw": (h, w), "iou": iou}
 
 
 def as_seen(v, colours):
@@ -5619,14 +5626,55 @@ def as_seen(v, colours):
     return a / np.maximum(n, 1e-6)[..., None], n > 1e-3
 
 
-def same_drawing(a, b, r=10):
-    """Where two pictures show the same lines in the same place (local correlation), or the second is plain there:
-    a mouth 2 cm lower on the model has the right colour but would end up painted twice."""
-    a, b = box_blur(a.mean(2), 2), box_blur(b.mean(2), 2)            # the model is softer than the picture
-    ma, mb = box_blur(a, r), box_blur(b, r)
-    va, vb = box_blur(a * a, r) - ma * ma, box_blur(b * b, r) - mb * mb
-    cc = (box_blur(a * b, r) - ma * mb) / np.sqrt(np.maximum(va * vb, 1e-10))
-    return (cc > 0.55) | (vb < 0.02 ** 2)
+def line_up(a, b, m, most):
+    """How far to move in picture b, per pixel, to meet the same spot of a (the model as seen): [H,W,2] in x, y.
+    Lucas-Kanade from coarse to fine with a wide window: a nudge for whole features, never more than `most` pixels."""
+    H, W = m.shape
+    f = np.zeros((1, 1, 2), np.float32)
+    for k in (8, 4, 2):
+        h, w = H // k, W // k
+        def small(x):
+            return x[:h * k, :w * k].reshape((h, k, w, k) + x.shape[2:]).mean((1, 3)).astype(np.float32)
+        A, B, M = small(a), small(b), small(m.astype(np.float32)) > 0.99
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        f = bilinear(f, xx.ravel() * f.shape[1] / w, yy.ravel() * f.shape[0] / h).reshape(h, w, 2) if f.shape[0] > 1 else np.zeros((h, w, 2), np.float32)
+        r = max(3, 40 // k)
+        for _ in range(8):
+            C = bilinear(B, (xx + f[..., 0] / k).ravel(), (yy + f[..., 1] / k).ravel()).reshape(A.shape)
+            g = (A + C) / 2
+            gy, gx = np.gradient(g, axis=(0, 1))
+            d = np.clip(A - C, -0.2, 0.2)
+            xx2, yy2, xy, xt, yt = (box_blur(box_blur((p * q).sum(2) * M, r), r) for p, q in ((gx, gx), (gy, gy), (gx, gy), (gx, d), (gy, d)))
+            e = 2e-4 + 0.05 * (xx2 + yy2)
+            xx2, yy2 = xx2 + e, yy2 + e
+            det = xx2 * yy2 - xy * xy
+            f[..., 0] += k * np.clip((yy2 * xt - xy * yt) / det, -1, 1)
+            f[..., 1] += k * np.clip((xx2 * yt - xy * xt) / det, -1, 1)
+            f = np.clip(box_blur(f, r // 2), -most, most)
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    return bilinear(f, xx.ravel() * f.shape[1] / W, yy.ravel() * f.shape[0] / H).reshape(H, W, 2)
+
+
+def spread(P, col, change, known):
+    """The mean change of the known texels near every texel, among those of about its own brightness and warmth."""
+    lum = np.clip(col.mean(1) * 9.99, 0, 9).astype(np.int64) + 1
+    warm = np.clip((col[:, 0] - col[:, 2] + 0.5) * 9.99, 0, 9).astype(np.int64) + 1
+    at = ((P - P.min(0)) / (float(np.ptp(P[:, 2])) / 50)).astype(np.int64) + 1
+    dims = tuple(at.max(0) + 2) + (12, 12)
+    cell = np.ravel_multi_index((at[:, 0], at[:, 1], at[:, 2], lum, warm), dims)
+    size = int(np.prod(dims))
+    grid = np.stack([np.bincount(cell[known], weights=w, minlength=size)
+                     for w in (np.ones(int(known.sum())), *change[known].T)], -1).reshape(dims + (4,)).astype(np.float32)
+    for turn in range(5):                    # wide in space, one step in colour
+        for ax in range(3 if turn else 5):
+            pad = [(0, 0)] * 6
+            pad[ax] = (1, 1)
+            g = np.pad(grid, pad)
+            cut = [slice(None)] * 6
+            lo, mid, hi = (tuple(cut[:ax] + [x] + cut[ax + 1:]) for x in (slice(0, -2), slice(1, -1), slice(2, None)))
+            grid = (g[lo] + 2 * g[mid] + g[hi]) / 4
+    got = grid.reshape(-1, 4)[cell]
+    return got[:, 1:] / (got[:, :1] + 0.5)
 
 
 def do_pictures(obj):
@@ -5687,26 +5735,53 @@ def do_pictures(obj):
         out["result"] = "the colours do not follow the pictures"
         return
     new = np.clip(base + np.clip(curve_terms(base) @ W.astype(np.float32) - base, -0.3, 0.3), 0, 1)
-    # (2) the pictures' own pixels where model and picture agree
+    # (2) the pictures' own pixels, on everything a picture sees well. In patches the model's drawing would show through
+    # between them, so a view is painted whole, nudged into place first, or not at all.
     col = new[r, c]
     num, den = np.zeros_like(col), np.zeros(len(col), np.float32)
     best = np.zeros(len(col), np.float32)
+    painting = []
     for v in views:
-        if v["iou"] < 0.8 or v["view"] not in (job.get("paint_views") or ()):
+        if v["iou"] < 0.85 or v["view"] not in (job.get("paint_views") or ()):
             continue
         a, on = as_seen(v, col)
-        diff = np.abs(box_blur(a, 4) - box_blur(v["small"], 4)).max(2)
-        good = box_blur(shrink(on & v["inner"] & (diff < 0.13) & same_drawing(a, v["small"]), 2).astype(np.float32), 3)
-        good = np.clip((good - 0.3) / 0.6, 0, 1)
         h, wd = v["hw"]
-        g = bilinear(good[..., None], v["px"] / v["k"] - 0.5, v["py"] / v["k"] - 0.5)[:, 0]
-        g = g * v["seen"] * np.clip((v["cos"] - 0.25) / 0.35, 0, 1)
+        tall = float(np.ptp(np.nonzero(v["inner"])[0]))
+        move = line_up(a, v["small"], on & v["inner"], 0.02 * tall)
+        at = v["px"] / v["k"] - 0.5, v["py"] / v["k"] - 0.5
+        shift = bilinear(move, *at)
+        x, y = v["px"] + shift[:, 0] * v["k"], v["py"] + shift[:, 1] * v["k"]
+        # beside something well in front of it (a hand before the thigh) the picture may show that: there, colours must agree
+        yy, xx = np.mgrid[0:h, 0:wd].astype(np.float32)
+        there = bilinear(v["small"], (xx + move[..., 0]).ravel(), (yy + move[..., 1]).ravel()).reshape(h, wd, 3)
+        odd = np.abs(box_blur(a, 1) - box_blur(there, 1)).max(2) > 0.16
+        sure = on & v["inner"]
+        agree = float((np.abs(box_blur(a, 3) - box_blur(there, 3)).max(2)[sure] < 0.16).mean())
+        far = float(np.percentile(np.abs(move[v["inner"]]).max(1), 95)) / tall
+        out["views"][v["view"]].update(agrees=round(agree, 3), moved=round(far, 4))
+        v.update(at=at, x=x, y=y, lines_up=agree > 0.87 and far < 0.019,
+                 good=box_blur(shrink(on & v["inner"] & ~(v["behind"] & odd), 1).astype(np.float32), 3))
+        painting.append(v)
+    if sum(v["lines_up"] for v in painting) * 2 <= len(painting):     # another pose or drawing: only the colours are used
+        painting = []
+    for v in painting:
+        if not v["lines_up"]:
+            continue
+        at, x, y = v["at"], v["x"], v["y"]
+        g = bilinear(v["good"][..., None], *at)[:, 0]
+        g = g * bilinear(v["solid"][..., None], x / v["k"] - 0.5, y / v["k"] - 0.5)[:, 0]
+        g = np.clip((g - 0.2) / 0.6, 0, 1) * v["seen"] * np.clip((v["cos"] - 0.2) / 0.3, 0, 1)
         wt = g * np.maximum(v["cos"], 0) ** 4
         s = wt > 0
-        num[s] += bilinear(v["pic"], v["px"][s], v["py"][s]) * wt[s, None]
+        num[s] += bilinear(v["pic"], x[s], y[s]) * wt[s, None]
         den[s] += wt[s]
         best = np.maximum(best, g)
         out["views"][v["view"]]["painted"] = round(float((g[v["seen"]] > 0.5).mean()), 3)
+    s = best > 0.7
+    if s.any():                  # what no picture shows follows the painted parts of like colour around it
+        paint = num / np.maximum(den, 1e-9)[:, None]
+        col += np.clip(spread(P, col, paint - col, s), -0.12, 0.12) * (1 - best[:, None])
+        new[r, c] = col
     s = den > 0
     new[r[s], c[s]] = col[s] * (1 - best[s, None]) + num[s] / den[s, None] * best[s, None]
     # the gutter between UV islands takes its neighbours' colour, else seams show
@@ -6070,6 +6145,24 @@ def quad_mesh(name, v, f):
     return me
 
 
+def mend_points(v, f):
+    """The remesher now and then returns a few points that are not numbers: each gets the middle of its neighbours.
+    None when it is more than a few; then this attempt is no use, and the others still count."""
+    v = np.array(v, dtype=np.float64)
+    bad = ~np.isfinite(v).all(1)
+    if not len(v) or bad.mean() > 0.01:
+        return None
+    for _i in range(20):
+        if not bad.any():
+            return v
+        for p in np.where(bad)[0]:
+            near = {int(q) for face in f[(f == p).any(1)] for q in face if q >= 0 and not bad[q]}
+            if near:
+                v[p] = v[sorted(near)].mean(0)
+        bad = ~np.isfinite(v).all(1)
+    return None
+
+
 def free_gb():
     try:
         with open("/proc/meminfo", encoding="ascii") as f:
@@ -6223,7 +6316,10 @@ def make_quads(solid, src, height, tris, body, J, marks):
                 if not os.path.isfile(w["out"]):
                     continue
                 d = np.load(w["out"])
-                me = quad_mesh("try", d["v"], d["f"])
+                pts = mend_points(d["v"], d["f"])
+                if pts is None:
+                    continue
+                me = quad_mesh("try", pts, d["f"])
                 w["v"], w["f"] = to_real(me, grown, real, f), d["f"]
                 me.vertices.foreach_set("co", w["v"].ravel())
                 me.update()
