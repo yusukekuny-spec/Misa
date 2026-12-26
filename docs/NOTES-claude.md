@@ -85,8 +85,23 @@
   `part_voxels` floods from both sides, thick places first, so the border falls exactly into the crease. The solid is
   cut there (boolean) and remeshed finer than the gap: at height/300 the voxel remesher closed a gap of 1.8 voxels again.
   Near the cut a 1.2 cm voxel can't tell arm from body, so the side of the sheet a point lies on decides (`nearest_voxels`).
-- **Hands are remeshed 1.7x bigger** (`grow_hands`, `to_real`): QuadriFlow's quads are one size, and on a robe they were
-  too coarse for fingers; that, not the robe, was why robes had no quads in 0.1.4.
+- **Hands are remeshed 2.3x and the head 1.5x bigger** (`grow_parts`, `to_real`): QuadriFlow's quads are one size, and on a
+  robe they were too coarse for fingers; that, not the robe, was why robes had no quads in 0.1.4. The head grows by level
+  (every height gets one factor), so nothing can run into anything else.
+- **Why the owner's characters had no quads (0.1.14).** Not mainly the fingers. (1) The check counted hidden pockets
+  under hair and collar, which the voxel copy closes: the courier could not pass at all. (2) QuadriFlow collapses tips of
+  hair and collars in every attempt; more quads do not help (tried up to 3x). (3) The voxel copy itself glues fingers
+  together and makes holes in a cape 3 mm thick. So now `big_copy` gives the remesher the model's own surface (closed,
+  each triangle split into three quads), `Solid` measures with sides (a cape's outside must be there, not just its inside)
+  and only what can be seen, and `mend_quads` puts lost places back: faces of another attempt, else of the big copy,
+  joined by a strip (`zip_rims`). Every patch must leave the mesh closed and the place whole, or it is not used.
+- **Needles (0.1.14).** The model's own surface can have triangles without an area. QuadriFlow refuses the whole mesh for one
+  edge without length, and a point on one has no direction to measure with. `no_needles` removes them first, `quad_worker`
+  moves the few left apart, and if no attempt gives a mesh, the attempts run again on the voxel copy.
+- **Smart UV Project overlaps layers (0.1.14).** It goes by direction only, so a cape and the sleeve under it can land on
+  one spot. It looked like a geometry or skin fault; `part_overlaps` splits such islands. Check the UVs first next time.
+- **Cuts and cloth (0.1.14).** `cloth_over`: share of a cut's border that crosses a flat surface. Creases 0 to 0.09 (test
+  figure "close", two real arms), cloth 0.45 to 0.50 (two real arms); limit 0.25.
 - **Fingers** (`find_fingers`): peaks of the distance from the wrist along the skin. Joint places use the proportions of a
   hand (`FINGER_SHARES`, taken from the test bodies), since fused fingers show too little of their length.
 - **Cloth weights depend on the place only**, not on heat: no tear between the legs. A skirt counts from its hem up.

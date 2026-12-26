@@ -302,3 +302,20 @@ No engine, API or graph change, so the real-ComfyUI check was not run.
    (`facing`). Tried and dropped: a looser depth limit (0.035), no visible change.
 Proof: before/after by eye from eight angles for all three; full suite; `run_pictures.py` PICTURES CHECK PASS.
 Still open: none of the three gets clean quads (best attempt 27 to 37 mm off), so triangles are rigged.
+
+## Round 22 (2026-12-26, owner picked "Fix quad meshes", with the three Sana Rill characters as the tests; 0.1.14)
+Before: with 0.1.13 every remesher attempt lost parts of all four models tried (sana_rill twice, courier, teal).
+1. **The check asked for places nobody can see** (pockets under hair and collar): the courier could not pass at all.
+2. **Tips of hair and collars collapse in every attempt**; more quads did not help. `mend_quads` puts them back.
+3. **The voxel copy glued fingers and holed the cape.** The remesher now gets the model's own surface (`big_copy`).
+4. **An arm under a cape was cut free through the cape.** `cloth_over` leaves such an arm in one piece and says so.
+5. **Sleeve colours on the cape:** Smart UV Project had put two layers on one spot (12,052 shared pixels, 676 after `part_overlaps`).
+Found in my own work, before publishing: early versions passed with webbed fingers and a damaged cape, seen only by eye, so
+the check now knows sides; five of the six test figures got no quads at all (needles, NOTES); and a perfect patch was refused
+when other damage lay within 20 cm, which left a notch in the cape and in the collar (points off after mending:
+626 to 51, 785 to 90, 187 to 18).
+Proof: `run_rig.py` with Blender 5.3.1 and Godot 4.8, RIG CHECK PASS: all six figures and all four models get quads
+(29,000 to 31,000 for the models, 98 % quads, 0 to 6 of 15,000 sample points lost), compared by eye with the old
+meshes (face, side, back, hand, running); new tests in `test_rig.QuadAttempts` (patches, borders, texture layers); full suite.
+Still open: mended tips have smaller quads than the rest; an arm under a cape pulls the cape along. No engine, API or
+graph change, so the real-ComfyUI check was not run. Not verified: the time on the owner's PC (two to four minutes on 4 cores here).

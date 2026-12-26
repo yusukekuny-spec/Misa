@@ -14,6 +14,10 @@
   exactly like the owner's (backtracking into pydantic) before and resolved after; new real-pip test
   RocmMetadataAfterOneCard; `python3 tests/run_tests.py misa.py` all pass.
 
+## 0.1.14
+- 2026-12-26: review round 22. Clean quads for generated characters: lost parts are mended, the head and hands are
+  remeshed bigger, texture layers no longer overlap, capes are not cut. Checks: see REVIEW_LOG round 22.
+
 ## 0.1.6
 - 2026-12-24: review round 13. Misa for other programs (Fyia): `--jsonl`, `--cancel`, exit codes 4 and 130, `docs/ADDON.md`.
   Checks: full suite 289 pass; `tests/real/run_addon.py` with real Godot, ComfyUI and Blender passes; rig check passes.

@@ -126,6 +126,15 @@ PC, Misa offers to tune again.
 
 # Changelog
 
+## New in 0.1.14
+- Rigged characters get a clean quad mesh where they fell back to triangles before (all three of your Sana Rill
+  characters did). The head and the hands get smaller quads, and thin parts the remesher loses, such as the tips of hair
+  or a collar, are put back.
+- Fixed: a sleeve's or a hand's colours could show up on the cloth above it (two parts shared one place in the texture).
+- An arm under a cape is no longer cut free straight through the cape. The cape stays whole and stretches with the arm.
+- Rigging takes longer: two to four minutes instead of about one.
+- For a model you already have: menu 6 -> *Rig a character*.
+
 ## New in 0.1.13
 - Pictures now also reach small creases, such as beside the nose, where the 3D model's own marks used to stay.
 
