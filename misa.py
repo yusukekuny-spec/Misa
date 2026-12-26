@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.1.10"
+MISA_VERSION = "0.1.11"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -9532,6 +9532,9 @@ def gate_candidate(path, tests_dir=None):
     return True, out.strip()
 
 
+LAUNCHER = "Misa.desktop"
+
+
 def update_misa(settings):
     """Misa's own update from its git origin: test the new version first, keep the old one for rollback."""
     try:
@@ -9543,7 +9546,10 @@ def update_misa(settings):
         ok(f"Misa {MISA_VERSION} is up to date.")
         return "current"
     clear_stale_git_lock(PATHS.root)
-    dirty = git_cmd("status", "--porcelain", "--untracked-files=no", cwd=PATHS.root).stdout.strip()
+    dirty = git_cmd("status", "--porcelain", "--untracked-files=no", cwd=PATHS.root).stdout.strip().splitlines()
+    # the desktop rewrites its launcher file (icon, "allow launching"): that is no reason to refuse an update
+    own_launcher = any(ln.split(None, 1)[-1] == LAUNCHER for ln in dirty)
+    dirty = "\n".join(ln for ln in dirty if ln.split(None, 1)[-1] != LAUNCHER)
     rolled_back = dirty.split() == ["M", "misa.py"] and _is_saved_version(os.path.join(PATHS.root, "misa.py"))
     if rolled_back:
         info("Misa runs a version restored with --rollback; it is replaced only by a NEWER version that passes its tests.")
@@ -9576,12 +9582,20 @@ def update_misa(settings):
             with open(live, "rb") as f:
                 keep = f.read()
             git_cmd("checkout", "--", "misa.py", cwd=PATHS.root)
+        launcher, mine = os.path.join(PATHS.root, LAUNCHER), None
+        if own_launcher and git_cmd("diff", "--quiet", "HEAD", f"origin/{br}", "--", LAUNCHER, cwd=PATHS.root).returncode:
+            if os.path.isfile(launcher):               # the new version brings a new launcher: keep a copy of this one
+                mine = os.path.join(PATHS.versions, f"{LAUNCHER}-{_stamp()}")
+                shutil.copy2(launcher, mine)
+            git_cmd("checkout", "HEAD", "--", LAUNCHER, cwd=PATHS.root)
         r = git_cmd("merge", "--ff-only", f"origin/{br}", cwd=PATHS.root, timeout=120)
         if r.returncode != 0:
             if keep is not None:   # never leave the bad version in place because the merge failed
                 with open(live + ".tmp", "wb") as f:
                     f.write(keep)
                 os.replace(live + ".tmp", live)
+            if mine:
+                shutil.copy2(mine, launcher)
             err("git could not update the files: " + r.stderr.strip()[-200:] + " (Misa was not changed).")
             return "failed"
         with contextlib.suppress(OSError):

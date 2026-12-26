@@ -279,3 +279,8 @@ Proof: full suite, 16 files, `test_rig.QuadAttempts` new; `run_pictures.py` PICT
 0.146 -> 0.031, was 0.040; a drawing shifted 4 % is not painted); the owner's raw model through Blender 5.3.1 and Godot 4.8.
 Still open: no clean quads for this model (fingers pinch, about 31 mm), so triangles are rigged; the measuring-tape ribbon
 is broken pieces in the generated shape itself, which painting cannot mend. Not verified: other multi-view characters.
+
+## Round 19 (2026-12-26, owner's first self-update, 0.1.8 to 0.1.10: "changed by hand ... M Misa.desktop"; 0.1.11)
+`update_misa` refused because the launcher file differed. Nothing in Misa writes it; most likely the desktop did. A launcher that
+differs no longer counts as a hand edit; every other tracked file still does. A newer launcher replaces it after a copy
+goes to `versions/`. Proof: `test_a_launcher_changed_by_the_desktop_does_not_block_the_update`, full suite.
