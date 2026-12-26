@@ -27,6 +27,7 @@ Ordered by value. The top unblocked item is worked on next. 0.1 details: `DONE_C
 - From the independent review (2026-12-19), later: immutable asset revisions (each re-check a new revision with its
   inputs; MISA-005), the Khronos glTF validator as an optional QA step (a new download: ask the owner first), a views
   manifest (views.json) next to view sets, a job state machine before any agent/MCP integration.
-- Rigging: DONE in 0.1.4 for standing characters (shape-based joints, Blender heat weights, QuadriFlow quads). Next for
-  it: a learned rigger (SkinTokens, MIT, 1.6 GB, see NOTES) for creatures, robes and finger bones; more clips.
+- Rigging: DONE in 0.1.4 for standing characters (shape-based joints, Blender heat weights, QuadriFlow quads).
+  0.1.5 added robes and skirts, arms that touch the body, and finger bones. Next: a learned rigger (SkinTokens, MIT,
+  1.6 GB, see NOTES) for creatures; hands on hips or crossed arms; more clips.
 - Later: collision shapes and LODs, PBR texture sets, batch jobs.

@@ -28,6 +28,32 @@ class Script(unittest.TestCase):
         self.assertEqual(t.count("{"), t.count("}"))
 
 
+    def test_fingers_have_the_same_names_on_both_sides(self):
+        tree = ast.parse(A.RIG_SCRIPT)
+        ns = {}
+        keep = [n for n in tree.body if getattr(n, "name", "") == "finger_bones" or
+                isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in ("FINGERS", "FINGER_SHARES")]
+        exec(compile(ast.Module(keep, []), "fingers", "exec"), ns)
+        names = [s + f + b for s in ("Left", "Right") for f in ns["FINGERS"] for b in ns["finger_bones"](f)]
+        self.assertEqual(sorted(names), sorted(A.FINGER_BONES))
+        self.assertEqual(len(set(names)), 30)
+        self.assertEqual(sorted(ns["FINGER_SHARES"]), sorted(ns["FINGERS"]))
+
+    def test_only_fingers_that_are_there_are_mapped(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        p = os.path.join(tmp, "a.glb")
+        G.make_glb(p, bones=list(A.HUMANOID_BONES) + ["LeftIndexDistal"])
+        self.assertEqual(A.glb_bones(p), A.HUMANOID_BONES + ("LeftIndexDistal",))
+        t = A.godot_rig_import("res://a.glb", A.glb_bones(p))
+        self.assertIn('"bone_map/LeftIndexDistal":&"LeftIndexDistal"', t)
+        self.assertNotIn("RightIndexDistal", t)
+        with open(p, "wb") as f:
+            f.write(b"not a model")
+        self.assertEqual(A.glb_bones(p), A.HUMANOID_BONES)
+        self.assertEqual(A.glb_bones(os.path.join(tmp, "none.glb")), A.HUMANOID_BONES)
+
+
 class Rig(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -82,6 +108,17 @@ class Rig(unittest.TestCase):
         self.quiet(A.send_to_godot, self.s, self.aid)
         with open(dest + ".import") as f:
             self.assertEqual(f.read(), "mine")                 # the person's import settings stay
+
+    def test_finger_bones_reach_the_project(self):
+        bones = list(A.HUMANOID_BONES) + [b for b in A.FINGER_BONES if b.startswith("Left")]
+        self.assertEqual(self.rig(rig_bones=bones)["verdict"], "pass")
+        self.assertIn("37 bones (fingers on one hand)", self.quiet(A.print_rig_summary, self.aid, {"verdict": "pass", "warnings": [], "fails": [],
+                      "blender": {"skin": {"bones": 37}, "bones": bones}}) or self.text.getvalue())
+        dest = self.quiet(A.send_to_godot, self.s, self.aid)
+        with open(dest + ".import") as f:
+            t = f.read()
+        self.assertIn("bone_map/LeftThumbMetacarpal", t)
+        self.assertNotIn("RightThumbMetacarpal", t)
 
     def test_a_failed_rig_leaves_the_model_alone(self):
         self.rig()

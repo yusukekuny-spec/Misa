@@ -1,6 +1,6 @@
 """Rig test figures with the REAL Blender and Godot, through Misa's own rig_asset, and measure the joints against the
 known ones. Usage: BLENDER=... GODOT=... python3 tests/real/run_rig.py <misa.py> <scratch dir> [pose or .glb ...]
-Poses: t a down sword (default: all; about a minute each on 4 cores). A .glb is rigged the same way, unmeasured.
+Poses: t a down sword close robe (default: all; about a minute each on 4 cores). A .glb is rigged the same way, unmeasured.
 Must end with RIG CHECK PASS."""
 import json, math, os, shutil, subprocess, sys
 here = os.path.dirname(os.path.abspath(__file__))
@@ -15,7 +15,7 @@ A.RT.noninteractive = True
 s = A.Settings()
 s["blender"], s["godot"] = os.environ["BLENDER"], os.environ["GODOT"]
 bad = 0
-for what in sys.argv[3:] or ["t", "a", "down", "sword"]:
+for what in sys.argv[3:] or ["t", "a", "down", "sword", "close", "robe"]:
     own = what.endswith(".glb")
     aid = A.asset_slug("rig_" + (os.path.splitext(os.path.basename(what))[0] if own else what)) + "_001"
     adir = os.path.join(A.PATHS.assets, aid)
@@ -44,12 +44,17 @@ for what in sys.argv[3:] or ["t", "a", "down", "sword"]:
     off = {j: round(100 * math.dist([a - b for a, b in zip(got[j], hips(got))], [k * (a - b) for a, b in zip(p, hips(truth))]), 1)
            for j, p in truth.items() if j in got}
     print("   joints off (cm):", json.dumps(off))
-    print("   ", json.dumps({x: rep.get(x) for x in ("steps", "quads", "quad_tries", "stretch", "maps")}))
+    print("   ", json.dumps({x: rep.get(x) for x in ("steps", "quads", "quad_tries", "stretch", "maps", "split", "fingers")}))
     print("   godot:", json.dumps({x: (rig.get("godot") or {}).get(x) for x in ("textures", "skeleton", "errors")}))
     clean = ((A.load_json(os.path.join(adir, "qa.json"), {}).get("blender") or {}).get("clean") or {})
-    problems = list(rig["fails"]) + [f"{j} is {v} cm off" for j, v in off.items() if v > 9]
+    problems = list(rig["fails"]) + [f"{j} is {v} cm off" for j, v in off.items() if v > 9 and not (what == "robe" and ("Leg" in j or "Foot" in j))]
+    seen = ((rig.get("godot") or {}).get("skeleton") or {}).get("bones")
+    if seen != len(rep.get("bones") or []):
+        problems.append(f"Godot sees {seen} bones, not {len(rep.get('bones') or [])}")
     if truth and (clean.get("parts"), clean.get("floaters_removed")) != (1, 0):
         problems.append(f"the clean-up saw UV patches as loose parts: {clean}")
+    if what == "close" and sorted(rep.get("split") or {}) != ["Left", "Right"]:
+        problems.append("the arms were not cut free")
     if truth and not rep.get("quads"):
         problems.append("no quad mesh")
     if truth and sorted((rig.get("godot") or {}).get("textures") or []) != ["albedo", "ao", "normal", "orm"]:

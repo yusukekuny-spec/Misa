@@ -185,6 +185,25 @@ measured figures at most 4.4 cm off; Godot: 22 bones, none missing, 3 looping cl
 Robe: no quads (all attempts lost parts), rigged as triangles, hem looks rough when running.
 Not verified: a real Pixal3D/TRELLIS.2 character (none available here), and how it looks in the Godot editor.
 
+## Round 12 (2026-12-24, owner: "Continue" - the limits left by round 11: robes, arms at the body, fingers)
+1. **Robes had no quads.** The cause was the hands, not the cloth: QuadriFlow's quads are one size, too coarse for the
+   fingers on a wide robe. Hands are remeshed 1.7x bigger and mapped back. Cloth weights depend on the place only.
+2. **An arm that touched the body was a guess** (hand joint about 23 cm off). Now cut free along the crease
+   (`split_arms`, `part_voxels`, `cut_solid`), said as a note. If the cut fails, the rig continues as in 0.1.4.
+3. **Finger bones**, only on hands whose fingers stand apart; Godot's names, mapped only when they exist.
+4. Found by the real runs and fixed: cuts that leaked over the shoulder; the voxel remesh closing the cut again; empty
+   boolean results; body skin following the arm next to a cut; spikes from fingers on a robe weighted as cloth; dark
+   specks in the baked maps (also in 0.1.4); a hand without fingers because its tip lay just outside the voxels.
+Proof: `python3 tests/run_tests.py misa.py` all pass (test_rig.py 3 new). `tests/real/run_rig.py` with real Blender
+5.3.1 + Godot 4.8: RIG CHECK PASS for 22 figures (6 generated poses, 16 parametric human bodies). Those runs were on
+builds just before the last two edits (the fallback, the fingertip); on the final code t, robe, man_down and man_tight
+pass again, and the joints and fingers of 14 bodies were found again. Every result has quads, 3 looping clips, no lost
+tracks, humanoid map applied. Joints on the generated figures with visible legs at most 4.1 cm off. The fallback was
+run with a cut made to fail: rigged, with the "not separate" note.
+Known limits: a hand sunk into the thigh with no crease is not cut free; crossed arms and hands on hips are not handled;
+the legs under a robe are placed by proportion (up to about 10 cm off, hidden).
+Not verified: a real Pixal3D/TRELLIS.2 character, and how it looks in the Godot editor.
+
 ## Round 15 (2026-12-26, owner's first Pixal3D download: MoGe failed with "No such file or directory")
 1. `geometry_estimation` was missing from `MODEL_DIRS`, so `models/geometry_estimation` was never created and
    `download` could not open its `.part` file. It was the only starter or 3D-role folder missing. Added (it is now also
