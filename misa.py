@@ -7031,6 +7031,16 @@ def part_overlaps(me, grid=4096):
     return split
 
 
+def merge_bake_pass(best, now, normal):
+    """Prefer the closest valid hit. A rejected normal must leave room for the next ray."""
+    free = best[:, 3] < 0.5
+    accept = free & (now[:, 3] >= 0.5)
+    if normal:
+        accept &= now[:, 2] >= 0.55  # same tangent-space validity check as fill_gaps
+    best[accept] = now[accept]
+    return int(accept.sum())
+
+
 def bake_textures(src, dst, height, inner):
     """New UVs for the quad mesh, then colour, metallic/roughness/occlusion and normals baked from the source."""
     select_only(dst)
@@ -7105,14 +7115,16 @@ def bake_textures(src, dst, height, inner):
             t.links.new((bs if name == "normal" else em).outputs[0], out.inputs["Surface"])
         # from close by first: from further off, a ray to the cheek stops at the hair in front of it
         best = np.zeros((px * px, 4), dtype=np.float32)
+        counts = rep.setdefault("bake_pass_pixels", {})[name] = {}
         for out_, ray in ((0.001, 0.0025), (0.003, 0.007), (0.008, 0.03)):
             bpy.ops.object.bake(type=kind, use_selected_to_active=True, cage_extrusion=height * out_,
                                 max_ray_distance=height * ray, margin=0 if ray < 0.03 else max(4, px // 128))
             now = np.empty(px * px * 4, dtype=np.float32)
             img.pixels.foreach_get(now)
             now = now.reshape(-1, 4)
-            free = best[:, 3] < 0.5
-            best[free] = now[free]
+            key = "close" if ray < 0.003 else "medium" if ray < 0.03 else "far_with_margin"
+            counts[key] = merge_bake_pass(best, now, name == "normal")
+        counts["unfilled_including_background"] = int((best[:, 3] < 0.5).sum())
         img.pixels.foreach_set(best.ravel())
         img.update()
         fill_gaps(img, name == "normal")
