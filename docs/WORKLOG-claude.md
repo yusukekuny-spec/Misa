@@ -74,5 +74,6 @@
   add-on checks with the real programs (details: REVIEW_LOG round 17).
 - 2026-12-26: 0.1.10, review round 18. Multi-view pictures are painted whole after being lined up; a bad quad attempt no longer
   ends the others. (0.1.9 is the model download pull request.) Checks: full suite, `run_pictures.py`, the owner's model.
-- 2026-12-26: 0.1.11, review round 19. Model check names missing/unfinished files per 3D set, menu 1 takes a folder of views,
+- 2026-12-26: 0.1.11, review round 19. A changed `Misa.desktop` no longer blocks Misa's own update. Checks: full suite.
+- 2026-12-26: 0.1.12, review round 20. Model check names missing/unfinished files per 3D set, menu 1 takes a folder of views,
   menu 5 crash fixed. 0.1.9 was never published. Checks: full suite.

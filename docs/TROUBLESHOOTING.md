@@ -63,6 +63,7 @@ ignored on purpose), `logs/misa-selftest-*.txt`. Menu 10 (Status) lists what is 
 | "a program could not be started (noexec ...)" | the drive is mounted `noexec`, or permissions | remount without `noexec`, or move the folder |
 | Engine stopped working after moving the folder to another PC | the Python environment was made for the other system | Misa notices at start and offers Repair (the pip cache makes it quick) |
 | "cannot reach Misa's origin ... needs a sign-in" | the Misa repository is private and this folder has no sign-in | menu 7 -> Misa itself: enter your GitHub user name and a read-only fine-grained token (Contents: read); or make the repository public |
+| "Misa's own files were changed by hand here" with only `Misa.desktop` (0.1.10 and older) | the desktop rewrote the launcher | in the Misa folder: `cp Misa.desktop Misa.desktop.bak; git checkout -- Misa.desktop`, then update again |
 | "this misa.py is not one of the published versions" | a ZIP copy whose misa.py was edited by hand | Misa leaves it alone; download a fresh ZIP, or undo the edit |
 | An update made things worse | | it should have been rolled back automatically; if not, `cd bin/ComfyUI && git checkout <old tag>` then Repair engine; for Misa itself `./misa.sh --rollback` |
 | "Misa is already open for this folder" | another Misa window or a running job | close it; `--status` and `--report` work alongside |

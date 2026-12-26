@@ -280,11 +280,16 @@ Proof: full suite, 16 files, `test_rig.QuadAttempts` new; `run_pictures.py` PICT
 Still open: no clean quads for this model (fingers pinch, about 31 mm), so triangles are rigged; the measuring-tape ribbon
 is broken pieces in the generated shape itself, which painting cannot mend. Not verified: other multi-view characters.
 
-## Round 19 (2026-12-26, owner interrupted a download and asked how to check that every file is there; 0.1.11)
+## Round 19 (2026-12-26, owner's first self-update, 0.1.8 to 0.1.10: "changed by hand ... M Misa.desktop"; 0.1.11)
+`update_misa` refused because the launcher file differed. Nothing in Misa writes it; most likely the desktop did. A launcher that
+differs no longer counts as a hand edit; every other tracked file still does. A newer launcher replaces it after a copy
+goes to `versions/`. Proof: `test_a_launcher_changed_by_the_desktop_does_not_block_the_update`, full suite.
+
+## Round 20 (2026-12-26, owner interrupted a download and asked how to check that every file is there; 0.1.12)
 1. *Check every model file* listed only finished files, never `.part` files, and its last line "every TRELLIS.2 file is
    there" said nothing about Pixal3D multi-view. `check_sets_3d` now names missing, unfinished and damaged files per set.
 2. Menu 1 offered "a folder/.zip of views" but answered a folder with "Not found" (`isfile`); `make_3d` could read it.
 3. Found on the way: menu 5 raised KeyError when Pixal3D was complete without the TRELLIS.2 diffusion model.
 Proof: `test_review011.ModelCheck` (4) and `MenuTakesAFolder`; they fail on the 0.1.8 `misa.py`; full suite passes, run
-again after merging 0.1.10 (this was pull request 7, first numbered 0.1.9, which was never published).
+again after merging 0.1.10 and pull request 9 (0.1.11) (this was pull request 7, first numbered 0.1.9, which was never published).
 No engine, API or graph change, so the real-ComfyUI check was not run.
