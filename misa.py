@@ -8269,29 +8269,68 @@ def make_clips(arm_ob, J, marks):
     rep["clips"] = made
 
 
-def pose_stretch(obj, arm_ob):
-    """How far the skin stretches in the walk and run: long edges mean parts that stick to the wrong bone."""
-    dg = bpy.context.evaluated_depsgraph_get
-    e = edges_np(obj.data)
+def scan_motion(obj, arm, actions):
+    """Measure evaluated edges against undeformed geometry. Restore the caller's action and time."""
+    scene = bpy.context.scene
+    anim = arm.animation_data
+    saved = anim.action, anim.use_nla, scene.frame_current, scene.frame_subframe
+    edges = edges_np(obj.data)
+    base = verts_np(obj.data)
 
-    def lengths():
-        ev = obj.evaluated_get(dg())
-        p = verts_np(ev.data)
-        return np.linalg.norm(p[e[:, 0]] - p[e[:, 1]], axis=1), p
-    l0, _ = lengths()
-    floor = np.median(l0)
-    out = {}
-    for clip, frame in (("walk-loop", 8), ("run-loop", 5)):
-        arm_ob.animation_data.action = bpy.data.actions[clip]
-        bpy.context.scene.frame_set(frame)
-        l1, p = lengths()
-        out[clip] = {"stretched_edges": round(float((l1 > 2.5 * np.maximum(l0, floor)).mean()), 5),
-                     "worst": round(float((l1 / np.maximum(l0, floor)).max()), 1)}
-    arm_ob.animation_data.action = None
-    bpy.context.scene.frame_set(0)
-    rep["stretch"] = out
-    if max(v["stretched_edges"] for v in out.values()) > 0.01:
-        rep["warnings"].append("some skin stretches a lot when it walks or runs; look at the rig previews")
+    def lengths(points):
+        return np.linalg.norm(points[edges[:, 0]] - points[edges[:, 1]], axis=1)
+
+    rest = lengths(base)
+    if not len(rest) or not np.isfinite(rest).all() or np.median(rest) <= 0:
+        raise ValueError("invalid bind mesh")
+    ref = np.maximum(rest, np.median(rest))
+    result = {}
+    try:
+        anim.use_nla = False
+        for action in actions:
+            anim.action = action
+            start, end = map(float, action.frame_range)
+            if end - start > 10000:
+                raise ValueError("clip exceeds replay limit")
+            times = {start, end, *range(math.ceil(start), math.floor(end) + 1)}
+            # Blender 4.4+ stores action curves in channel bags.
+            if getattr(action, "layers", None):
+                curves = [fc for layer in action.layers for strip in layer.strips
+                          for bag in strip.channelbags for fc in bag.fcurves]
+            else:
+                curves = action.fcurves
+            times.update(float(k.co.x) for fc in curves for k in fc.keyframe_points if start <= k.co.x <= end)
+            worst, counts, trace = -1, 0, []
+            for t in sorted(times):
+                scene.frame_set(math.floor(t), subframe=t - math.floor(t))
+                mesh = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+                if len(mesh.vertices) != len(base):
+                    raise ValueError("vertex count changed during animation")
+                ratio = lengths(verts_np(mesh)) / ref
+                if not np.isfinite(ratio).all():
+                    raise ValueError("nonfinite animated geometry")
+                j = int(ratio.argmax())
+                n = int((ratio > 2.5).sum())
+                counts = max(counts, n)
+                trace.append([float(t), round(float(ratio[j]), 5), n])
+                if ratio[j] > worst:
+                    worst, frame, edge = float(ratio[j]), float(t), j
+            result[action.name] = dict(worst=round(worst, 4), frame=frame, edge=edges[edge].tolist(),
+                                       bind_xyz=base[edges[edge]].mean(0).round(5).tolist(),
+                                       stretched_edges=round(counts / len(edges), 7), max_count=counts,
+                                       samples=len(trace), trace=trace)
+    finally:
+        anim.action, anim.use_nla = saved[:2]
+        scene.frame_set(saved[2], subframe=saved[3])
+    return result
+
+
+def pose_stretch(obj, arm_ob):
+    actions = [bpy.data.actions[name] for name in ("idle-loop", "walk-loop", "run-loop")]
+    rep["stretch"] = scan_motion(obj, arm_ob, actions)
+    for clip, row in rep["stretch"].items():
+        if row["max_count"]:
+            rep["warnings"].append(f"{clip}: inspect skin near frame {row['frame']:g}, peak stretch {row['worst']:.2f}x")
 
 
 def rest_pose(arm_ob):
@@ -9076,9 +9115,26 @@ def offer_pixal3d(settings):
         info("Later: menu 5 -> Download a starter model -> Pixal3D 3D set.")
 
 
+def new_character(settings, hw, create, *args, **kwargs):
+    """Menu-only preset. Never persist this asset's height into settings or another job."""
+    saved = RT.overrides
+    default = saved.get("size_m", character_preset(settings).get("size_m", settings["size_m"]))
+    while True:
+        height = ask("Character height in metres (including hair and shoes)", default)
+        why = setting_problem("size_m", height)
+        if not why:
+            break
+        warn(why)
+    try:
+        RT.overrides = dict(saved, kind_3d="character", size_axis_3d="height", size_m=height)
+        return create(settings, hw, *args, **kwargs)
+    finally:
+        RT.overrides = saved
+
+
 def act_make3d(settings, hw):
     """Menu 1: picture -> game-ready 3D model."""
-    print(c("  Picture to 3D", "b") + c("  (one object on a plain background works best: whole object, no cut-off parts)", "dim"))
+    print(c("  Create a character", "b") + c("  (one full figure on a plain background, including hair and feet)", "dim"))
     if not ensure_engine(settings, hw):
         return pause()
     _, miss = models_3d(settings)
@@ -9098,7 +9154,7 @@ def act_make3d(settings, hw):
     base = os.path.basename(os.path.abspath(pic))          # abspath: a dragged folder can end with "/"
     name = ask("Name for the asset (letters, numbers, _)",
                asset_slug(base if os.path.isdir(pic) else os.path.splitext(base)[0]))
-    aid = make_3d(settings, hw, pic, name=name)
+    aid = new_character(settings, hw, make_3d, pic, name=name)
     if aid:
         qa = load_json(os.path.join(PATHS.assets, aid, "qa.json"), {})
         if isinstance(qa, dict) and qa.get("previews") and settings.get("open_images"):
@@ -9121,7 +9177,11 @@ def prompt_to_3d(settings, hw, prompt, count=4, seed=None, name=None):
         print("    Prompt to 3D needs a picture model as well (menu 5 -> Download a starter model).")
         return None
     info(f"Making {count} reference picture(s) with {mi['name']} ...")
-    files = generate_once(settings, hw, PROMPT3D_STYLE.format(p=prompt), PROMPT3D_NEG, seed=seed, count=count, mi=mi, comps=comps)
+    style = PROMPT3D_STYLE
+    if RT.overrides.get("kind_3d") == "character":
+        style = ("{p}, one full-body character, neutral front view, relaxed A pose, hands clear of torso, "
+                 "hair and shoes entirely visible, plain light grey background, soft even light")
+    files = generate_once(settings, hw, style.format(p=prompt), PROMPT3D_NEG, seed=seed, count=count, mi=mi, comps=comps)
     if not files:
         return None
     pick = 0
@@ -9148,9 +9208,9 @@ def act_pictures(settings, hw):
         if i is None:
             return
         if i == 0:
-            p = ask("Describe the object (for example: a wooden treasure chest with iron bands)", "")
+            p = ask("Describe the character, clothing and hairstyle", "")
             if p:
-                prompt_to_3d(settings, hw, p)
+                new_character(settings, hw, prompt_to_3d, p)
             pause()
         elif i == 1:
             act_generate(settings, hw)
@@ -11480,7 +11540,7 @@ def act_report(settings, hw):
 HELP = """Misa {ver} - local AI 3D game assets (Pixal3D/TRELLIS.2 in ComfyUI, Blender, Godot), offline and self-adjusting
 
 Menu
-  1  Picture to 3D  a picture of one object -> textured game model (GLB) with previews, a .blend and a QA report
+  1  Create a character  reference pictures -> textured game model (GLB) with previews, a .blend and a QA report
   2  ComfyUI GUI    ComfyUI's own node editor in your browser (Enter in this window closes it)
   3  Server         ComfyUI in the background for other programs (API at http://127.0.0.1:8188)
   4  Pictures       prompt to 3D (reference pictures first, you pick one), make pictures, run saved workflows
@@ -11499,7 +11559,7 @@ Command line
                      [--no-texture] [--size-m METRES] [--engine3d pixal3d|trellis2]
                      [--kind auto|character|object] [--no-rig] [--send]
                                      picture (or a turnaround sheet) -> assets/<name>_001/exports/<name>_001.glb
-  ./misa.sh --prompt3d "a wooden treasure chest" [--count N] [--seed N] [...]   prompt -> pictures -> 3D (needs a picture model)
+  ./misa.sh --prompt3d "a courier with a ponytail" --kind character [--count N] [--seed N] [...]   prompt -> pictures -> 3D (needs a picture model)
   ./misa.sh --make3d NAME.zip | FOLDER | NAME_front.png      views named NAME_front/_left/_back/_right.png together
   ./misa.sh --picture-prompt         the prompt to give an image AI so its pictures suit Misa (also menu 9 -> P)
   ./misa.sh --send ASSET [--godot-project PATH]   copy an asset's GLB into your Godot project (res://assets/misa/)
@@ -11525,7 +11585,7 @@ bin/ (ComfyUI + Python, Blender, Godot), versions/. More: README.md and docs/.""
 
 
 PICTURE_PROMPT = """Create 3D-modeling reference images of: [ASSET NAME] - [DESCRIPTION]
-Asset type: [character | monster/creature | prop | weapon | vehicle | building/structure]
+Asset type: [character | monster/creature]
 
 DELIVERY
 - 4 separate PNG files, one view each (never several views in one image):
@@ -11533,7 +11593,7 @@ DELIVERY
     [asset-name]_left.png
     [asset-name]_back.png
     [asset-name]_right.png
-  asset-name: lowercase letters, digits and underscores only (e.g. sana, cave_troll, oak_chest).
+  asset-name: lowercase letters, digits and underscores only (e.g. sana, cave_troll).
 - If you can send files as a bundle, put the 4 PNGs in [asset-name].zip with no folders inside.
 - If you can only make one image, make [asset-name]_front.png alone.
 
@@ -11542,8 +11602,6 @@ THE FOUR VIEWS (all four show the same moment, same pose, same scale, same posit
 - left: the asset turned so its OWN LEFT side faces the camera (it looks toward the image's left edge).
 - back: the asset seen from directly behind.
 - right: its OWN RIGHT side faces the camera (it looks toward the image's right edge).
-- For an object with no clear front (a barrel, a rock), pick its most interesting side as the front
-  and turn it 90 degrees for each next view.
 
 EVERY IMAGE
 - Square, 2048 x 2048 px (at least 1024), PNG.
@@ -11561,14 +11619,11 @@ EVERY IMAGE
 BY ASSET TYPE
 - Character / humanoid: A-pose, arms 30-45 degrees from the body, hands open with fingers slightly
   apart, legs slightly apart, feet flat and fully visible. Neutral face, mouth closed, eyes open,
-  looking straight ahead. Hair, capes and loose cloth close to the body.
+  looking straight ahead. Keep a visible gap between arms and torso. Keep the hairline and eyes clear.
+  Separate sleeves from capes where possible. Omit removable accessories unless requested.
 - Monster / creature: neutral standing pose on all its legs, limbs slightly apart so none overlap
   in the front view, mouth closed, tail, wings and tentacles relaxed and visible (wings half-open),
   feet or paws fully visible. For a four-legged creature the left and right views are the most important.
-- Prop / weapon / tool: the object alone, upright in its natural resting orientation (a sword
-  point-down or lying flat, a chest closed), no hands holding it, no stand.
-- Vehicle: wheels or legs on the same level, doors and hatches closed, nothing moving.
-- Building / structure: the whole thing in view, no terrain around it, no people.
 
 DO NOT
 - Do not put several views, a turnaround sheet, a colour palette or notes in one image.
@@ -11609,7 +11664,7 @@ SETTING_ROWS = [  # (label, key, advanced)
     ("Tiled decode", "vae_tiled", False), ("Open finished pictures", "open_images", False),
     ("Automatic ComfyUI updates", "auto_update", False), ("Misa self-update check", "misa_update", False),
     ("Offline mode", "offline", False), ("Load custom nodes", "custom_nodes", False),
-    ("3D: TRELLIS.2 file", "model_3d", True), ("3D: engine", "engine_3d", True), ("3D: kind of asset", "kind_3d", True),
+    ("3D: TRELLIS.2 file", "model_3d", True), ("3D: engine", "engine_3d", True), ("Legacy CLI: asset kind", "kind_3d", True),
     ("3D: rig characters", "rig_3d", True), ("3D: colours from the picture", "match_picture_3d", True), ("Blender program", "blender", True), ("Godot program", "godot", True),
     ("AMD hipBLASLt", "hipblaslt", True), ("Misa update source", "misa_origin", True),
     ("Attention", "attention", True), ("VAE precision", "vae_precision", True), ("Reserve graphics memory (GB)", "reserve_vram_gb", True),
@@ -11938,7 +11993,7 @@ def reset_settings(settings):
 # Main menu
 # --------------------------------------------------------------------------
 MENU = [
-    ("Picture to 3D (game-ready model for Godot)", act_make3d),
+    ("Create a character from pictures (Godot)", act_make3d),
     ("ComfyUI GUI (node editor in the browser)", act_gui),
     ("ComfyUI server in the background (API)", act_server),
     ("Pictures: prompt to 3D, make pictures, saved workflows", act_pictures),

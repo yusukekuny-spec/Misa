@@ -5,7 +5,7 @@ text with `./misa.sh --picture-prompt` or menu 9 (Help) -> P.
 
 ```
 Create 3D-modeling reference images of: [ASSET NAME] - [DESCRIPTION]
-Asset type: [character | monster/creature | prop | weapon | vehicle | building/structure]
+Asset type: [character | monster/creature]
 
 DELIVERY
 - 4 separate PNG files, one view each (never several views in one image):
@@ -13,7 +13,7 @@ DELIVERY
     [asset-name]_left.png
     [asset-name]_back.png
     [asset-name]_right.png
-  asset-name: lowercase letters, digits and underscores only (e.g. sana, cave_troll, oak_chest).
+  asset-name: lowercase letters, digits and underscores only (e.g. sana, cave_troll).
 - If you can send files as a bundle, put the 4 PNGs in [asset-name].zip with no folders inside.
 - If you can only make one image, make [asset-name]_front.png alone.
 
@@ -22,8 +22,6 @@ THE FOUR VIEWS (all four show the same moment, same pose, same scale, same posit
 - left: the asset turned so its OWN LEFT side faces the camera (it looks toward the image's left edge).
 - back: the asset seen from directly behind.
 - right: its OWN RIGHT side faces the camera (it looks toward the image's right edge).
-- For an object with no clear front (a barrel, a rock), pick its most interesting side as the front
-  and turn it 90 degrees for each next view.
 
 EVERY IMAGE
 - Square, 2048 x 2048 px (at least 1024), PNG.
@@ -41,14 +39,11 @@ EVERY IMAGE
 BY ASSET TYPE
 - Character / humanoid: A-pose, arms 30-45 degrees from the body, hands open with fingers slightly
   apart, legs slightly apart, feet flat and fully visible. Neutral face, mouth closed, eyes open,
-  looking straight ahead. Hair, capes and loose cloth close to the body.
+  looking straight ahead. Keep a visible gap between arms and torso. Keep the hairline and eyes clear.
+  Separate sleeves from capes where possible. Omit removable accessories unless requested.
 - Monster / creature: neutral standing pose on all its legs, limbs slightly apart so none overlap
   in the front view, mouth closed, tail, wings and tentacles relaxed and visible (wings half-open),
   feet or paws fully visible. For a four-legged creature the left and right views are the most important.
-- Prop / weapon / tool: the object alone, upright in its natural resting orientation (a sword
-  point-down or lying flat, a chest closed), no hands holding it, no stand.
-- Vehicle: wheels or legs on the same level, doors and hatches closed, nothing moving.
-- Building / structure: the whole thing in view, no terrain around it, no people.
 
 DO NOT
 - Do not put several views, a turnaround sheet, a colour palette or notes in one image.

@@ -6,7 +6,11 @@
 - [Character engine design and research](docs/character-engine-plan.md)
 - [Separate prop and environment engine handover](docs/Props-Environments-Handover.md)
 
-## Current release guide
+- [Offline character replay and migration guide](docs/replay.md)
+
+## Stock 0.1.14 release guide (legacy)
+
+The development menu now creates characters from images or prompts and asks for height. The following historical instructions describe the stock release.
 
 **A portable, offline-first local AI for making 3D game assets.** Misa is one numbered menu that turns a picture (or a
 prompt) into a game-ready 3D model for Godot, on your own graphics card: [ComfyUI](https://github.com/Comfy-Org/ComfyUI)

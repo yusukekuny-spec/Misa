@@ -1,6 +1,6 @@
 # Misa | Character creator checklist
 
-26 December 2026 • Working release 0.1.14 • **Next task 0.1** • First visual milestone at the end of phase 3
+26 December 2026 • Working release 0.1.14 • **Next task 0.2** • First visual milestone at the end of phase 3
 
 Misa creates characters exclusively. Faces, hair, bodies, clothing, character-bound accessories, expressions and animation belong here. Standalone items, buildings, terrain and scenes belong to the future engine. Existing object support remains in the old release while we migrate. Keep the portable, offline workflow and support AMD across GPU models.
 
@@ -16,12 +16,14 @@ Misa creates characters exclusively. Faces, hair, bodies, clothing, character-bo
 
 ## 0 — Establish a reliable baseline
 
-- [ ] **0.1** Replay 001 and 002 from their saved GLBs without starting ComfyUI. Save fixed-angle face, hair, body and motion comparisons.
+- [x] **0.1** Replay 001 and 002 from their saved GLBs without starting ComfyUI. Save fixed-angle face, hair, body and motion comparisons.
 - [ ] 0.2 Compare stock and development branches on identical inputs. Verify projection, normal recovery, arm-fallback checks and AMD planning before integrating them.
 - [ ] 0.3 Cache each step and record input hashes, seed, versions, device, memory samples and timing. Test resume and rollback.
 - [ ] 0.4 Make character creation the only new-project path. Move object examples and workflows to the separate archive. Document legacy project access and test migration before removing existing commands.
-- [ ] 0.5 Automate all-frame checks. Catch a deliberately broken pose and the 001 arm failure without rejecting 002 for a lost cut.
-- [ ] **Deliver** a replayable benchmark with a comparison sheet, worst-frame heat map and regression report.
+- [x] 0.5 Automate all-frame checks. Catch a deliberately broken pose and the 001 arm failure without rejecting 002 for a lost cut.
+- [x] **Deliver** a replayable benchmark with a comparison sheet, worst-frame heat map and regression report.
+
+**Phase 0 evidence** — [Replay instructions and results](replay.md). The development menu creates characters and the old prompt is archived. CLI compatibility remains. Replay cache resume and rollback are verified for saved GLBs. Full upstream caching, production migration checks, matched bake review and hardware verification are open.
 
 ## 1 — Make the character consistent across outfits
 
