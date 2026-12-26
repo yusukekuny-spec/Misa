@@ -87,7 +87,7 @@ It is Airi's design with ComfyUI as the engine; where the two match, the same ru
   structures never raise), Godot exit codes (fake Godot `import_exit`/`check_exit`), unknown free memory, the GPU
   check naming Pixal3D, view zips (two sets refused, size/entry limits counted while unpacking, links, duplicate
   names), an update without tests refused, pinned Hugging Face commits. QA fail-closed and the strict `--engine3d`
-  flow are in `test_3d.py`; the one-card ROCm metadata fix with real pip in `test_gpucheck.RocmMetadataAfterOneCard`.
+  flow are in `test_3d.py`; also the model check's 3D sets and menu 1's folder of views; the one-card ROCm metadata fix with real pip in `test_gpucheck.RocmMetadataAfterOneCard`.
 - `test_flow.py` also runs every flow again from a folder with spaces and non-English characters (`OddPathFlow`).
 - `tests/fake/fake_comfy.py`: the fake ComfyUI (same options, same HTTP API, real PNGs, and real GLBs from
   `glb_tools.py` for graphs with SaveGLB, answered under "3d" like ComfyUI's SaveGLB). `fake_blender.py` and

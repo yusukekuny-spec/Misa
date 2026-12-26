@@ -270,5 +270,78 @@ class PinnedModels(Base):
                     self.assertIn((repo, path), A.HF_PINNED, (st["id"], path))
 
 
+class ModelCheck(Base):
+    """Menu 5 -> Check every model file: names what is missing or unfinished in each 3D set."""
+    def check(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            A.check_models(A.Settings(), {})
+        return out.getvalue()
+
+    def part(self, *rel):
+        p = os.path.join(A.PATHS.models, *rel) + ".part"
+        with open(p, "wb") as f:
+            f.truncate(2 * 2**30)                             # sparse: no real space used
+
+    def test_roles_match_the_starter_files(self):
+        roles = {r for r, _, _, _ in A.ROLES_3D + A.ROLES_PIXAL3D}
+        L.write_3d_set(A.PATHS.models, pixal3d=True, multiview=True)
+        found = A.scan_3d()
+        for sid, _, rs, _ in A.SETS_3D:
+            files = next(s for s in A.STARTER if s["id"] == sid)["files"]
+            self.assertEqual(len(files), len(rs))
+            for (_, path, _), role in zip(files, rs):
+                self.assertIn(role, roles)
+                self.assertEqual([m["name"] for m in found[role]], [os.path.basename(path)])
+
+    def test_an_interrupted_multiview_download_is_named(self):
+        L.write_3d_set(A.PATHS.models)
+        self.part("diffusion_models", "pixal3d_multiview_int8_convrot.safetensors")
+        self.part("checkpoints", "sd_xl_base_1.0.safetensors")
+        out = self.check()
+        self.assertIn("TRELLIS.2 3D set: complete (5 files)", out)
+        self.assertIn("unfinished: diffusion_models/pixal3d_multiview_int8_convrot.safetensors (2.0 GiB of 5.2 GiB)", out)
+        self.assertIn("Pixal3D 3D set: not installed", out)
+        self.assertIn("unfinished download: checkpoints/sd_xl_base_1.0.safetensors.part (2.0 GiB so far)", out)
+        self.assertEqual(out.count("pixal3d_multiview_int8"), 1)
+
+    def test_missing_damaged_and_complete(self):
+        self.assertIn("missing: vae/trellis_2_shape_vae_bf16.safetensors (1.0 GiB)", self.check())      # nothing yet
+        L.write_3d_set(A.PATHS.models, pixal3d=True, multiview=True)
+        out = self.check()
+        for label in ("TRELLIS.2 3D set", "Pixal3D multi-view", "Pixal3D 3D set"):
+            self.assertIn(label + ": complete", out)
+        self.assertNotIn("missing", out)
+        with open(os.path.join(A.PATHS.models, "geometry_estimation", "moge_2_vitl_normal_fp16.safetensors"), "wb") as f:
+            f.write(b"x")
+        self.assertIn("damaged: geometry_estimation/moge_2_vitl_normal_fp16.safetensors", self.check())
+
+    def test_models_menu_with_pixal3d_but_no_trellis2_diffusion_model(self):
+        L.write_3d_set(A.PATHS.models, pixal3d=True)
+        os.remove(os.path.join(A.PATHS.models, "diffusion_models", "trellis_2_int8_convrot.safetensors"))
+        out = io.StringIO()
+        with mock.patch.object(A, "choose", lambda *a: None), contextlib.redirect_stdout(out):
+            A.act_models(A.Settings(), {"gpus": []})
+        self.assertIn("Pixal3D ready (pixal3d_int8_convrot.safetensors)", out.getvalue())
+
+
+class MenuTakesAFolder(Base):
+    def test_menu_1_passes_a_folder_and_a_zip_on(self):
+        d = os.path.join(self.tmp, "sana rill")
+        os.makedirs(d)
+        z = os.path.join(self.tmp, "sana_rill.zip")
+        open(z, "w").close()
+        made = []
+        for given in (d + "/", z, os.path.join(self.tmp, "nothing")):
+            with mock.patch.multiple(A, ensure_engine=lambda *a: True, models_3d=lambda s: ({}, []), ready_3d=lambda s: True,
+                                     offer_pixal3d=lambda s: None, ask_picture=lambda *a: given, pause=lambda *a: None,
+                                     ask=lambda q, default="": default,
+                                     make_3d=lambda s, h, pic, name=None: made.append((pic, name))), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                A.act_make3d(A.Settings(), {})
+        self.assertEqual(made, [(d + "/", "sana_rill"), (z, "sana_rill")])
+        self.assertIn("Not found", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

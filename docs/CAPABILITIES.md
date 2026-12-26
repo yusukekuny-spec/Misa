@@ -1,6 +1,6 @@
 # Misa: capabilities and technical details
 
-Misa 0.1.11 as of 2026-12-26. Misa is a portable, offline-first local AI that turns pictures,
+Misa 0.1.13 as of 2026-12-26. Misa is a portable, offline-first local AI that turns pictures,
 view sets or prompts into game-ready 3D models (GLB) for Godot. It runs on your own graphics card.
 
 ## At a glance

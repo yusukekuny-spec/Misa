@@ -42,6 +42,7 @@ ignored on purpose), `logs/misa-selftest-*.txt`. Menu 10 (Status) lists what is 
 | "the graphics card ran out of memory" | picture too big, model too big | Misa retries by itself (tiled decode, fp8 weights, low-memory mode, smaller picture) and remembers what worked; run Tune; close other programs that use the card |
 | Black pictures | half-precision VAE on some cards | Misa switches to a full-precision VAE by itself; if it says that did not help, the model file or prompt is the problem |
 | "Port 8188 is used by another program" | a ComfyUI you started yourself, or another app | Misa uses the next free port this time; or change Manual Settings -> Port (advanced) |
+| A download was interrupted; is everything there? | Ctrl+C, a closed window or a power cut | menu 5 -> Check every model file names missing and unfinished files; choosing the same set again keeps finished files and continues the unfinished one |
 | "the model file is damaged" / "cut short" | download or copy not finished | download/copy it again; menu 5 -> Check shows every file |
 | "the download stopped at ... run it again to continue" | the connection broke | run the same download again: it continues from the `.part` file instead of starting over |
 | "moge_2_vitl_normal_fp16.safetensors: No such file or directory" | Misa 0.1.4 and older did not create `models/geometry_estimation` | update Misa (menu 7), or run `mkdir -p models/geometry_estimation` in the Misa folder; then menu 5 -> Download a starter model -> Pixal3D 3D set (finished files are kept) |

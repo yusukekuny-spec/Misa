@@ -93,7 +93,8 @@ Or copy your own `.safetensors` files:
 | FLUX.2 | Mistral 3 (dev) or Qwen3-4B/8B (klein) | FLUX.2 VAE |
 
 Menu 5 -> *Check every model file* tells you what each file is, whether it is damaged or cut short (an unfinished copy
-or download), and what a model still needs. LoRAs go into `models/loras/` and are chosen under Manual Settings.
+or download), and what a model still needs. It ends with the 3D sets: complete, or which
+files are missing or unfinished. LoRAs go into `models/loras/` and are chosen under Manual Settings.
 
 Models Misa recognises but has no quick recipe for (FLUX.3, HiDream, video models, inpainting models, ...) work in the
 ComfyUI GUI (menu 2).
@@ -125,8 +126,16 @@ PC, Misa offers to tune again.
 
 # Changelog
 
-## New in 0.1.11
+## New in 0.1.13
 - Pictures now also reach small creases, such as beside the nose, where the 3D model's own marks used to stay.
+
+## New in 0.1.12
+- Menu 5 -> *Check every model file* ends with each 3D set (TRELLIS.2, Pixal3D multi-view, Pixal3D): complete, or which
+  files are missing, damaged or only partly downloaded, with their sizes.
+- Menu 1 takes a folder of views, as it says; before, a folder was answered with "Not found" (a .zip already worked).
+- Fixed: menu 5 crashed when Pixal3D was complete but the TRELLIS.2 diffusion model was not there.
+
+## New in 0.1.11
 - Fixed: the update of Misa itself stopped with "changed by hand" when only `Misa.desktop`, the launcher, was different
   (the desktop can rewrite it). Your launcher is kept; if a new version brings a new one, yours is copied to `versions/`.
 
