@@ -5761,6 +5761,9 @@ def do_pictures(obj):
         out["views"][v["view"]].update(agrees=round(agree, 3), moved=round(far, 4))
         v.update(at=at, x=x, y=y, lines_up=agree > 0.87 and far < 0.019,
                  good=box_blur(shrink(on & v["inner"] & ~(v["behind"] & odd), 1).astype(np.float32), 3))
+        # how the surface around a texel faces the camera: a crease beside the nose belongs to the face, not to a side view
+        turn, _on = as_seen(v, np.repeat(v["cos"][:, None], 3, 1).astype(np.float32))
+        v["facing"] = bilinear(box_blur(turn[..., :1], max(2, int(0.006 * tall))), *at)[:, 0]
         painting.append(v)
     if sum(v["lines_up"] for v in painting) * 2 <= len(painting):     # another pose or drawing: only the colours are used
         painting = []
@@ -5770,8 +5773,8 @@ def do_pictures(obj):
         at, x, y = v["at"], v["x"], v["y"]
         g = bilinear(v["good"][..., None], *at)[:, 0]
         g = g * bilinear(v["solid"][..., None], x / v["k"] - 0.5, y / v["k"] - 0.5)[:, 0]
-        g = np.clip((g - 0.2) / 0.6, 0, 1) * v["seen"] * np.clip((v["cos"] - 0.2) / 0.3, 0, 1)
-        wt = g * np.maximum(v["cos"], 0) ** 4
+        g = np.clip((g - 0.2) / 0.6, 0, 1) * v["seen"] * np.clip((np.maximum(v["cos"], v["facing"]) - 0.2) / 0.3, 0, 1)
+        wt = g * np.maximum(np.maximum(v["cos"], v["facing"]), 0) ** 4
         s = wt > 0
         num[s] += bilinear(v["pic"], x[s], y[s]) * wt[s, None]
         den[s] += wt[s]

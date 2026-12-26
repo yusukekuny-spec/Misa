@@ -126,6 +126,7 @@ PC, Misa offers to tune again.
 # Changelog
 
 ## New in 0.1.11
+- Pictures now also reach small creases, such as beside the nose, where the 3D model's own marks used to stay.
 - Fixed: the update of Misa itself stopped with "changed by hand" when only `Misa.desktop`, the launcher, was different
   (the desktop can rewrite it). Your launcher is kept; if a new version brings a new one, yours is copied to `versions/`.
 

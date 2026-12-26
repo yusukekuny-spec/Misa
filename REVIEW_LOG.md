@@ -284,3 +284,12 @@ is broken pieces in the generated shape itself, which painting cannot mend. Not 
 `update_misa` refused because the launcher file differed. Nothing in Misa writes it; most likely the desktop did. A launcher that
 differs no longer counts as a hand edit; every other tracked file still does. A newer launcher replaces it after a copy
 goes to `versions/`. Proof: `test_a_launcher_changed_by_the_desktop_does_not_block_the_update`, full suite.
+
+## Round 20 (2026-12-26, owner's "courier" and "teal" characters, both made with 0.1.8; 0.1.11)
+1. Both had the faults of round 18 (own eyes, patches). Their raw models through the current code: all four views painted
+   (`agrees` 0.91 to 0.98, `moved` 0.007 to 0.018), faces and clothes follow the pictures. So the fix holds on three characters.
+   One back view has `moved` 0.0178, close to the limit of 0.019.
+2. Marks beside the nose stayed: the angle to the camera was judged per triangle. Now also by the surface around it
+   (`facing`). Tried and dropped: a looser depth limit (0.035), no visible change.
+Proof: before/after by eye from eight angles for all three; full suite; `run_pictures.py` PICTURES CHECK PASS.
+Still open: none of the three gets clean quads (best attempt 27 to 37 mm off), so triangles are rigged.
