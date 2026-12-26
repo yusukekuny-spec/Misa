@@ -126,6 +126,9 @@ PC, Misa offers to tune again.
 
 # Changelog
 
+## New in 0.1.13
+- Pictures now also reach small creases, such as beside the nose, where the 3D model's own marks used to stay.
+
 ## New in 0.1.12
 - Menu 5 -> *Check every model file* ends with each 3D set (TRELLIS.2, Pixal3D multi-view, Pixal3D): complete, or which
   files are missing, damaged or only partly downloaded, with their sizes.

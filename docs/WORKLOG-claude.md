@@ -77,3 +77,5 @@
 - 2026-12-26: 0.1.11, review round 19. A changed `Misa.desktop` no longer blocks Misa's own update. Checks: full suite.
 - 2026-12-26: 0.1.12, review round 20. Model check names missing/unfinished files per 3D set, menu 1 takes a folder of views,
   menu 5 crash fixed. 0.1.9 was never published. Checks: full suite.
+- 2026-12-26: 0.1.13, review round 21. Pictures are painted into small creases; checked on three characters. Checks: full suite,
+  `run_pictures.py`, the owner's courier and teal models.

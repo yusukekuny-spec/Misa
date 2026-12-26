@@ -293,3 +293,12 @@ goes to `versions/`. Proof: `test_a_launcher_changed_by_the_desktop_does_not_blo
 Proof: `test_review011.ModelCheck` (4) and `MenuTakesAFolder`; they fail on the 0.1.8 `misa.py`; full suite passes, run
 again after merging 0.1.10 and pull request 9 (0.1.11) (this was pull request 7, first numbered 0.1.9, which was never published).
 No engine, API or graph change, so the real-ComfyUI check was not run.
+
+## Round 21 (2026-12-26, owner's "courier" and "teal" characters, both made with 0.1.8; 0.1.13)
+1. Both had the faults of round 18 (own eyes, patches). Their raw models through the current code: all four views painted
+   (`agrees` 0.91 to 0.98, `moved` 0.007 to 0.018), faces and clothes follow the pictures. So the fix holds on three characters.
+   One back view has `moved` 0.0178, close to the limit of 0.019.
+2. Marks beside the nose stayed: the angle to the camera was judged per triangle. Now also by the surface around it
+   (`facing`). Tried and dropped: a looser depth limit (0.035), no visible change.
+Proof: before/after by eye from eight angles for all three; full suite; `run_pictures.py` PICTURES CHECK PASS.
+Still open: none of the three gets clean quads (best attempt 27 to 37 mm off), so triangles are rigged.
