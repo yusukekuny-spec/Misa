@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.1.4"
+MISA_VERSION = "0.1.7"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -127,7 +127,7 @@ PATHS = Paths(os.path.dirname(os.path.abspath(__file__)))
 KEEP_VERSIONS = 2
 
 MODEL_DIRS = ("checkpoints", "diffusion_models", "unet", "text_encoders", "clip", "vae", "loras", "upscale_models",
-              "embeddings", "controlnet", "clip_vision", "background_removal")
+              "embeddings", "controlnet", "clip_vision", "background_removal", "geometry_estimation")
 
 
 class Runtime:
@@ -1589,6 +1589,7 @@ def download(url, dest, digest=None, limit=MAX_DOWNLOAD, ask_unverified=True, qu
     if algo not in ("sha256", "sha512"):
         raise ValueError(f"unknown checksum type {algo}")
     h = hashlib.new(algo)
+    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
     part = dest + ".part"
     have = os.path.getsize(part) if os.path.isfile(part) else 0
     try:
@@ -7062,9 +7063,11 @@ def offer_pixal3d(settings):
     info("New: Pixal3D builds on TRELLIS.2 but ties every pixel of the picture to the model, so the front matches the "
          "picture (faces, proportions). 6.2 GB more; the multi-view model (5.6 GB) also uses turnaround sheets.")
     if yes("Download the Pixal3D 3D set now (from Hugging Face, checked with SHA256)?", False):
-        download_starter(next(x for x in STARTER if x["id"] == "pixal3d"))
+        got = download_starter(next(x for x in STARTER if x["id"] == "pixal3d"))
         if yes("Also the multi-view model for turnaround sheets (5.6 GB)?", False):
-            download_starter(next(x for x in STARTER if x["id"] == "pixal3d_mv"))
+            got = download_starter(next(x for x in STARTER if x["id"] == "pixal3d_mv")) and got
+        if not got:                 # this offer comes only once, so say where to try again
+            info("To finish it: menu 5 -> Download a starter model -> the same Pixal3D set. Finished files are kept.")
     else:
         info("Later: menu 5 -> Download a starter model -> Pixal3D 3D set.")
 
