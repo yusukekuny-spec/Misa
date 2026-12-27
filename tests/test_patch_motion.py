@@ -158,3 +158,34 @@ class MotionTests(unittest.TestCase):
         self.assertEqual(check(1)["max_gap"], 0)
         with self.assertRaisesRegex(ValueError, "time 0.5: sample 1: surface contact"):
             check(2)
+
+    def volume(self):
+        return check_motion(*self.parts, self.frames, tolerance=0, scalp=True,
+                            contacts=True, containment=True, center_weights=[.5,.5])
+
+    def test_cap_and_inside_motion(self):
+        self.parts[1][0].vertices[-1,2] = -6
+        self.assertEqual(self.volume(), 0)
+        # A moving tip reaches the fan before reaching the retained shell.
+        self.frames[1,0,2,3] = -4
+        with self.assertRaisesRegex(ValueError, "sample 1: hair touches scalp fan"):
+            self.volume()
+        self.frames[1,0,2,3] = -5
+        with self.assertRaisesRegex(ValueError, "sample 1: enclosed hair"):
+            self.volume()
+
+    def test_volume_requires_surface_checks(self):
+        with self.assertRaisesRegex(ValueError, "requires"):
+            check_motion(*self.parts, self.frames, tolerance=0, containment=True)
+
+    def test_detached_strand_in_closed_head(self):
+        hair, attrs = self.parts[0]
+        hair.vertices = np.vstack((hair.vertices, [[0,0,-.4],[.1,0,-.4],[0,.1,-.4]]))
+        hair.faces = np.vstack((hair.faces, [5,6,7]))
+        hair.source_vertices = np.append(hair.source_vertices, [10,11,12])
+        hair.source_faces = np.append(hair.source_faces, 8)
+        attrs["point"]["weights"] = np.vstack((attrs["point"]["weights"], [[1,0]]*3))
+        with self.assertRaisesRegex(ValueError, "enclosed hair at local face 4"):
+            self.volume()
+        hair.vertices[-3:,2] = 3
+        self.assertEqual(self.volume(), 0)

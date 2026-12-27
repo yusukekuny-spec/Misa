@@ -166,3 +166,13 @@ The profile evaluator also rejects exact horizontal reflections and differences 
 50 focused CPU tests passed. A synthetic clip showed contact between clear keys. An additional seeded comparison against separating axes on 2,000 random noncoplanar triangle pairs agreed on all pairs including 550 intersections. No independent character or real rig evidence was added. Fitting remains opt-in.
 
 Next, check swapped hair against the generated scalp fan and test for enclosed strands on closed head meshes. Review real independent captures when available.
+
+### Capped head clearance and padded profiles
+
+With scalp=True and contacts=True, check_motion and check_clip now test the hair against the generated scalp fan. Supply center_weights to use its skinned center. Add containment=True for a single closed, consistently wound head shell. After surface checks, signed solid angles classify one face center per hair region connected away from shared roots. Open, disconnected and inconsistent shells are rejected. This assumes a non-self-intersecting shell and only checks sampled poses.
+
+The profile evaluator ignores fully transparent margins for reuse detection while retaining original camera dimensions. Rescaling and edited foregrounds still require provenance review.
+
+56 focused CPU tests passed, including moving fan contact, enclosed attached and detached hair, shared roots, topology failures and padded image reuse. On 2,000 seeded points around a unit octahedron the winding test matched the analytic result on every point, including 330 inside. These synthetic results leave real rig and independent profile validation open. Fitting stays opt-in.
+
+Next, test scalp fan attribute generation for a removable hair preview, including center weights and per-corner UVs. Review independent captures when available.

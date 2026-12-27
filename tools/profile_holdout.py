@@ -21,9 +21,12 @@ def pixels(blob):
         # as reused evidence even if it was saved under a different label.
         rgba = image.convert("RGBA")
         rgba.paste((0, 0, 0, 0), mask=rgba.getchannel("A").point([255] + [0]*255))
+        # Camera dimensions stay tied to the original image. Evidence
+        # comparisons ignore translation and fully transparent margins.
+        rgba = rgba.crop(rgba.getchannel("A").getbbox())
         direct = digest(rgba.tobytes())
         reflected = digest(rgba.transpose(Image.Transpose.FLIP_LEFT_RIGHT).tobytes())
-        return image.size, min(direct, reflected)
+        return image.size, (rgba.size, min(direct, reflected))
 
 
 def evaluate(original, candidate, reference, camera, inputs):
@@ -50,7 +53,7 @@ def evaluate(original, candidate, reference, camera, inputs):
             raise ValueError("missing stage images")
         hashes[stage] = []
         for image in images:
-            if pixels(image) == held:
+            if pixels(image)[1] == held[1]:
                 raise ValueError("reference reused in " + stage)
             hashes[stage].append(digest(image))
 
@@ -100,7 +103,7 @@ def evaluate_pair(original, candidate, left, right, inputs):
     Require inward center rays from opposite X sides in Misa Y-up space.
     Labels and matrices alone cannot certify capture provenance.
     """
-    if pixels(left[0]) == pixels(right[0]):
+    if pixels(left[0])[1] == pixels(right[0])[1]:
         raise ValueError("duplicate profile pixels")
     results = {}
     regressions, unresolved = [], []

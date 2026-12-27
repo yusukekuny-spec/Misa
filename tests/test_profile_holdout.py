@@ -147,3 +147,19 @@ class Holdout(unittest.TestCase):
         self.bind()
         with self.assertRaisesRegex(ValueError, "reused in reconstruction"):
             self.run_trial()
+
+    def test_padding_and_translation_cannot_hide_reuse(self):
+        from tools.profile_holdout import evaluate_pair
+        padded = Image.new("RGBA", (128,128))
+        with Image.open(io.BytesIO(self.assets[2])) as im:
+            padded.paste(im, (10,21))
+        out = io.BytesIO()
+        padded.save(out, "PNG")
+        reused = out.getvalue()
+        self.inputs["fitting"].append(reused)
+        self.bind()
+        with self.assertRaisesRegex(ValueError, "reused in fitting"):
+            self.run_trial()
+        with self.assertRaisesRegex(ValueError, "duplicate profile"):
+            evaluate_pair(*self.assets[:2], (self.assets[2], b""),
+                          (reused, b""), self.inputs)
