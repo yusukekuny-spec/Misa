@@ -124,3 +124,15 @@ Use tools.patch_motion.check_motion on split_with_attributes pairs with dense po
 26 CPU tests passed across hair, neck and motion. Synthetic joint rotation preserved a blended seam and exposed a one-sided weight edit. A separate translation produced cap contact despite zero seam gap. Real neck motion and independent profiles remain unverified. Keep fitting opt-in.
 
 Next, add fixed-camera holdout provenance checks excluding reconstruction and calibration inputs. Compare actual skinned cap centers with rebuilt fans before export.
+
+### Extra-view scoring and cap center checks
+
+Call tools.profile_holdout.evaluate(original, candidate, reference, camera, inputs) locally with two baked GLB byte strings, a held-out PNG, JSON bytes and a mapping from stage to ordered lists of PNG bytes. Include reconstruction, calibration and fitting, plus any other image-consuming stages. Include originals of crops. Keep all evidence private.
+
+Camera JSON requires source "capture_metadata", pixels [width,height], projection (3 by 4 mesh-to-pixel homogeneous matrix, positive depth), original_sha256, candidate_sha256, reference_sha256 and input_sha256 (same stage mapping with SHA-256 hex strings replacing bytes). Freeze the capture matrix before fitting. Bind the trial files after fitting. Review camera origin, side angle, identity and stage completeness independently. Exact RGBA reuse is rejected even after recompression. Altered crops and inaccurate declarations can evade this check.
+
+Compare before/after IoU and full and upper corrected/regressed pixel counts. No automatic promotion. For check_motion with scalp=True, supply center_weights in joint order to compare the skinned bind center against each rebuilt fan within tolerance. Clearance still tests the rebuilt fan only.
+
+31 CPU tests passed across holdout, hair, neck and motion, including reversed correction counts, stage substitution and center drift with a closed seam. Synthetic evidence only. Prior mixed side results stand. Fitting remains opt-in.
+
+Next, check actual fan triangles under nonuniform deformation and test fixed-camera trials on independently captured profiles when available.

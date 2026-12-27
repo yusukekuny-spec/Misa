@@ -13,7 +13,7 @@ def _numeric(data):
     return a.astype(float)
 
 
-def check_motion(first, second, poses, *, tolerance, scalp=False):
+def check_motion(first, second, poses, *, tolerance, scalp=False, center_weights=None):
     """Check split_with_attributes pairs with dense point['weights'].
 
     poses is (samples, joints, 3, 4) of bind-relative affine transforms
@@ -38,6 +38,12 @@ def check_motion(first, second, poses, *, tolerance, scalp=False):
                                   return_indices=True)
     if not shared.size:
         raise ValueError("no shared vertices")
+    if center_weights is not None:
+        weights = _numeric(center_weights)
+        if (not scalp or weights.shape != (matrices.shape[1],) or (weights < 0).any()
+                or abs(weights.sum()-1) > 1e-6):
+            raise ValueError("expected scalp mode and normalized center weights")
+        bind_center = np.append(cap_scalp(first[0], second[0])[0][-1], 1.)
     worst = 0.0
     for index, pose in enumerate(matrices):
         moved = []
@@ -51,7 +57,11 @@ def check_motion(first, second, poses, *, tolerance, scalp=False):
         worst = max(worst, float(gap))
         if scalp:
             try:
-                cap_scalp(*moved)
+                capped, _ = cap_scalp(*moved)
+                if center_weights is not None:
+                    skinned = _numeric(weights @ (pose @ bind_center))
+                    if np.linalg.norm(skinned - capped[-1]) > limit:
+                        raise ValueError("skinned cap center drift")
             except ValueError as error:
                 raise ValueError(f"sample {index}: {error}") from error
     return worst

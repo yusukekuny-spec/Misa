@@ -33,6 +33,17 @@ class MotionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "sample 1: scalp cap intersects"):
             self.check()
 
+    def test_export_center(self):
+        self.frames[1,1,0,3] = .5
+        def trial(weights):
+            return check_motion(*self.parts, self.frames, tolerance=1e-7,
+                                scalp=True, center_weights=weights)
+        self.assertEqual(trial([.5,.5]), 0)
+        with self.assertRaisesRegex(ValueError, "sample 1: skinned cap center drift"):
+            trial([1,0])
+        with self.assertRaisesRegex(ValueError, "normalized"):
+            trial([.5,.6])
+
     def test_invalid_evidence(self):
         for poses in ([], self.frames[:0], self.frames * np.nan):
             with self.assertRaises(ValueError):

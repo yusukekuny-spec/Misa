@@ -1,0 +1,89 @@
+import io
+import json
+import struct
+import unittest
+
+from PIL import Image
+
+from tools.profile_holdout import digest, evaluate
+
+
+def triangle(width, indices=(0, 1, 2)):
+    data = struct.pack("<9f3Bx", 20,20,0, width,20,0, 30,70,0, *indices)
+    doc = dict(nodes=[dict(mesh=0)], meshes=[dict(primitives=[
+        dict(attributes=dict(POSITION=0), indices=1)])],
+        buffers=[dict(byteLength=len(data))],
+        bufferViews=[dict(byteLength=36), dict(byteOffset=36, byteLength=3)],
+        accessors=[dict(bufferView=0, type="VEC3", componentType=5126, count=3),
+                   dict(bufferView=1, type="SCALAR", componentType=5121, count=3)])
+    raw = json.dumps(doc).encode()
+    raw += b" " * (-len(raw) % 4)
+    return (struct.pack("<4sIII4s", b"glTF", 2, 28+len(raw)+len(data), len(raw), b"JSON")
+            + raw + struct.pack("<I4s", len(data), b"BIN\0") + data)
+
+
+def png(x, level=6):
+    image = Image.new("RGBA", (100, 90))
+    image.paste("white", (x, 15, 65, 75))
+    buf = io.BytesIO()
+    image.save(buf, "PNG", compress_level=level)
+    return buf.getvalue()
+
+
+class Holdout(unittest.TestCase):
+    def setUp(self):
+        self.assets = [triangle(50), triangle(80), png(20)]
+        self.inputs = {k: [png(30)] for k in ("reconstruction", "calibration", "fitting")}
+        self.view = dict(source="capture_metadata", pixels=[100,90],
+                         projection=[[1,0,0,0],[0,1,0,0],[0,0,0,1]])
+        self.bind()
+
+    def bind(self):
+        self.view["input_sha256"] = {k: list(map(digest, v)) for k, v in self.inputs.items()}
+        for name, asset in zip(("original","candidate","reference"), self.assets):
+            self.view[name+"_sha256"] = digest(asset)
+
+    def run_trial(self):
+        return evaluate(*self.assets, json.dumps(self.view).encode(), self.inputs)
+
+    def test_opposing_changes(self):
+        result = self.run_trial()
+        counts = result["pixel_changes"]["full"]
+        self.assertGreater(min(counts.values()), 0)
+        self.assertGreater(result["iou"][1], result["iou"][0])
+        self.assets[:2] = self.assets[1::-1]
+        self.bind()
+        reverse = self.run_trial()["pixel_changes"]["full"]
+        self.assertEqual(counts["regressed"], reverse["corrected"])
+        self.assertEqual(counts["corrected"], reverse["regressed"])
+
+    def test_reencoded_leaks(self):
+        for stage in self.inputs:
+            self.inputs[stage].append(png(20, 0))
+            with self.assertRaisesRegex(ValueError, "reused in " + stage):
+                self.run_trial()
+            self.inputs[stage].pop()
+        self.inputs["calibration"] = [png(31)]
+        with self.assertRaisesRegex(ValueError, "changed stage"):
+            self.run_trial()
+        del self.inputs["fitting"]
+        with self.assertRaisesRegex(ValueError, "missing stage"):
+            self.run_trial()
+
+    def test_camera(self):
+        for key, value in [("source","optimized"), ("pixels",[90,100]),
+                           ("projection",[[0]*4]*3), ("projection",[[1,0,0,0],
+                            [0,1,0,0],[0,0,0,-1]])]:
+            old = self.view[key]
+            self.view[key] = value
+            with self.assertRaises(ValueError):
+                self.run_trial()
+            self.view[key] = old
+
+    def test_binding_and_topology(self):
+        self.assets[1] = triangle(80, (1,0,2))
+        with self.assertRaisesRegex(ValueError, "changed candidate"):
+            self.run_trial()
+        self.bind()
+        with self.assertRaisesRegex(ValueError, "changed topology"):
+            self.run_trial()
