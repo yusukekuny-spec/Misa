@@ -136,3 +136,13 @@ Compare before/after IoU and full and upper corrected/regressed pixel counts. No
 31 CPU tests passed across holdout, hair, neck and motion, including reversed correction counts, stage substitution and center drift with a closed seam. Synthetic evidence only. Prior mixed side results stand. Fitting remains opt-in.
 
 Next, check actual fan triangles under nonuniform deformation and test fixed-camera trials on independently captured profiles when available.
+
+### Local contour and sampled geometry regressions
+
+For extra views optionally include side (left or right) and landmarks in camera JSON. Use normalized [x,y] points for Nose tip, Upper lip or Chin. Review contour delta_px per mark in original pixels. Positive means worse. Missing contours remain unresolved. A synthetic right profile gained silhouette IoU while nose error increased by 24 px and lip error decreased. This is a regression fixture only.
+
+check_motion now rejects collapsed seam-adjacent triangles even with zero gap. With center_weights it checks each skinned fan triangle against retained geometry and rejects folds in addition to checking the rebuilt cap. Tests caught actual center contact within drift tolerance while the rebuilt cap stayed clear. The original planar convex ring restriction remains. Checks apply only at supplied samples.
+
+37 focused CPU tests passed with python -m unittest discover -s tests in the isolated hair, motion, neck and holdout suite. No new independent identity or real rig evidence. Fitting remains opt-in.
+
+Next, test intermediate pose samples for missed collisions and compare separate left/right contour changes on independently captured profiles when available.

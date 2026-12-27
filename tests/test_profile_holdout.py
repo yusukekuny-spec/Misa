@@ -87,3 +87,22 @@ class Holdout(unittest.TestCase):
         self.bind()
         with self.assertRaisesRegex(ValueError, "changed topology"):
             self.run_trial()
+
+    def test_local_regression_despite_iou_gain(self):
+        self.view.update(side="right", landmarks={
+            "Nose tip": [.46, 30/90], "Upper lip": [.65, 35/90], "Chin": [.3, .9]})
+        result = self.run_trial()
+        self.assertGreater(result["iou"][1], result["iou"][0])
+        contour = result["contour"]
+        self.assertAlmostEqual(contour["Nose tip"]["delta_px"], 24)
+        self.assertLess(contour["Upper lip"]["delta_px"], 0)
+        self.assertEqual(contour["Chin"]["status"], "missing_contour")
+        self.view["side"] = "left"
+        self.assertEqual(self.run_trial()["contour"]["Nose tip"]["delta_px"], 0)
+
+    def test_invalid_annotations(self):
+        for marks in ({}, {"unknown": [0,0]}, {"Chin": [2,2]},
+                      {"Chin": [0,float("nan")]}, {"Upper lip": [0]}):
+            self.view.update(side="left", landmarks=marks)
+            with self.assertRaises(ValueError):
+                self.run_trial()

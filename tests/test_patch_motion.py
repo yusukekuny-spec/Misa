@@ -52,3 +52,31 @@ class MotionTests(unittest.TestCase):
             self.parts[0][1]["point"]["weights"][0] = row
             with self.assertRaises(ValueError):
                 self.check()
+
+    def test_cap_contact_within_drift_tolerance(self):
+        # The ring moves halfway to joint 1. Its rebuilt fan clears the
+        # lower pole by .01 while the joint-0 center touches that pole.
+        self.frames[1,1,2,3] = .02
+        self.parts[1][0].vertices = self.parts[1][0].vertices.astype(float)
+        self.parts[1][0].vertices[-1,2] = -.02
+        self.assertEqual(self.check(), 0)
+        with self.assertRaisesRegex(ValueError, "sample 1: scalp cap intersects"):
+            check_motion(*self.parts, self.frames, tolerance=.025, scalp=True,
+                         center_weights=[1,0])
+
+    def test_folded_center_even_with_large_tolerance(self):
+        self.frames[1,1,0,3] = 3
+        with self.assertRaisesRegex(ValueError, "sample 1: folded fan"):
+            check_motion(*self.parts, self.frames, tolerance=2, scalp=True,
+                         center_weights=[1,0])
+
+    def test_neck_collapse_without_gap(self):
+        # Halfway between identity and a half-turn the entire ring collapses.
+        self.frames[1,0,:2,:2] = -np.eye(2)
+        with self.assertRaisesRegex(ValueError, "sample 1: collapsed seam triangle"):
+            self.check(False)
+
+    def test_safe_nonuniform_skinning(self):
+        self.frames[1,1,2,3] = .02
+        self.assertEqual(check_motion(*self.parts, self.frames, tolerance=.025,
+                                      scalp=True, center_weights=[1,0]), 0)

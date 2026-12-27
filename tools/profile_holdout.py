@@ -7,7 +7,7 @@ import numpy as np
 from PIL import Image
 
 from tools import calibrate_views as calibration
-from tools.character_lab import scores
+from tools.character_lab import profile_errors, scores
 
 
 def digest(blob):
@@ -60,8 +60,8 @@ def evaluate(original, candidate, reference, camera, inputs):
         raise ValueError("changed topology")
     target, size = calibration.foreground(reference)
 
-    def render(points):
-        uv = calibration.project(points, p) * (np.array(target.shape[::-1]) / size)
+    def render(projected):
+        uv = projected * (np.array(target.shape[::-1]) / size)
         if not np.isfinite(uv).all():
             raise ValueError("invalid projection")
         mask = calibration.silhouette(uv, faces, target.shape)
@@ -69,7 +69,20 @@ def evaluate(original, candidate, reference, camera, inputs):
             raise ValueError("empty render")
         return mask
 
-    before, after = render(a), render(b)
-    return dict(camera_sha256=digest(camera), inputs=hashes,
+    old, new = calibration.project(a, p), calibration.project(b, p)
+    before, after = render(old), render(new)
+    contour = {}
+    if "landmarks" in view:
+        marks = view["landmarks"]
+        if (not isinstance(marks, dict) or not marks
+                or set(marks) - {"Nose tip", "Upper lip", "Chin"}):
+            raise ValueError("expected profile landmarks")
+        for value in marks.values():
+            xy = np.asarray(value)
+            if (xy.shape != (2,) or xy.dtype.kind not in "iuf"
+                    or not np.isfinite(xy).all() or (xy < 0).any() or (xy > 1).any()):
+                raise ValueError("expected normalized landmark")
+        contour = profile_errors(view.get("side"), marks, size, faces, old, new)
+    return dict(contour=contour, camera_sha256=digest(camera), inputs=hashes,
                 pixel_changes=scores(target, before, after),
                 iou=[float(calibration.iou(target, m)) for m in (before, after)])
