@@ -74,3 +74,9 @@ Next offline checks include fixed-camera evaluation on unseen angles, inspection
 Repeat the character_lab command with --fit --holdout left and then --fit --holdout right, using fresh destinations. Check landmarks.json for usable anchors and summary.json for pixel_changes. Each trial withholds only that side's manual landmarks. All images still inform camera calibration and may have informed the original reconstruction. This is a test of landmark fitting only.
 
 Both meshes use identical camera matrices. For each view, corrected counts silhouette pixels that now agree with the reference and regressed counts lost matches. Upper covers the top 23 percent of the reference foreground height. Inspect both counts separately along with the overlays. A few pixels can change due to rasterization. A smaller landmark residual alone cannot justify replacing the original.
+
+### Neck attachment preflight
+
+On a welded candidate before UV splitting, call tools.neck_seam.neck_loop(faces, head_faces) with indexed triangles and the face indices on the head side of the intended cut. The returned loop follows the head winding. Six synthetic CPU tests passed with python -m unittest discover -s tests -p test_neck_seam.py, covering a shared loop, separate indices, a gap, reversed winding, a duplicate seam triangle and two loops.
+
+This checks interface edges only. It cannot establish geometric quality, vertex manifoldness or attachment under animation. Next, retain face labels through a trial graft and check seam triangle area and normal changes on a tapered synthetic neck before evaluating private candidates. Independent profile evidence remains outstanding. Keep fitting opt-in.
