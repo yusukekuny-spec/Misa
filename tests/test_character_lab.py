@@ -35,3 +35,19 @@ class Lab(unittest.TestCase):
             manifest["views"]["left"]["sha256"] = "0"*64
             with self.assertRaises(ValueError):
                 lab["head_plan"](root,manifest,1,"int8")
+
+    def test_holdout_keeps_original(self):
+        profile = {"views":{"left":{"landmarks":{"Chin":[.5,.6]},"pixels":[500,500]}}}
+        trial = lab["exclude_marks"](profile,"left")
+        self.assertEqual(trial["views"]["left"],{"landmarks":{},"pixels":[500,500]})
+        self.assertIn("Chin",profile["views"]["left"]["landmarks"])
+        with self.assertRaises(ValueError):
+            lab["exclude_marks"](profile,"right")
+
+    def test_no_cancellation_across_regions(self):
+        target = numpy.ones((10,2),dtype=bool)
+        a,b = target.copy(),target.copy()
+        a[0,0] = b[-1,0] = False
+        result = lab["scores"](target,a,b)
+        self.assertEqual(result["full"],dict(corrected=1,regressed=1))
+        self.assertEqual(result["upper"],dict(corrected=1,regressed=0))

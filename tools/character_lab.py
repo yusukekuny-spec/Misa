@@ -38,6 +38,52 @@ def head_plan(directory, manifest, seed, precision):
     return benchmark, args, plan
 
 
+def exclude_marks(profile, side):
+    if side not in ("left","right") or not profile["views"].get(side,{}).get("landmarks"):
+        raise ValueError("Holdout needs an annotated side view")
+    views = profile["views"].copy()
+    views[side] = dict(views[side], landmarks={})
+    return dict(profile, views=views)
+
+
+def scores(target, before, after):
+    import numpy as np
+    y = np.nonzero(target)[0]
+    end = int(y.min()+.23*(y.max()-y.min()+1))
+    def region(t, a, b):
+        return dict(corrected=int(((a != t) & (b == t)).sum()),
+                    regressed=int(((a == t) & (b != t)).sum()))
+    return dict(full=region(target,before,after),
+                upper=region(target[:end],before[:end],after[:end]))
+
+
+def audit(model, fitted, source, cameras, fit):
+    import hashlib
+    import numpy as np
+    c = tool("calibrate_views")
+    def read(path, digest):
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("Mesh changed during trial")
+        return c["mesh"](data)
+    a, faces = read(model,cameras["mesh_sha256"])
+    b, other = read(fitted,fit["sha256"])
+    if a.shape != b.shape or not np.array_equal(faces,other):
+        raise ValueError("Fit changed topology")
+    images = c["references"]["pictures"](source)
+    results = {}
+    for key, view in cameras["views"].items():
+        if hashlib.sha256(images[key]).hexdigest() != view["sha256"]:
+            raise ValueError("Reference changed during trial")
+        target, _ = c["foreground"](images[key])
+        scale = np.array(view["grid"])/view["pixels"]
+        def render(points):
+            uv = c["project"](points,np.array(view["projection"]))
+            return c["silhouette"](uv*scale,faces,target.shape)
+        results[key] = scores(target,render(a),render(b))
+    return results
+
+
 def run(args):
     source = json.loads(args.profile.read_bytes())
     out = args.destination.resolve()
@@ -47,15 +93,18 @@ def run(args):
     dump(out/"review-profile.json",suggested)
     calibration = tool("calibrate_views")["run"](args.model,args.source,out/"cameras")
     # Machine proposals never feed geometry before review.
+    if args.holdout:
+        source = exclude_marks(source,args.holdout)
     marks = tool("triangulate_landmarks")["triangulate"](calibration,source)
     dump(out/"landmarks.json",marks)
-    summary = dict(identity=source["identity"], mesh_sha256=marks["mesh_sha256"],
+    summary = dict(landmark_holdout=args.holdout, identity=source["identity"], mesh_sha256=marks["mesh_sha256"],
                    proposed_for_review=added, usable=marks["usable_count"],
                    camera_notes={k:v["flags"] for k,v in calibration["views"].items() if v["flags"]})
     if args.fit:
         if any(row["usable"] and row["flags"] for row in marks["landmarks"].values()):
             raise ValueError("Review flagged cameras before fitting")
         summary["fit"] = tool("fit_face")["run"](args.model,out/"landmarks.json",out/"fit")
+        summary["pixel_changes"] = audit(args.model,out/"fit/fitted.glb",args.source,calibration,summary["fit"])
     if len(manifest["views"]) == 4:
         runner, job, plan = head_plan(out/"head",manifest,args.seed,args.precision)
         dump(out/"head-plan.json", plan)
@@ -72,6 +121,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("model","source","profile","destination"):
         parser.add_argument(name,type=Path)
+    parser.add_argument("--holdout",choices=("left","right"),help="Exclude this side’s landmarks from fitting only")
     parser.add_argument("--fit",action="store_true")
     parser.add_argument("--generate-head",action="store_true")
     parser.add_argument("--seed",type=int,default=41)

@@ -68,3 +68,9 @@ The tool prepares four head crops, a review profile with tentative pupils, fitte
 - tools/dataset_manifest.py validates explicit local asset approvals and groups splits by character. It does not grant training rights. No private example has been enrolled in training.
 
 Next offline checks include fixed-camera evaluation on unseen angles, inspection of independent reference identities and a test for reliable neck attachment. Keep automatic fitting disabled until the geometry and appearance hold up outside the original test kit.
+
+### Check a face fit from both sides
+
+Repeat the character_lab command with --fit --holdout left and then --fit --holdout right, using fresh destinations. Check landmarks.json for usable anchors and summary.json for pixel_changes. Each trial withholds only that side's manual landmarks. All images still inform camera calibration and may have informed the original reconstruction. This is a test of landmark fitting only.
+
+Both meshes use identical camera matrices. For each view, corrected counts silhouette pixels that now agree with the reference and regressed counts lost matches. Upper covers the top 23 percent of the reference foreground height. Inspect both counts separately along with the overlays. A few pixels can change due to rasterization. A smaller landmark residual alone cannot justify replacing the original.
