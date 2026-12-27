@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.1.14"
+MISA_VERSION = "0.1.15"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -942,22 +942,31 @@ def scan_hardware(quiet=False):
 
 
 def best_torch_device(hw):
-    """(index, count) of the PyTorch device with the most memory; (0, 0) when PyTorch's view is not known yet."""
+    """(index, count) of the preferred PyTorch device; (0, 0) when PyTorch's view is not known yet."""
     dev = [d for d in (hw.get("engine_devices") or {}).get("devices") or []
            if isinstance(d, dict) and d.get("type") not in (None, "cpu")]
     if not dev or any(d.get("type") != "cuda" for d in dev):
         return 0, 0                 # --cuda-device (CUDA/HIP_VISIBLE_DEVICES) only steers CUDA and ROCm devices
-    best = max(range(len(dev)), key=lambda i: (dev[i].get("vram_total") or 0, -i))
+    # ROCm exposes both integrated and discrete GPUs as cuda. Shared RAM can exceed dedicated VRAM.
+    archs = [(d.get("arch") or "").split(":")[0] for d in dev]
+    discrete = [i for i, arch in enumerate(archs) if arch.startswith("gfx") and arch not in AMD_APU_GFX]
+    candidates = discrete if discrete and all(archs) else range(len(dev))
+    best = max(candidates, key=lambda i: (dev[i].get("vram_total") or 0, -i))
     return best, len(dev)
 
 
 def pick_gpu(hw):
-    """The card ComfyUI will use: PyTorch's own view when known (exact free memory), else the largest OS card."""
+    """The card ComfyUI will use: PyTorch device when known, else the largest OS card."""
     dev = (hw.get("engine_devices") or {}).get("devices") or []
     gpus = hw.get("gpus") or []
     best = max(gpus, key=lambda g: g.get("vram_mb") or 0) if gpus else None
     if dev and isinstance(dev[0], dict) and dev[0].get("type") not in (None, "cpu"):
         d = dev[best_torch_device(hw)[0]]
+        arch = (d.get("arch") or "").split(":")[0]
+        if arch.startswith("gfx"):
+            matches = [card for card in gpus if card.get("gfx") == arch]
+            if len(matches) == 1:
+                best = matches[0]
         g = dict(best or {})
         g.update({"name": d.get("name") or g.get("name", "GPU"),
                   "vram_mb": int((d.get("vram_total") or 0) / 2**20) or g.get("vram_mb"),
@@ -1506,8 +1515,8 @@ def compute_plan(settings, hw, mi):
     if n_dev > 1 and not cpu_only:
         # several cards (e.g. a Ryzen iGPU next to a Radeon): ComfyUI would take device 0, which may be the small one
         launch += ["--cuda-device", str(dev_i)]
-        notes.append(f"{n_dev} graphics devices: ComfyUI uses device {dev_i} ({(gpu or {}).get('name')}), the one with "
-                     "the most memory")
+        notes.append(f"{n_dev} graphics devices: ComfyUI uses device {dev_i} ({(gpu or {}).get('name')}), selected by "
+                     "device type and memory")
     vram = (gpu or {}).get("vram_mb") or 0
     if gpu and not vram and not cpu_only:
         # unknown size: a real NVIDIA/AMD card is usually 8 GB+, anything else is most likely integrated/shared
@@ -3230,19 +3239,46 @@ class MemSampler:
     """Polls ComfyUI's /system_stats while a job runs and keeps the lowest free graphics memory seen."""
     def __init__(self, settings, port=None, every=0.3):
         self.settings, self.port, self.every = settings, port, every
-        self.min_free = None
-        self.total = None
+        self.min_free = self.total = self.initial_free = self.device = None
+        self.count = self.missed = 0
+        self.max_gap = 0.0
+        self.previous = None
         self._stop = threading.Event()
         self._t = threading.Thread(target=self._run, daemon=True)
 
+    def sample(self, response, stamp):
+        # ComfyUI normally reports the device visible to the worker. Never combine two devices' readings.
+        devices = [d for d in (response or {}).get("devices") or [] if isinstance(d, dict)
+                   and d.get("type") != "cpu" and d.get("vram_total")]
+        if len(devices) != 1:
+            self.missed += 1
+            return
+        dev = devices[0]
+        total, free = dev["vram_total"], dev.get("vram_free")
+        key = (dev.get("name"), dev.get("type"), dev.get("index"), total)
+        if (not isinstance(total, int) or not isinstance(free, int) or not 0 <= free <= total
+                or (self.device is not None and self.device != key)):
+            self.missed += 1
+            return
+        free /= 2**20
+        if self.previous is None:
+            self.initial_free = free
+        else:
+            self.max_gap = max(self.max_gap, stamp - self.previous)
+        self.previous = stamp
+        self.device, self.total = key, total / 2**20
+        self.min_free = free if self.min_free is None else min(self.min_free, free)
+        self.count += 1
+
+    def summary(self):
+        return dict(source="ComfyUI system_stats", device=self.device[0] if self.device else None,
+                    samples=self.count, missed=self.missed, interval_s=self.every,
+                    longest_gap_s=round(self.max_gap, 3) if self.count > 1 else None,
+                    total_mib=self.total, first_free_mib=self.initial_free, min_free_mib=self.min_free)
+
     def _run(self):
         while not self._stop.is_set():
-            h = server_health(self.settings, self.port, timeout=1.0)
-            dev = ((h or {}).get("devices") or [{}])[0]
-            if dev.get("vram_total") and dev.get("type") != "cpu":
-                f = dev.get("vram_free", 0) / 2**20
-                self.total = dev["vram_total"] / 2**20
-                self.min_free = f if self.min_free is None else min(self.min_free, f)
+            self.sample(server_health(self.settings, self.port, timeout=1.0), time.monotonic())
             self._stop.wait(self.every)
 
     def __enter__(self):
@@ -4028,11 +4064,22 @@ def compute_plan3d(settings, hw, plan):
     free = plan.get("free_mb") or 0
     cpu = plan.get("vram_mode") == "cpu"
     notes = []
+    # Cap automatic 3D detail at the OS snapshot. The desktop reserve already covers some usage.
+    # Cached torch free memory may be from another session. APU carve-outs exclude shared RAM.
+    gpu = pick_gpu(hw) or {}
+    available = gpu.get("free_mb")
+    cards = [g for g in (hw.get("gpus") or []) if g.get("vendor") == "amd"]
+    capped = (not cpu and gpu.get("vendor") == "amd" and not gpu.get("unified") and len(cards) == 1
+            and isinstance(available, int) and 0 <= available < free
+            and (settings.get("res3d") == "auto" or settings.get("texture_size_3d") == "auto"))
+    if capped:
+        free = available
+        notes.append(f"automatic 3D detail uses the AMD memory reading at detection ({free} MiB free)")
     res = settings.get("res3d")
     if res == "auto":
         # 1536 is the resolution ComfyUI's own template uses (the most detail); it needs a 24 GB-class card. 1024 is
         # the middle, small cards and the CPU start at 512. Running out of memory steps down once and is remembered.
-        res = 512 if cpu or (free and free < 14000) else (1536 if free >= 20000 else 1024)
+        res = 512 if cpu or ((capped or free) and free < 14000) else (1536 if free >= 20000 else 1024)
         if res == 512 and not cpu:
             notes.append(f"3D resolution 512 (the card has {human_mb(free)} free; 1024 wants about 14 GB)")
         elif not free and not cpu:            # unknown free memory is not plenty: the middle, never 1536
@@ -4786,8 +4833,10 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
     peak = ms.peak_used
     ok(f"3D model made in {dt:.0f} s" + (f", peak graphics memory {human_mb(peak)}" if peak else "") + ".")
     spec.update({"generate": {"seconds": round(dt, 1), "engine": unet_role, "upscaled_with": p3.get("upscale"), "res": p3["res"], "texture_size": p3["texture_size"] if p3["texture"] else 0,
-                              "bake": p3["bake"], "faces": p3["faces"], "peak_vram_mb": int(peak) if peak else None,
+                              "bake": p3["bake"], "faces": p3["faces"], "peak_vram_mb": int(peak) if peak is not None else None, "memory": ms.summary(),
                               "gpu": plan.get("gpu")}})
+    spec["raw_sha256"] = file_sha256(raw)
+    spec["view_sha256"] = {v: file_sha256(path) for v, path in kept.items()}
     save_json(os.path.join(adir, "spec.json"), spec)
     perf_add({"kind": "3d", "model": models[unet_role]["name"], "gpu": plan.get("gpu"), "seconds": round(dt, 1),
               "res": p3["res"], "time": time.strftime("%Y-%m-%d %H:%M:%S")})
@@ -5611,8 +5660,22 @@ def see(view, path, P, N, rig):
     with np.errstate(invalid="ignore"):
         behind = near - front > 0.06 * size
     return {"view": view, "pic": pic, "small": small, "k": k, "px": px, "py": py, "cell": cell, "seen": seen, "cos": cos,
-            "inner": inner, "behind": behind,
+            "inner": inner, "behind": behind, "jump": jump,
             "solid": shrink(m, 2).astype(np.float32), "hw": (h, w), "iou": iou}
+
+
+def clear_projection(jump, move):
+    """Reject alignment paths crossing a depth break, including thin strands between endpoints."""
+    h, w = jump.shape
+    yy, xx = np.ogrid[:h, :w]
+    clear = ~jump
+    steps = int(np.ceil(np.abs(move).max()))
+    for i in range(1, steps + 1):
+        dx, dy = np.rint(move * (i / steps)).astype(np.int32).transpose(2, 0, 1)
+        x, y = xx + dx, yy + dy
+        clear &= (x >= 0) & (x < w) & (y >= 0) & (y < h)
+        clear &= ~jump[y.clip(0, h - 1), x.clip(0, w - 1)]
+    return clear
 
 
 def as_seen(v, colours):
@@ -5746,6 +5809,10 @@ def do_pictures(obj):
             continue
         a, on = as_seen(v, col)
         h, wd = v["hw"]
+        rows = np.nonzero(on & v["inner"])[0]
+        if not rows.size or np.ptp(rows) == 0:
+            out["views"][v["view"]]["skipped"] = "no usable interior for alignment"
+            continue
         tall = float(np.ptp(np.nonzero(v["inner"])[0]))
         move = line_up(a, v["small"], on & v["inner"], 0.02 * tall)
         at = v["px"] / v["k"] - 0.5, v["py"] / v["k"] - 0.5
@@ -5759,7 +5826,9 @@ def do_pictures(obj):
         agree = float((np.abs(box_blur(a, 3) - box_blur(there, 3)).max(2)[sure] < 0.16).mean())
         far = float(np.percentile(np.abs(move[v["inner"]]).max(1), 95)) / tall
         out["views"][v["view"]].update(agrees=round(agree, 3), moved=round(far, 4))
-        v.update(at=at, x=x, y=y, lines_up=agree > 0.87 and far < 0.019,
+        clear = clear_projection(v["jump"], move)
+        out["views"][v["view"]]["blocked_by_depth_or_frame"] = int((sure & ~clear).sum())
+        v.update(clear=clear, at=at, x=x, y=y, lines_up=agree > 0.87 and far < 0.019,
                  good=box_blur(shrink(on & v["inner"] & ~(v["behind"] & odd), 1).astype(np.float32), 3))
         # how the surface around a texel faces the camera: a crease beside the nose belongs to the face, not to a side view
         turn, _on = as_seen(v, np.repeat(v["cos"][:, None], 3, 1).astype(np.float32))
@@ -5774,6 +5843,8 @@ def do_pictures(obj):
         g = bilinear(v["good"][..., None], *at)[:, 0]
         g = g * bilinear(v["solid"][..., None], x / v["k"] - 0.5, y / v["k"] - 0.5)[:, 0]
         g = np.clip((g - 0.2) / 0.6, 0, 1) * v["seen"] * np.clip((np.maximum(v["cos"], v["facing"]) - 0.2) / 0.3, 0, 1)
+        # Apply after feathering so adjacent colours cannot reopen a blocked path.
+        g *= v["clear"].ravel()[v["cell"]]
         wt = g * np.maximum(np.maximum(v["cos"], v["facing"]), 0) ** 4
         s = wt > 0
         num[s] += bilinear(v["pic"], x[s], y[s]) * wt[s, None]
@@ -6989,6 +7060,16 @@ def part_overlaps(me, grid=4096):
     return split
 
 
+def merge_bake_pass(best, now, normal):
+    """Prefer the closest valid hit. A rejected normal must leave room for the next ray."""
+    free = best[:, 3] < 0.5
+    accept = free & (now[:, 3] >= 0.5)
+    if normal:
+        accept &= now[:, 2] >= 0.55  # same tangent-space validity check as fill_gaps
+    best[accept] = now[accept]
+    return int(accept.sum())
+
+
 def bake_textures(src, dst, height, inner):
     """New UVs for the quad mesh, then colour, metallic/roughness/occlusion and normals baked from the source."""
     select_only(dst)
@@ -7063,14 +7144,16 @@ def bake_textures(src, dst, height, inner):
             t.links.new((bs if name == "normal" else em).outputs[0], out.inputs["Surface"])
         # from close by first: from further off, a ray to the cheek stops at the hair in front of it
         best = np.zeros((px * px, 4), dtype=np.float32)
+        counts = rep.setdefault("bake_pass_pixels", {})[name] = {}
         for out_, ray in ((0.001, 0.0025), (0.003, 0.007), (0.008, 0.03)):
             bpy.ops.object.bake(type=kind, use_selected_to_active=True, cage_extrusion=height * out_,
                                 max_ray_distance=height * ray, margin=0 if ray < 0.03 else max(4, px // 128))
             now = np.empty(px * px * 4, dtype=np.float32)
             img.pixels.foreach_get(now)
             now = now.reshape(-1, 4)
-            free = best[:, 3] < 0.5
-            best[free] = now[free]
+            key = "close" if ray < 0.003 else "medium" if ray < 0.03 else "far_with_margin"
+            counts[key] = merge_bake_pass(best, now, name == "normal")
+        counts["unfilled_including_background"] = int((best[:, 3] < 0.5).sum())
         img.pixels.foreach_set(best.ravel())
         img.update()
         fill_gaps(img, name == "normal")
@@ -7669,7 +7752,10 @@ def cut_solid(solid, pts, quads, gap):
     bpy.ops.object.voxel_remesh()
     select_only(solid)
     whole = solid.data.copy()
+    available = bpy.types.BooleanModifier.bl_rna.properties["solver"].enum_items.keys()
     for solver in ("MANIFOLD", "EXACT"):
+        if solver not in available:
+            continue
         m = solid.modifiers.new("cut", "BOOLEAN")
         m.operation, m.object, m.solver = "DIFFERENCE", ob, solver
         bpy.ops.object.modifier_apply(modifier=m.name)
@@ -8215,29 +8301,68 @@ def make_clips(arm_ob, J, marks):
     rep["clips"] = made
 
 
-def pose_stretch(obj, arm_ob):
-    """How far the skin stretches in the walk and run: long edges mean parts that stick to the wrong bone."""
-    dg = bpy.context.evaluated_depsgraph_get
-    e = edges_np(obj.data)
+def scan_motion(obj, arm, actions):
+    """Measure evaluated edges against undeformed geometry. Restore the caller's action and time."""
+    scene = bpy.context.scene
+    anim = arm.animation_data
+    saved = anim.action, anim.use_nla, scene.frame_current, scene.frame_subframe
+    edges = edges_np(obj.data)
+    base = verts_np(obj.data)
 
-    def lengths():
-        ev = obj.evaluated_get(dg())
-        p = verts_np(ev.data)
-        return np.linalg.norm(p[e[:, 0]] - p[e[:, 1]], axis=1), p
-    l0, _ = lengths()
-    floor = np.median(l0)
-    out = {}
-    for clip, frame in (("walk-loop", 8), ("run-loop", 5)):
-        arm_ob.animation_data.action = bpy.data.actions[clip]
-        bpy.context.scene.frame_set(frame)
-        l1, p = lengths()
-        out[clip] = {"stretched_edges": round(float((l1 > 2.5 * np.maximum(l0, floor)).mean()), 5),
-                     "worst": round(float((l1 / np.maximum(l0, floor)).max()), 1)}
-    arm_ob.animation_data.action = None
-    bpy.context.scene.frame_set(0)
-    rep["stretch"] = out
-    if max(v["stretched_edges"] for v in out.values()) > 0.01:
-        rep["warnings"].append("some skin stretches a lot when it walks or runs; look at the rig previews")
+    def lengths(points):
+        return np.linalg.norm(points[edges[:, 0]] - points[edges[:, 1]], axis=1)
+
+    rest = lengths(base)
+    if not len(rest) or not np.isfinite(rest).all() or np.median(rest) <= 0:
+        raise ValueError("invalid bind mesh")
+    ref = np.maximum(rest, np.median(rest))
+    result = {}
+    try:
+        anim.use_nla = False
+        for action in actions:
+            anim.action = action
+            start, end = map(float, action.frame_range)
+            if end - start > 10000:
+                raise ValueError("clip exceeds replay limit")
+            times = {start, end, *range(math.ceil(start), math.floor(end) + 1)}
+            # Blender 4.4+ stores action curves in channel bags.
+            if getattr(action, "layers", None):
+                curves = [fc for layer in action.layers for strip in layer.strips
+                          for bag in strip.channelbags for fc in bag.fcurves]
+            else:
+                curves = action.fcurves
+            times.update(float(k.co.x) for fc in curves for k in fc.keyframe_points if start <= k.co.x <= end)
+            worst, counts, trace = -1, 0, []
+            for t in sorted(times):
+                scene.frame_set(math.floor(t), subframe=t - math.floor(t))
+                mesh = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+                if len(mesh.vertices) != len(base):
+                    raise ValueError("vertex count changed during animation")
+                ratio = lengths(verts_np(mesh)) / ref
+                if not np.isfinite(ratio).all():
+                    raise ValueError("nonfinite animated geometry")
+                j = int(ratio.argmax())
+                n = int((ratio > 2.5).sum())
+                counts = max(counts, n)
+                trace.append([float(t), round(float(ratio[j]), 5), n])
+                if ratio[j] > worst:
+                    worst, frame, edge = float(ratio[j]), float(t), j
+            result[action.name] = dict(worst=round(worst, 4), frame=frame, edge=edges[edge].tolist(),
+                                       bind_xyz=base[edges[edge]].mean(0).round(5).tolist(),
+                                       stretched_edges=round(counts / len(edges), 7), max_count=counts,
+                                       samples=len(trace), trace=trace)
+    finally:
+        anim.action, anim.use_nla = saved[:2]
+        scene.frame_set(saved[2], subframe=saved[3])
+    return result
+
+
+def pose_stretch(obj, arm_ob):
+    actions = [bpy.data.actions[name] for name in ("idle-loop", "walk-loop", "run-loop")]
+    rep["stretch"] = scan_motion(obj, arm_ob, actions)
+    for clip, row in rep["stretch"].items():
+        if row["max_count"]:
+            rep["warnings"].append(f"{clip}: inspect skin near frame {row['frame']:g}, peak stretch {row['worst']:.2f}x")
 
 
 def rest_pose(arm_ob):
@@ -8623,7 +8748,122 @@ def reference_views(adir, spec):
     return {v: p for v, p in out.items() if os.path.isfile(p)}
 
 
-def finish_asset(settings, hw, aid, quiet=False):
+def stage_previews(adir, aid, rigged):
+    names = ("rig_rest", "rig_idle", "rig_walk", "rig_run") if rigged else ("front", "right", "back", "three_quarter")
+    return [os.path.join(adir, "previews", f"{aid}_{name}.png") for name in names]
+
+
+def blender_stage(exe, job, log, final, rigged=False, resume=False):
+    """Cache only finished Blender work. File validation and Godot import always run downstream."""
+    script = ("misa_rig.py", RIG_SCRIPT) if rigged else ("misa_blender.py", BLENDER_SCRIPT)
+    adir = os.path.dirname(os.path.dirname(final))
+    stamp = log + ".cache.json"
+    previews = stage_previews(adir, job["name"], rigged)
+    def hashes(paths):
+        return {os.path.relpath(p, adir): file_sha256(p) for p in paths if os.path.isfile(p)}
+
+    start = time.monotonic()
+    signature = None
+    try:
+        stat = os.stat(exe)
+        signature = {"schema": 1, "worker": hashlib.sha256(script[1].encode()).hexdigest(),
+                     "tool": [os.path.realpath(exe), stat.st_size, stat.st_mtime_ns],
+                     "job": job, "inputs": hashes([job["input"], *job.get("pictures", {}).values()])}
+        if resume:
+            cache = load_json(stamp, {})
+            if (cache.get("signature") == signature and os.path.isfile(final) and os.path.isfile(job["blend"])
+                    and cache.get("outputs") == hashes([final, job["blend"], job["report"], *previews])):
+                rep = load_json(job["report"], {})
+                if rep.get("finished") and not rep.get("errors"):
+                    shutil.copyfile(final, job["output"])
+                    info("Reusing verified " + ("rig" if rigged else "clean-up") + ". Checking the export again.")
+                    return dict(rep, reused=True), ""
+    except OSError as exc:
+        dbg("stage fingerprint", exc)
+        signature = None
+    for p in [*previews, job["output"], stamp]:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(p)
+    rep, why = run_blender(exe, job, log, script=script)
+    if (signature and rep and rep.get("finished") and not why and not rep.get("errors")
+            and os.path.isfile(job["output"]) and os.path.isfile(job["blend"])):
+        try:
+            outputs = hashes([job["blend"], job["report"], *previews])
+            outputs[os.path.relpath(final, adir)] = file_sha256(job["output"])
+            save_json(stamp, dict(signature=signature, outputs=outputs,
+                                  seconds=round(time.monotonic()-start, 3), blender=rep.get("blender")))
+        except OSError as exc:
+            dbg("stage output hash", exc)
+    return rep, why
+
+
+def resume_character(settings, hw, aid, height=None):
+    """Keep a recovery copy before refreshing the character. A failed retry cannot replace the last good rig."""
+    if not valid_asset_id(aid):
+        err("Expected a character asset ID.")
+        return False
+    adir = os.path.join(PATHS.assets, aid)
+    spec = load_json(os.path.join(adir, "spec.json"), {})
+    if spec.get("kind") != "character" or not os.path.isfile(os.path.join(adir, "raw", aid + "_raw.glb")):
+        err("Resume needs a character with its original raw GLB.")
+        return False
+    if height is not None and setting_problem("size_m", height):
+        err("Invalid character height.")
+        return False
+    if not all(tool_exe(settings, t) for t in ("blender", "godot")):
+        err("Resume needs installed Blender and Godot. Use menu 6 to configure them.")
+        return False
+    if os.path.islink(adir) or any(os.path.islink(os.path.join(d, n))
+                                   for d, dirs, files in os.walk(adir) for n in dirs + files):
+        err("Resume requires a self-contained asset folder without symbolic links.")
+        return False
+    history = os.path.join(PATHS.assets, ".history", aid)
+    os.makedirs(history, exist_ok=True)
+    backup = tempfile.mkdtemp(prefix="before-", dir=history)
+    try:
+        shutil.copytree(adir, backup, dirs_exist_ok=True)
+    except OSError:
+        shutil.rmtree(backup, ignore_errors=True)
+        raise
+    success = False
+    unchanged = False
+    try:
+        if height is not None:
+            spec.update(size_m=float(height), size_axis="height")
+            if not save_json(os.path.join(adir, "spec.json"), spec):
+                return False
+        qa = finish_asset(settings, hw, aid, resume=True)
+        if (not qa.get("godot", {}).get("ok") or qa_state(aid)[0] != "ok"
+                or not qa.get("blender", {}).get("finished") or qa["blender"].get("errors")):
+            return False
+        rig = rig_asset(settings, hw, aid, resume=True)
+        if not rig or not rig.get("godot", {}).get("ok") or rig.get("verdict") not in QA_PASSED or rig_state(aid)[0] != "ok":
+            return False
+        if height is not None:
+            measured = (rig["export"].get("size_m") or [0, 0, 0])[1]
+            if abs(measured - float(height)) > 0.02 * float(height):
+                err(f"Rig height {measured:.3f} m misses the requested {height} m.")
+                return False
+        unchanged = height is None and qa["blender"].get("reused") and rig["blender"].get("reused")
+        success = True
+        return True
+    finally:
+        if not success:
+            failed = backup + ".failed"
+            os.rename(adir, failed)
+            try:
+                os.rename(backup, adir)
+            except OSError:
+                os.rename(failed, adir)
+                raise
+            warn("Restored previous files. Failed run retained at " + failed)
+        elif unchanged:
+            shutil.rmtree(backup, ignore_errors=True)
+        else:
+            info("Previous files retained at " + backup)
+
+
+def finish_asset(settings, hw, aid, quiet=False, resume=False):
     """Blender clean-up + previews + .blend, the game GLB, the Godot import check and qa.json for an asset whose
     raw GLB exists. Safe to run again (menu 6 -> Check an asset again)."""
     adir = os.path.join(PATHS.assets, aid)
@@ -8641,9 +8881,6 @@ def finish_asset(settings, hw, aid, quiet=False):
     if exe and qa["raw"]["ok"]:
         stage("clean_up", "Blender: clean-up, size and previews")
         info("Blender: clean-up, size, previews ...")
-        for f in glob.glob(os.path.join(adir, "previews", "*.png")):
-            with contextlib.suppress(OSError):
-                os.remove(f)
         job = {"input": raw, "output": export + ".tmp.glb", "blend": os.path.join(adir, "work", f"{aid}.blend"),
                "previews_dir": os.path.join(adir, "previews") if settings.get("previews_3d") else "",
                "report": os.path.join(adir, "work", "blender-report.json"), "name": aid, "size_m": size_m,
@@ -8654,9 +8891,9 @@ def finish_asset(settings, hw, aid, quiet=False):
             used = (spec.get("generate") or {}).get("engine") or spec.get("engine")
             if used == "pixal3d_mv":          # made to fit these pictures from known cameras: their detail fits too
                 job.update(rig_camera=True, paint_views=sorted(job["pictures"]))
-        rep, why = run_blender(exe, job, os.path.join(adir, "work", "blender.log"))
+        rep, why = blender_stage(exe, job, os.path.join(adir, "work", "blender.log"), export, resume=resume)
         qa["blender"] = rep or {"errors": [why]}
-        if rep and os.path.isfile(job["output"]) and os.path.getsize(job["output"]) > 100:
+        if rep and not rep.get("errors") and os.path.isfile(job["output"]) and os.path.getsize(job["output"]) > 100:
             os.replace(job["output"], export)
             blend_ok = True
             for w in rep.get("warnings") or []:
@@ -8700,7 +8937,7 @@ def finish_asset(settings, hw, aid, quiet=False):
             qa["fails"].append("Godot could not import the model: " + "; ".join(g.get("errors") or ["no result"]))
     else:
         qa["warnings"].append("not checked in Godot (no Godot program)")
-    qa["previews"] = [rel_to_root(p) for p in sorted(glob.glob(os.path.join(adir, "previews", "*.png")))]
+    qa["previews"] = [rel_to_root(p) for p in stage_previews(adir, aid, False) if os.path.isfile(p)]
     qa["verdict"] = "fail" if qa["fails"] else ("pass" if not qa["warnings"] else "pass with notes")
     if os.path.isfile(export):
         qa["export_sha256"] = file_sha256(export)      # the QA verdict holds for this exact file only
@@ -8715,7 +8952,15 @@ def rig_paths(aid):
     return os.path.join(adir, "exports", f"{aid}_rigged.glb"), os.path.join(adir, "rig.json")
 
 
-def rig_asset(settings, hw, aid, quiet=False):
+def rig_attachment_error(rep):
+    """Arm cuts are made on the solid proxy. Falling back to the source discards them."""
+    if rep.get("split") and not rep.get("quads") and rep.get("exported"):
+        sides = ", ".join(str(side).lower() for side in rep["split"])
+        return f"arm separation lost on triangle fallback ({sides}). Keep the preview for inspection and re-rig before use."
+    return None
+
+
+def rig_asset(settings, hw, aid, quiet=False, resume=False):
     """A finished character -> exports/<id>_rigged.glb: a clean quad mesh with its textures baked over, a skeleton with
     Godot's humanoid bone names, skin weights and idle/walk/run clips; checked in Godot. The verdict goes to rig.json.
     The plain model (exports/<id>.glb) is never touched. Returns the rig result, or None when it could not start."""
@@ -8739,14 +8984,15 @@ def rig_asset(settings, hw, aid, quiet=False):
            "source_sha256": file_sha256(src)}
     work = os.path.join(adir, "work")
     os.makedirs(work, exist_ok=True)
-    for p in [out, result] + glob.glob(os.path.join(glob.escape(os.path.join(adir, "previews")), "*_rig_*.png")):
-        with contextlib.suppress(OSError):
-            os.remove(p)
+    if not resume:
+        for p in (out, result):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(p)
     job = {"input": src, "output": out + ".tmp.glb", "blend": os.path.join(work, f"{aid}_rigged.blend"),
            "previews_dir": os.path.join(adir, "previews") if settings.get("previews_3d") else "",
            "report": os.path.join(work, "rig-report.json"), "name": aid,
            "max_triangles": int(spec.get("triangle_budget") or settings.get("faces_3d"))}
-    rep, why = run_blender(exe, job, os.path.join(work, "rig.log"), script=("misa_rig.py", RIG_SCRIPT))
+    rep, why = blender_stage(exe, job, os.path.join(work, "rig.log"), out, rigged=True, resume=resume)
     rig["blender"] = rep or {"errors": [why]}
     if rep and not rep.get("errors") and os.path.isfile(job["output"]):
         os.replace(job["output"], out)
@@ -8754,6 +9000,10 @@ def rig_asset(settings, hw, aid, quiet=False):
         rig["export"] = glb_info(out)
         if not rig["export"]["ok"]:
             rig["fails"].append("the rigged GLB is broken: " + "; ".join(rig["export"]["problems"]))
+        actual = rig["export"].get("triangles") or 0
+        if actual > job["max_triangles"] > 0:
+            rig["warnings"].append(f"rigged export exceeds the {job['max_triangles']:,} triangle target by "
+                                   f"{actual-job['max_triangles']:,}")
         rig["export_sha256"] = file_sha256(out)
     else:
         rig["fails"].append(f"rigging failed: {why or 'no output'} (details: {rel_to_root(os.path.join(work, 'rig.log'))})")
@@ -8779,6 +9029,9 @@ def rig_asset(settings, hw, aid, quiet=False):
                 rig["warnings"].append("Godot did not apply the humanoid bone map; sharing animations needs it set by hand")
         else:
             rig["warnings"].append("not checked in Godot (no Godot program)")
+    attachment = rig_attachment_error(rep or {})
+    if attachment:
+        rig["fails"].append(attachment)
     rig["previews"] = [rel_to_root(p) for p in sorted(glob.glob(os.path.join(glob.escape(os.path.join(adir, "previews")), "*_rig_*.png")))]
     rig["verdict"] = "fail" if rig["fails"] else ("pass" if not rig["warnings"] else "pass with notes")
     save_json(result, rig)
@@ -8818,6 +9071,9 @@ def rig_state(aid):
     rig = load_json(result, None)
     if not isinstance(rig, dict):
         return ("stale", "its check result is missing") if os.path.isfile(out) else ("none", "it has no rig")
+    attachment = rig_attachment_error(rig.get("blender") or {})
+    if attachment:
+        return "fail", attachment
     if rig.get("verdict") not in QA_PASSED:
         return "fail", "the rig failed" + (f": {str(rig['fails'][0])[:160]}" if rig.get("fails") else "")
     if not os.path.isfile(out) or file_sha256(out) != rig.get("export_sha256"):
@@ -9008,9 +9264,26 @@ def offer_pixal3d(settings):
         info("Later: menu 5 -> Download a starter model -> Pixal3D 3D set.")
 
 
+def new_character(settings, hw, create, *args, **kwargs):
+    """Menu-only preset. Never persist this asset's height into settings or another job."""
+    saved = RT.overrides
+    default = saved.get("size_m", character_preset(settings).get("size_m", settings["size_m"]))
+    while True:
+        height = ask("Character height in metres (including hair and shoes)", default)
+        why = setting_problem("size_m", height)
+        if not why:
+            break
+        warn(why)
+    try:
+        RT.overrides = dict(saved, kind_3d="character", size_axis_3d="height", size_m=height)
+        return create(settings, hw, *args, **kwargs)
+    finally:
+        RT.overrides = saved
+
+
 def act_make3d(settings, hw):
     """Menu 1: picture -> game-ready 3D model."""
-    print(c("  Picture to 3D", "b") + c("  (one object on a plain background works best: whole object, no cut-off parts)", "dim"))
+    print(c("  Create a character", "b") + c("  (one full figure on a plain background, including hair and feet)", "dim"))
     if not ensure_engine(settings, hw):
         return pause()
     _, miss = models_3d(settings)
@@ -9030,7 +9303,7 @@ def act_make3d(settings, hw):
     base = os.path.basename(os.path.abspath(pic))          # abspath: a dragged folder can end with "/"
     name = ask("Name for the asset (letters, numbers, _)",
                asset_slug(base if os.path.isdir(pic) else os.path.splitext(base)[0]))
-    aid = make_3d(settings, hw, pic, name=name)
+    aid = new_character(settings, hw, make_3d, pic, name=name)
     if aid:
         qa = load_json(os.path.join(PATHS.assets, aid, "qa.json"), {})
         if isinstance(qa, dict) and qa.get("previews") and settings.get("open_images"):
@@ -9053,7 +9326,11 @@ def prompt_to_3d(settings, hw, prompt, count=4, seed=None, name=None):
         print("    Prompt to 3D needs a picture model as well (menu 5 -> Download a starter model).")
         return None
     info(f"Making {count} reference picture(s) with {mi['name']} ...")
-    files = generate_once(settings, hw, PROMPT3D_STYLE.format(p=prompt), PROMPT3D_NEG, seed=seed, count=count, mi=mi, comps=comps)
+    style = PROMPT3D_STYLE
+    if RT.overrides.get("kind_3d") == "character":
+        style = ("{p}, one full-body character, neutral front view, relaxed A pose, hands clear of torso, "
+                 "hair and shoes entirely visible, plain light grey background, soft even light")
+    files = generate_once(settings, hw, style.format(p=prompt), PROMPT3D_NEG, seed=seed, count=count, mi=mi, comps=comps)
     if not files:
         return None
     pick = 0
@@ -9080,9 +9357,9 @@ def act_pictures(settings, hw):
         if i is None:
             return
         if i == 0:
-            p = ask("Describe the object (for example: a wooden treasure chest with iron bands)", "")
+            p = ask("Describe the character, clothing and hairstyle", "")
             if p:
-                prompt_to_3d(settings, hw, p)
+                new_character(settings, hw, prompt_to_3d, p)
             pause()
         elif i == 1:
             act_generate(settings, hw)
@@ -9111,7 +9388,8 @@ def act_godot(settings, hw):
         i = choose("What", ["Send an asset to the Godot project", "Choose the Godot project folder",
                             "Open the Godot project in Godot", "Check an asset again (Blender + Godot + QA)",
                             "Install or update Blender and Godot", "Go back to the previous Blender or Godot",
-                            "Rig a character (quad mesh, skeleton, idle/walk/run)"])
+                            "Rig a character (quad mesh, skeleton, idle/walk/run)",
+                            "Resume a character or change height (reuse verified stages)"])
         if i is None:
             return
         if i == 0:
@@ -9149,10 +9427,18 @@ def act_godot(settings, hw):
         elif i == 5:
             rollback_tool(settings, "blender")
             rollback_tool(settings, "godot")
-        else:
+        elif i == 6:
             aid = pick_asset("Which character")
             if aid:
                 rig_asset(settings, hw, aid)
+        else:
+            aid = pick_asset("Which character")
+            if aid:
+                height = ask("New total height in metres, or Enter to keep the current height", "")
+                try:
+                    resume_character(settings, hw, aid, height or None)
+                except OSError as exc:
+                    err(f"Could not resume {aid}: {exc}")
         pause()
         if RT.noninteractive:
             return
@@ -11412,7 +11698,7 @@ def act_report(settings, hw):
 HELP = """Misa {ver} - local AI 3D game assets (Pixal3D/TRELLIS.2 in ComfyUI, Blender, Godot), offline and self-adjusting
 
 Menu
-  1  Picture to 3D  a picture of one object -> textured game model (GLB) with previews, a .blend and a QA report
+  1  Create a character  reference pictures -> textured game model (GLB) with previews, a .blend and a QA report
   2  ComfyUI GUI    ComfyUI's own node editor in your browser (Enter in this window closes it)
   3  Server         ComfyUI in the background for other programs (API at http://127.0.0.1:8188)
   4  Pictures       prompt to 3D (reference pictures first, you pick one), make pictures, run saved workflows
@@ -11431,10 +11717,11 @@ Command line
                      [--no-texture] [--size-m METRES] [--engine3d pixal3d|trellis2]
                      [--kind auto|character|object] [--no-rig] [--send]
                                      picture (or a turnaround sheet) -> assets/<name>_001/exports/<name>_001.glb
-  ./misa.sh --prompt3d "a wooden treasure chest" [--count N] [--seed N] [...]   prompt -> pictures -> 3D (needs a picture model)
+  ./misa.sh --prompt3d "a courier with a ponytail" --kind character [--count N] [--seed N] [...]   prompt -> pictures -> 3D (needs a picture model)
   ./misa.sh --make3d NAME.zip | FOLDER | NAME_front.png      views named NAME_front/_left/_back/_right.png together
   ./misa.sh --picture-prompt         the prompt to give an image AI so its pictures suit Misa (also menu 9 -> P)
   ./misa.sh --send ASSET [--godot-project PATH]   copy an asset's GLB into your Godot project (res://assets/misa/)
+  ./misa.sh --resume ASSET [--size-m METRES]   reuse verified character stages and repeat Godot checks
   ./misa.sh --recheck ASSET          run Blender, the Godot import check and QA again on an asset
   ./misa.sh --rig ASSET              a standing character -> exports/ASSET_rigged.glb: quad mesh, skeleton with Godot's
                                      humanoid bones, idle/walk/run (new characters get this by themselves)
@@ -11457,7 +11744,7 @@ bin/ (ComfyUI + Python, Blender, Godot), versions/. More: README.md and docs/.""
 
 
 PICTURE_PROMPT = """Create 3D-modeling reference images of: [ASSET NAME] - [DESCRIPTION]
-Asset type: [character | monster/creature | prop | weapon | vehicle | building/structure]
+Asset type: [character | monster/creature]
 
 DELIVERY
 - 4 separate PNG files, one view each (never several views in one image):
@@ -11465,7 +11752,7 @@ DELIVERY
     [asset-name]_left.png
     [asset-name]_back.png
     [asset-name]_right.png
-  asset-name: lowercase letters, digits and underscores only (e.g. sana, cave_troll, oak_chest).
+  asset-name: lowercase letters, digits and underscores only (e.g. sana, cave_troll).
 - If you can send files as a bundle, put the 4 PNGs in [asset-name].zip with no folders inside.
 - If you can only make one image, make [asset-name]_front.png alone.
 
@@ -11474,8 +11761,6 @@ THE FOUR VIEWS (all four show the same moment, same pose, same scale, same posit
 - left: the asset turned so its OWN LEFT side faces the camera (it looks toward the image's left edge).
 - back: the asset seen from directly behind.
 - right: its OWN RIGHT side faces the camera (it looks toward the image's right edge).
-- For an object with no clear front (a barrel, a rock), pick its most interesting side as the front
-  and turn it 90 degrees for each next view.
 
 EVERY IMAGE
 - Square, 2048 x 2048 px (at least 1024), PNG.
@@ -11493,14 +11778,11 @@ EVERY IMAGE
 BY ASSET TYPE
 - Character / humanoid: A-pose, arms 30-45 degrees from the body, hands open with fingers slightly
   apart, legs slightly apart, feet flat and fully visible. Neutral face, mouth closed, eyes open,
-  looking straight ahead. Hair, capes and loose cloth close to the body.
+  looking straight ahead. Keep a visible gap between arms and torso. Keep the hairline and eyes clear.
+  Separate sleeves from capes where possible. Omit removable accessories unless requested.
 - Monster / creature: neutral standing pose on all its legs, limbs slightly apart so none overlap
   in the front view, mouth closed, tail, wings and tentacles relaxed and visible (wings half-open),
   feet or paws fully visible. For a four-legged creature the left and right views are the most important.
-- Prop / weapon / tool: the object alone, upright in its natural resting orientation (a sword
-  point-down or lying flat, a chest closed), no hands holding it, no stand.
-- Vehicle: wheels or legs on the same level, doors and hatches closed, nothing moving.
-- Building / structure: the whole thing in view, no terrain around it, no people.
 
 DO NOT
 - Do not put several views, a turnaround sheet, a colour palette or notes in one image.
@@ -11541,7 +11823,7 @@ SETTING_ROWS = [  # (label, key, advanced)
     ("Tiled decode", "vae_tiled", False), ("Open finished pictures", "open_images", False),
     ("Automatic ComfyUI updates", "auto_update", False), ("Misa self-update check", "misa_update", False),
     ("Offline mode", "offline", False), ("Load custom nodes", "custom_nodes", False),
-    ("3D: TRELLIS.2 file", "model_3d", True), ("3D: engine", "engine_3d", True), ("3D: kind of asset", "kind_3d", True),
+    ("3D: TRELLIS.2 file", "model_3d", True), ("3D: engine", "engine_3d", True), ("Legacy CLI: asset kind", "kind_3d", True),
     ("3D: rig characters", "rig_3d", True), ("3D: colours from the picture", "match_picture_3d", True), ("Blender program", "blender", True), ("Godot program", "godot", True),
     ("AMD hipBLASLt", "hipblaslt", True), ("Misa update source", "misa_origin", True),
     ("Attention", "attention", True), ("VAE precision", "vae_precision", True), ("Reserve graphics memory (GB)", "reserve_vram_gb", True),
@@ -11870,7 +12152,7 @@ def reset_settings(settings):
 # Main menu
 # --------------------------------------------------------------------------
 MENU = [
-    ("Picture to 3D (game-ready model for Godot)", act_make3d),
+    ("Create a character from pictures (Godot)", act_make3d),
     ("ComfyUI GUI (node editor in the browser)", act_gui),
     ("ComfyUI server in the background (API)", act_server),
     ("Pictures: prompt to 3D, make pictures, saved workflows", act_pictures),
@@ -12059,10 +12341,10 @@ def cancel_job(pid=None):
     return 0
 
 
-COMMANDS_3D = frozenset({"--make3d", "--prompt3d", "--send", "--recheck", "--rig", "--install-tools", "--godot-project"})
+COMMANDS_3D = frozenset({"--resume", "--make3d", "--prompt3d", "--send", "--recheck", "--rig", "--install-tools", "--godot-project"})
 FLAGS_WITH_VALUE = ("--generate", "--workflow", "--seed", "--count", "--steps", "--size", "--neg", "--model", "--out",
                     "--selftest", "--rollback", "--init", "--denoise", "--make3d", "--prompt3d", "--name", "--res", "--engine3d", "--kind",
-                    "--faces", "--texture-size", "--size-m", "--send", "--godot-project", "--recheck", "--rig", "--cancel")
+                    "--faces", "--texture-size", "--size-m", "--send", "--godot-project", "--recheck", "--rig", "--resume", "--cancel")
 KNOWN_FLAGS = FLAGS_WITH_VALUE + ("--help", "-h", "--version", "--picture-prompt", "--report", "--status", "--scan", "--yes", "-y", "--json", "--upscale",
                                   "--update", "--gpu-check", "--uninstall", "--no-texture", "--no-rig", "--install-tools", "--jsonl")
 
@@ -12197,6 +12479,19 @@ def cli_3d(settings, hw, cli):
     """--make3d / --prompt3d / --send / --recheck / --install-tools / --godot-project from the command line.
     Exit code 0 = done, 1 = could not do it, 2 = wrong command line, 4 = a model was made but failed its check."""
     v, fl = cli["values"], cli["flags"]
+    if "--resume" in v:
+        if fl - {"--resume", "--yes", "-y", "--jsonl", "--size-m"}:
+            err("--resume takes one asset ID and cannot be combined with other operations.")
+            return 2
+        aid = v["--resume"]
+        if not valid_asset_id(aid):
+            return 2
+        RT.asset = aid
+        try:
+            return 0 if resume_character(settings, hw, aid, v.get("--size-m")) else QA_EXIT
+        except OSError as e:
+            err(f"Could not resume {aid}: {e}")
+            return 1
     ov = {}
     if "--godot-project" in v:
         why = godot_project_problem(v["--godot-project"])

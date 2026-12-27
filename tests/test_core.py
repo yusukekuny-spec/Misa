@@ -226,9 +226,11 @@ class PreflightTest(unittest.TestCase):
             with self.assertRaises(RuntimeError) as e:
                 A.install_preflight("rocm")
             self.assertIn("disk space", str(e.exception))
+            # A tmpfs can be smaller than the real installation drive.
+            A.shutil.disk_usage = lambda p: type("U", (), {"free": 64 * 2**30})()
+            A.install_preflight("cpu")
         finally:
             A.shutil.disk_usage = old
-        A.install_preflight("cpu")               # plenty of real room here
 
 class FreeSpaceTest(unittest.TestCase):
     def test_lists_only_leftovers_and_removes_them(self):

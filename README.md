@@ -1,12 +1,20 @@
 # Misa
 
-**Misa is dedicated to character creation for Godot.** Development focuses on likeness, editable hair, clothing, rigging and animation. The current 0.1.14 release still includes legacy object workflows.
+**Misa is dedicated to character creation for Godot.** Development focuses on likeness, editable hair, clothing, rigging and animation. Version 0.1.15 keeps legacy object commands for existing projects.
 
 - [Active checklist and next task](docs/Misa-Checklist.md)
 - [Character engine design and research](docs/character-engine-plan.md)
 - [Separate prop and environment engine handover](docs/Props-Environments-Handover.md)
 
-## Current release guide
+- [Offline character replay and migration guide](docs/replay.md)
+
+## Character tools in 0.1.15
+
+Run `./misa.sh --resume ASSET_ID` to rebuild from saved raw geometry with fresh Godot checks. See the [resume and reference editor guide](docs/replay.md#production-resume) for recovery, height overrides and offline annotation.
+
+## Stock 0.1.14 release guide (legacy)
+
+The development menu now creates characters from images or prompts and asks for height. The following historical instructions describe the stock release.
 
 **A portable, offline-first local AI for making 3D game assets.** Misa is one numbered menu that turns a picture (or a
 prompt) into a game-ready 3D model for Godot, on your own graphics card: [ComfyUI](https://github.com/Comfy-Org/ComfyUI)

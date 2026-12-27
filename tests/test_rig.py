@@ -153,6 +153,65 @@ class Rig(unittest.TestCase):
         os.remove(os.path.join(self.adir, "rig.json"))
         self.assertEqual(A.rig_state(self.aid)[0], "stale")
 
+    def test_resume_reuses_both_stages_and_checks_godot(self):
+        self.rig()
+        from unittest.mock import patch
+        with patch.object(A, "run_blender", side_effect=AssertionError("cache miss")), \
+             patch.object(A, "godot_check", wraps=A.godot_check) as checks:
+            self.assertTrue(self.quiet(A.resume_character, self.s, {}, self.aid))
+            self.assertEqual(checks.call_count, 2)
+        self.assertTrue(os.path.isfile(os.path.join(self.adir, "previews", self.aid + "_rig_walk.png")))
+
+    def test_resume_reference_and_source_invalidation(self):
+        self.rig()
+        from unittest.mock import patch
+        self.s["match_picture_3d"] = True
+        ref = os.path.join(self.adir, "reference")
+        os.makedirs(ref)
+        picture = os.path.join(ref, "used-front-a.png")
+        for content in (b"first", b"second"):
+            with open(picture, "wb") as f:
+                f.write(content)
+            with patch.object(A, "run_blender", wraps=A.run_blender) as calls:
+                self.assertTrue(self.quiet(A.resume_character, self.s, {}, self.aid))
+                self.assertEqual(calls.call_count, 1)  # stand-in emits identical GLB, rig still valid
+        with patch.object(A, "RIG_SCRIPT", A.RIG_SCRIPT + "\n# worker changed"), \
+             patch.object(A, "run_blender", wraps=A.run_blender) as calls:
+            self.assertTrue(self.quiet(A.resume_character, self.s, {}, self.aid))
+            self.assertEqual(calls.call_count, 1)
+            self.assertTrue(calls.call_args.args[2].endswith("rig.log"))
+
+    def test_resume_preserves_edits_on_failed_bake(self):
+        self.rig()
+        from unittest.mock import patch
+        blend = os.path.join(self.adir, "work", self.aid + "_rigged.blend")
+        with open(blend, "ab") as f:
+            f.write(b"artist edit")
+        before = [A.file_sha256(p) for p in (self.plain, self.out, blend)]
+        with patch.dict(os.environ, FAKE_BLENDER='{"rig_error":"failed"}'):
+            self.assertFalse(self.quiet(A.resume_character, self.s, {}, self.aid))
+        self.assertEqual(before, [A.file_sha256(p) for p in (self.plain, self.out, blend)])
+        self.assertEqual(A.rig_state(self.aid)[0], "ok")
+
+    def test_resume_failed_import_restores_reports(self):
+        self.rig()
+        from unittest.mock import patch
+        reports = [os.path.join(self.adir, n) for n in ("qa.json", "rig.json")]
+        before = [A.file_sha256(p) for p in reports]
+        with patch.dict(os.environ, FAKE_GODOT='{"import_exit":1}'):
+            self.assertFalse(self.quiet(A.resume_character, self.s, {}, self.aid))
+        self.assertEqual(before, [A.file_sha256(p) for p in reports])
+        self.assertFalse(self.quiet(A.resume_character, self.s, {}, "../escape"))
+
+    def test_resume_rejects_height_outside_tolerance(self):
+        self.rig()
+        spec = os.path.join(self.adir, "spec.json")
+        before = A.file_sha256(spec)
+        # Fake rig always exports 1.80 m, even when Blender clean-up uses another height.
+        self.assertFalse(self.quiet(A.resume_character, self.s, {}, self.aid, "1.66"))
+        self.assertEqual(A.file_sha256(spec), before)
+        self.assertFalse(self.quiet(A.resume_character, self.s, {}, self.aid, "-1"))
+
     def test_command_line(self):
         root = L.make_root(self.tmp + "-cli")
         self.addCleanup(shutil.rmtree, self.tmp + "-cli", True)
@@ -169,6 +228,9 @@ class Rig(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("Rig PASS", out)
         self.assertTrue(os.path.isfile(os.path.join(self.proj, "assets", "misa", "knight_001_rigged.glb")))
+        rc, out = misa("--resume", self.aid)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Reusing verified rig", out)
         rc, out = misa("--rig", "nobody")
         self.assertEqual(rc, 1, out)
         self.assertNotIn("Traceback", out)
