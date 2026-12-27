@@ -116,3 +116,11 @@ Call tools.hair_patch.split_with_attributes with the split_hair arguments and op
 23 hair and neck CPU tests passed, including synthetic skin weight isolation, material IDs, UV seams and invalid channel rejection. Real rig motion and independent profile evidence remain unverified. Fitting stays opt-in.
 
 Next, validate independent camera provenance before scoring an extra profile. For hair, test deformed seam alignment using transferred weights and check cap clearance under motion.
+
+### Sampled attachment checks
+
+Use tools.patch_motion.check_motion on split_with_attributes pairs with dense point weights and bind-relative mesh-space affine matrices. Set tolerance in mesh units. For hair first, scalp=True also rebuilds and checks the planar centroid fan against retained geometry per sample. This does not certify continuous clearance or exported center weights.
+
+26 CPU tests passed across hair, neck and motion. Synthetic joint rotation preserved a blended seam and exposed a one-sided weight edit. A separate translation produced cap contact despite zero seam gap. Real neck motion and independent profiles remain unverified. Keep fitting opt-in.
+
+Next, add fixed-camera holdout provenance checks excluding reconstruction and calibration inputs. Compare actual skinned cap centers with rebuilt fans before export.
