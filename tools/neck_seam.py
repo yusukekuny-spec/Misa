@@ -45,3 +45,39 @@ def neck_loop(faces, head_faces):
     if current != start or successor:
         raise ValueError("expected one closed neck seam")
     return loop
+
+
+def neck_changes(before, after, faces, head_faces):
+    """Compare all faces touching the seam in the same frame and vertex order."""
+    import numpy as np
+
+    seam = set(neck_loop(faces, head_faces))
+    ids = [i for i, face in enumerate(faces) if seam.intersection(face)]
+    triangles = np.asarray(faces)[ids]
+
+    def measure(points):
+        points = np.asarray(points, dtype=float)
+        if points.ndim != 2 or points.shape[1] != 3:
+            raise ValueError("expected XYZ positions")
+        a, b, c = points[triangles].transpose(1, 0, 2)
+        normals = np.cross(b - a, c - a)
+        areas = np.linalg.norm(normals, axis=1) / 2
+        if not np.all(np.isfinite(areas) & (areas > 0)):
+            raise ValueError("collapsed or nonfinite seam triangle")
+        return areas, normals / (2 * areas[:, None])
+
+    if len(before) != len(after):
+        raise ValueError("vertex count changed")
+    with np.errstate(all="raise"):
+        base, original = measure(before)
+        current, fitted = measure(after)
+        ratios = current / base
+        cosine = np.sum(original * fitted, axis=1)
+        angles = np.degrees(np.arccos(np.clip(cosine, -1, 1)))
+    return {
+        "faces_checked": len(ids),
+        "min_area_ratio": float(ratios.min()),
+        "max_area_ratio": float(ratios.max()),
+        "max_normal_change_deg": float(angles.max()),
+        "worst_normal_face": ids[int(angles.argmax())],
+    }

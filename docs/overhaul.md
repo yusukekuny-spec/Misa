@@ -80,3 +80,9 @@ Both meshes use identical camera matrices. For each view, corrected counts silho
 On a welded candidate before UV splitting, call tools.neck_seam.neck_loop(faces, head_faces) with indexed triangles and the face indices on the head side of the intended cut. The returned loop follows the head winding. Six synthetic CPU tests passed with python -m unittest discover -s tests -p test_neck_seam.py, covering a shared loop, separate indices, a gap, reversed winding, a duplicate seam triangle and two loops.
 
 This checks interface edges only. It cannot establish geometric quality, vertex manifoldness or attachment under animation. Next, retain face labels through a trial graft and check seam triangle area and normal changes on a tapered synthetic neck before evaluating private candidates. Independent profile evidence remains outstanding. Keep fitting opt-in.
+
+### Tapered neck geometry check
+
+Call neck_changes(before, after, faces, head_faces) from tools.neck_seam with matching XYZ indices and aligned coordinates. It reports area ratio extremes and the largest face normal rotation across all triangles touching the loop. Nine focused CPU tests passed, including a 16-triangle tapered fixture with fixed head labels. Doubling scale gave fourfold areas, folding the upper band produced over 150 degrees of normal change, and collapsed or nonfinite geometry was rejected. These are synthetic diagnostics only. No real graft, independent profile or animation was verified.
+
+Next offline step is to extract an explicitly labelled hair patch with source vertex mapping and verify that reassembly preserves every triangle and winding. Keep all candidate changes opt-in.
