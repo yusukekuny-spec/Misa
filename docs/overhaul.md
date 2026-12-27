@@ -108,3 +108,11 @@ With --fit --holdout left or right, summary.json now includes excluded_contour. 
 39 focused CPU tests passed across calibration, triangulation, fitting, character lab, neck and hair. Replaying both side trials with saved cameras reproduced both fitted mesh hashes and all previous silhouette counts. Contour evidence remains mixed. The available profiles share one identity and calibration used the images. Keep fitting opt-in.
 
 Next, add a fixed-camera evaluation path for an extra view excluded from reconstruction and calibration, with explicit provenance checks. Verify on independent identities when available. For hair, test attribute transfer and animated clearance before export.
+
+### Hair attribute transfer before capping
+
+Call tools.hair_patch.split_with_attributes with the split_hair arguments and optional point, face and corner dictionaries of numeric arrays. Each output pairs a patch with its copied channels by domain. Keep UV seams in triangle-corner order. This helper only transfers existing data. New cap triangles still need explicit attributes.
+
+23 hair and neck CPU tests passed, including synthetic skin weight isolation, material IDs, UV seams and invalid channel rejection. Real rig motion and independent profile evidence remain unverified. Fitting stays opt-in.
+
+Next, validate independent camera provenance before scoring an extra profile. For hair, test deformed seam alignment using transferred weights and check cap clearance under motion.

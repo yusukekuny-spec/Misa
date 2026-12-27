@@ -177,3 +177,30 @@ def _check_cap_clearance(remainder, ring, center, scale, p, normal):
                 break
         if poly and (not free.any() or any(w[free].sum() > 1e-8 for w in poly)):
             raise ValueError("scalp cap intersects retained geometry")
+
+
+def split_with_attributes(vertices, faces, hair_faces, *, point=None, face=None, corner=None):
+    """Return (patch, attributes) pairs for hair and remainder before capping.
+
+    Each optional mapping holds named numeric arrays on its source domain.
+    Corner arrays use (triangle, corner, ...) order. No welding or interpolation.
+    """
+    patches = split_hair(vertices, faces, hair_faces)
+    domains = (("point", point, (len(vertices),)),
+               ("face", face, (len(faces),)),
+               ("corner", corner, (len(faces), 3)))
+    results = tuple((patch, {}) for patch in patches)
+    for domain, channels, shape in domains:
+        for patch, attributes in results:
+            attributes[domain] = {}
+        if channels is None:
+            continue
+        for name, values in channels.items():
+            data = np.asarray(values)
+            if (data.shape[:len(shape)] != shape or data.dtype.kind not in "biuf"
+                    or not np.isfinite(data).all()):
+                raise ValueError(f"invalid {domain} attribute {name}")
+            for patch, attributes in results:
+                indices = patch.source_vertices if domain == "point" else patch.source_faces
+                attributes[domain][name] = data[indices]
+    return results

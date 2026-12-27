@@ -144,3 +144,34 @@ class ScalpCapTests(unittest.TestCase):
         rest.source_vertices = np.r_[rest.source_vertices, 6:8]
         with self.assertRaisesRegex(ValueError, "intersects"):
             cap_scalp(hair, rest)
+
+
+class HairAttributeTests(unittest.TestCase):
+    def setUp(self):
+        from tools.hair_patch import split_with_attributes
+        self.split = split_with_attributes
+        self.vertices = np.eye(4, 3)
+        self.faces = [[0, 1, 2], [1, 3, 2], [3, 0, 2]]
+
+    def test_shared_points_and_uv_seams(self):
+        uv = np.arange(18, dtype=np.float32).reshape(3, 3, 2)
+        weights = np.eye(4, dtype=np.float32)
+        materials = np.array([7, 3, 8], dtype=np.uint16)
+        hair, rest = self.split(self.vertices, self.faces, [2, 0],
+                                point={"weights": weights}, face={"material": materials},
+                                corner={"uv": uv})
+        for (patch, attrs), rows in ((hair, [0, 2]), (rest, [1])):
+            np.testing.assert_array_equal(attrs["corner"]["uv"], uv[rows])
+            np.testing.assert_array_equal(attrs["face"]["material"], materials[rows])
+            self.assertEqual(attrs["face"]["material"].dtype, materials.dtype)
+            np.testing.assert_array_equal(attrs["point"]["weights"][patch.faces],
+                                          weights[np.asarray(self.faces)[rows]])
+        hair[1]["point"]["weights"][:] = 0
+        np.testing.assert_array_equal(weights, np.eye(4))
+        np.testing.assert_array_equal(rest[1]["point"]["weights"], weights[[1, 2, 3]])
+
+    def test_invalid_domains(self):
+        for domain, data in (("point", [1, 2, 3]), ("face", [1, 2, np.nan]),
+                             ("corner", np.zeros((3, 2, 2))), ("point", ["x"] * 4)):
+            with self.assertRaises(ValueError):
+                self.split(self.vertices, self.faces, [1], **{domain: {"bad": data}})
