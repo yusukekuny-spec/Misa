@@ -44,3 +44,54 @@ def split_hair(vertices, faces, hair_faces):
         return Patch(points[source], local.reshape(-1, 3), source, rows)
 
     return extract(selected), extract(~selected)
+
+
+def scalp_loops(hair, remainder):
+    """Trace shared cuts in source IDs, oriented like the removed hair.
+
+    Pass both outputs of split_hair. Detached geometry has no shared cut.
+    Reject ambiguous contacts instead of inferring joins from positions.
+    """
+    from collections import defaultdict
+
+    shared = set(np.intersect1d(hair.source_vertices, remainder.source_vertices))
+    if not shared:
+        return []
+    edges = defaultdict(list)
+    for side, patch in enumerate((hair, remainder)):
+        for face in patch.source_vertices[patch.faces]:
+            a, b, c = map(int, face)
+            for u, v in ((a, b), (b, c), (c, a)):
+                if u in shared and v in shared:
+                    edges[min(u, v), max(u, v)].append((side, u, v))
+
+    following = {}
+    incoming = set()
+    for uses in edges.values():
+        if uses[0][0] == uses[-1][0]:
+            continue
+        if len(uses) != 2:
+            raise ValueError("nonmanifold cut edge")
+        (_, u, v), (_, x, y) = uses
+        if u == v or (u, v) != (y, x):
+            raise ValueError("invalid cut winding")
+        if u in following or v in incoming:
+            raise ValueError("branching cut")
+        following[u] = v
+        incoming.add(v)
+    if incoming != shared or following.keys() != shared:
+        raise ValueError("open cut or point contact")
+
+    loops = []
+    for start in sorted(following):
+        if start not in following:
+            continue
+        loop = []
+        current = start
+        while current in following:
+            loop.append(current)
+            current = following.pop(current)
+        if len(loop) < 3:
+            raise ValueError("short cut")
+        loops.append(loop)
+    return loops

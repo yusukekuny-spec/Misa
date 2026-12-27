@@ -89,4 +89,10 @@ Call neck_changes(before, after, faces, head_faces) from tools.neck_seam with ma
 
 Call tools.hair_patch.split_hair(vertices, faces, hair_faces) with zero-based triangle IDs. Each patch owns its geometry. Index the original point attributes by source_vertices and corner attributes by source_faces. The original retains unused points. Four hair tests and nine neck tests passed on CPU. All 14 nontrivial partitions of a four-face fixture recovered the original triangle order and winding, including coincident points with distinct IDs.
 
-This opt-in operation requires labels and leaves the scalp opening untreated. Next, identify shared cut edges and flag open chains or nonmanifold cuts before attempting a scalp cap. Independent profiles and real grafts remain unverified.
+This opt-in operation requires labels and leaves the scalp opening untreated. Independent profiles and real grafts remain unverified.
+
+### Scalp boundary checks
+
+Pass the two split_hair outputs to scalp_loops in tools.hair_patch. It returns loops in original vertex IDs following hair winding. Detached components with no shared indices yield no cut, even if their positions coincide. This checks shared edges only. All 17 focused CPU tests passed, including multiple loops, detached geometry and rejection of open, pinched, inconsistently wound and nonmanifold interfaces.
+
+Next, test an opt-in cap for one simple convex loop with planarity and winding checks. Reject ambiguous geometry and verify the capped remainder has no exposed cut edges. Fitting stays opt-in.

@@ -45,3 +45,35 @@ class HairPatchTests(unittest.TestCase):
         self.xyz[2, 0] = np.nan
         with self.assertRaises(ValueError):
             split_hair(self.xyz, self.faces[1:], [1])
+
+
+class ScalpLoopTests(unittest.TestCase):
+    def loops(self, faces, labels):
+        from tools.hair_patch import scalp_loops
+
+        t = np.arange(10)
+        points = np.column_stack((t, t**2, t**3))
+        return scalp_loops(*split_hair(points, faces, labels))
+
+    def test_multiple_cuts_in_hair_winding(self):
+        tetra = np.array([[2, 0, 1], [1, 0, 3], [2, 1, 3], [0, 2, 3]])
+        faces = np.vstack((tetra, tetra[:, ::-1] + 4))
+        self.assertEqual(self.loops(faces, [4, 0]), [[0, 1, 2], [4, 6, 5]])
+
+    def test_detached(self):
+        self.assertEqual(self.loops([[0, 1, 2], [3, 4, 5]], [0]), [])
+
+    def test_unsafe_contacts(self):
+        for reason, other in [
+            ("point contact", [[0, 3, 4]]),
+            ("open cut", [[1, 0, 3]]),
+            ("winding", [[0, 1, 3]]),
+            ("nonmanifold", [[1, 0, 3], [1, 0, 4]]),
+        ]:
+            with self.assertRaisesRegex(ValueError, reason):
+                self.loops([[0, 1, 2]] + other, [0])
+
+    def test_pinched_loops(self):
+        faces = [[0, 1, 2], [2, 1, 0], [0, 3, 4], [4, 3, 0]]
+        with self.assertRaisesRegex(ValueError, "branching"):
+            self.loops(faces, [0, 2])
