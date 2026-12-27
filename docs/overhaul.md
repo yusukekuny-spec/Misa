@@ -146,3 +146,13 @@ check_motion now rejects collapsed seam-adjacent triangles even with zero gap. W
 37 focused CPU tests passed with python -m unittest discover -s tests in the isolated hair, motion, neck and holdout suite. No new independent identity or real rig evidence. Fitting remains opt-in.
 
 Next, test intermediate pose samples for missed collisions and compare separate left/right contour changes on independently captured profiles when available.
+
+### Paired profiles, clip sampling and hair swaps
+
+profile_holdout.evaluate_pair(original, candidate, left, right, inputs) takes (PNG bytes, camera JSON bytes) per side. It rejects duplicate decoded images and checks center rays against Misa's side convention (within 45 degrees of the expected X direction). Inspect each view separately. Missing marks and contours are unresolved. Capture provenance and identity still require independent review.
+
+patch_motion.check_clip accepts a rig evaluator returning mesh-space bind-relative matrices at each requested time. subdivisions=4 checks quarter intervals and each key once. Synthetic clips showed a mid-interval neck gap and cap contact despite clear keys. Sampling cannot guarantee continuous clearance.
+
+For an offline swap preview call patch_motion.prepare_swap(donor, recipient, correspondence, tolerance=...) with two split_with_attributes results in the same bind space and joint order. Supply a complete list of donor and recipient source vertex ID pairs around one cut. Pass the returned hair and recipient[1] to check_clip. Root weights come from the recipient. Interior IDs are temporary. This checks attachment, not strand collisions or export compatibility.
+
+44 focused CPU tests passed across profiles, hair, neck and motion. Synthetic evidence only. Fitting stays opt-in. Next, test donor hair against retained geometry outside the attachment ring during motion and review independent captures when available.

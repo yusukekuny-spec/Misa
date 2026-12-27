@@ -106,3 +106,28 @@ class Holdout(unittest.TestCase):
             self.view.update(side="left", landmarks=marks)
             with self.assertRaises(ValueError):
                 self.run_trial()
+
+    def pair(self, right_x=-2, duplicate=False):
+        from tools.profile_holdout import evaluate_pair
+
+        def capture(side, image, x):
+            view = dict(self.view, side=side, reference_sha256=digest(image),
+                        projection=[[1,0,x,0],[0,1,0,0],[0,0,0,1]],
+                        landmarks={"Nose tip": [.46,30/90], "Chin": [.5,.9]})
+            return image, json.dumps(view).encode()
+        return evaluate_pair(*self.assets[:2], capture("left", png(20), 2),
+                             capture("right", png(20 if duplicate else 21, 0), right_x),
+                             self.inputs)
+
+    def test_pair_keeps_single_side_regression(self):
+        report = self.pair()
+        self.assertEqual(report["contour_regressions"], [("right", "Nose tip")])
+        self.assertEqual(len(report["unresolved"]), 4)
+        self.assertIn(("left", "Chin"), report["unresolved"])
+
+    def test_pair_rejects_reuse_and_wrong_camera(self):
+        with self.assertRaisesRegex(ValueError, "duplicate profile"):
+            self.pair(duplicate=True)
+        for x in (0, 2):
+            with self.assertRaisesRegex(ValueError, "side-facing"):
+                self.pair(x)

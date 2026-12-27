@@ -31,6 +31,12 @@ def _check_fan(patch, edges, center):
                              normal / np.linalg.norm(normal))
 
 
+class MotionError(ValueError):
+    def __init__(self, index, reason):
+        self.index = index
+        super().__init__(f"sample {index}: {reason}")
+
+
 def check_motion(first, second, poses, *, tolerance, scalp=False, center_weights=None):
     """Check split_with_attributes pairs with dense point['weights'].
 
@@ -76,12 +82,12 @@ def check_motion(first, second, poses, *, tolerance, scalp=False, center_weights
             moved.append(replace(patch, vertices=_numeric(positions)))
         gap = np.linalg.norm(moved[0].vertices[a] - moved[1].vertices[b], axis=1).max()
         if gap > limit:
-            raise ValueError(f"sample {index}: seam gap {gap}")
+            raise MotionError(index, f"seam gap {gap}")
         for patch, faces in zip(moved, adjacent):
             u, v, w = patch.vertices[faces].transpose(1, 0, 2)
             area = np.linalg.norm(np.cross(v-u, w-u), axis=1)
             if not np.all(np.isfinite(area) & (area > 0)):
-                raise ValueError(f"sample {index}: collapsed seam triangle")
+                raise MotionError(index, "collapsed seam triangle")
         worst = max(worst, float(gap))
         if scalp:
             try:
@@ -92,5 +98,71 @@ def check_motion(first, second, poses, *, tolerance, scalp=False, center_weights
                     if np.linalg.norm(skinned - capped[-1]) > limit:
                         raise ValueError("skinned cap center drift")
             except ValueError as error:
-                raise ValueError(f"sample {index}: {error}") from error
+                raise MotionError(index, error) from error
     return worst
+
+
+def check_clip(first, second, sample_pose, times, *, subdivisions, tolerance,
+               scalp=False, center_weights=None):
+    """Sample the rig's own pose evaluator at keys and equal subintervals.
+
+    sample_pose(time) returns bind-relative mesh-space (joints, 3, 4).
+    Sampled clearance cannot guarantee continuous clearance.
+    """
+    keys = _numeric(times)
+    if (keys.ndim != 1 or len(keys) < 2 or np.any(keys[1:] <= keys[:-1])
+            or isinstance(subdivisions, bool) or not isinstance(subdivisions, int)
+            or subdivisions < 1):
+        raise ValueError("expected increasing times and positive integer subdivisions")
+    schedule = np.concatenate([np.linspace(a, b, subdivisions, endpoint=False)
+                               for a, b in zip(keys, keys[1:])] + [keys[-1:]])
+    if not np.isfinite(schedule).all() or (schedule[1:] <= schedule[:-1]).any():
+        raise ValueError("unrepresentable sample times")
+    # Rig evaluators may return a single mutable scratch buffer.
+    matrices = np.stack([_numeric(sample_pose(float(t))).copy() for t in schedule])
+    try:
+        gap = check_motion(first, second, matrices, tolerance=tolerance, scalp=scalp,
+                           center_weights=center_weights)
+    except MotionError as error:
+        raise ValueError(f"time {float(schedule[error.index])}: {error}") from error
+    return dict(samples=len(schedule), max_gap=gap)
+
+
+def prepare_swap(donor, recipient, correspondence, *, tolerance):
+    """Prepare a preview from two split_with_attributes results in one rig space.
+
+    correspondence pairs donor and recipient source vertex IDs on the cut.
+    Return a copied hair pair for check_clip with recipient[1]. Synthetic
+    IDs apply only to preview vertices. Keep original patches for provenance.
+    """
+    from copy import deepcopy
+    from tools.hair_patch import scalp_loops
+
+    def border(parts):
+        loops = scalp_loops(parts[0][0], parts[1][0])
+        if len(loops) != 1:
+            raise ValueError("expected a single attachment loop")
+        return set(loops[0])
+
+    src, dst = border(donor), border(recipient)
+    pairs = np.asarray(correspondence)
+    if (pairs.shape != (len(src), 2) or pairs.dtype.kind not in "iu"
+            or len(src) != len(dst) or set(pairs[:,0]) != src or set(pairs[:,1]) != dst):
+        raise ValueError("expected a complete one-to-one attachment map")
+    mapping = dict(pairs.tolist())
+    hair, attrs = deepcopy(donor[0])
+    rest, channels = recipient[1]
+    base = int(rest.source_vertices.max()) + 1
+    hair.source_vertices = np.array([mapping.get(int(v), base+i)
+                                     for i, v in enumerate(hair.source_vertices)], dtype=np.int64)
+    scalp_loops(hair, rest)
+    _, i, j = np.intersect1d(hair.source_vertices, rest.source_vertices, return_indices=True)
+    weights = _numeric(attrs["point"]["weights"])
+    target = _numeric(channels["point"]["weights"])
+    if weights.ndim != 2 or target.ndim != 2 or weights.shape[1] != target.shape[1]:
+        raise ValueError("expected common joint layout")
+    weights[i] = target[j]
+    attrs["point"]["weights"] = weights
+    identity = np.tile(np.eye(3, 4), (1, weights.shape[1], 1, 1))
+    check_motion((hair, attrs), recipient[1], identity, tolerance=tolerance)
+    return hair, attrs

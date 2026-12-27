@@ -86,3 +86,34 @@ def evaluate(original, candidate, reference, camera, inputs):
     return dict(contour=contour, camera_sha256=digest(camera), inputs=hashes,
                 pixel_changes=scores(target, before, after),
                 iou=[float(calibration.iou(target, m)) for m in (before, after)])
+
+
+def evaluate_pair(original, candidate, left, right, inputs):
+    """Compare two (PNG bytes, camera JSON bytes) pairs without pooling sides.
+
+    Require inward center rays from opposite X sides in Misa Y-up space.
+    Labels and matrices alone cannot certify capture provenance.
+    """
+    if pixels(left[0]) == pixels(right[0]):
+        raise ValueError("duplicate profile pixels")
+    results = {}
+    regressions, unresolved = [], []
+    for side, sign, (image, camera) in (("left", -1, left), ("right", 1, right)):
+        view = json.loads(camera)
+        if view.get("side") != side:
+            raise ValueError("incorrect profile side")
+        result = evaluate(original, candidate, image, camera, inputs)
+        p = np.asarray(view["projection"], dtype=float)[:, :3]
+        x, y = np.asarray(view["pixels"]) / 2
+        ray = np.cross(p[0] - x*p[2], p[1] - y*p[2])
+        # With image Y down, the cross product points into the scene.
+        if not np.isfinite(ray).all() or sign*ray[0] <= np.linalg.norm(ray[1:]):
+            raise ValueError("expected a side-facing camera")
+        results[side] = result
+        for name in ("Nose tip", "Upper lip", "Chin"):
+            delta = result["contour"].get(name, {}).get("delta_px")
+            if delta is None:
+                unresolved.append((side, name))
+            elif delta > 0:
+                regressions.append((side, name))
+    return dict(views=results, contour_regressions=regressions, unresolved=unresolved)
