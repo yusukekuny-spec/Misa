@@ -1,0 +1,127 @@
+"""Offline removable hair preview. All generated attributes stay on copies."""
+from dataclasses import dataclass
+import numpy as np
+
+from tools.hair_patch import cap_scalp
+
+
+@dataclass
+class Surface:
+    vertices: np.ndarray
+    faces: np.ndarray
+    weights: np.ndarray
+    uv: np.ndarray
+    material: np.ndarray
+
+
+def _surface(pair):
+    patch, channels = pair
+    w = np.asarray(channels["point"]["weights"])
+    uv = np.asarray(channels["corner"]["uv"])
+    m = np.asarray(channels["face"]["material"])
+    if (w.ndim != 2 or w.shape[0] != len(patch.vertices) or w.dtype.kind not in "iuf"
+            or not np.isfinite(w).all() or (w < 0).any()
+            or not np.allclose(w.sum(axis=1), 1, rtol=0, atol=1e-6)):
+        raise ValueError("invalid preview skin weights")
+    if uv.shape != (len(patch.faces), 3, 2) or uv.dtype.kind not in "iuf" or not np.isfinite(uv).all():
+        raise ValueError("invalid corner UVs")
+    if m.shape != (len(patch.faces),) or m.dtype.kind not in "iu" or (m < 0).any() or (m > 2**31-1).any():
+        raise ValueError("invalid material IDs")
+    return Surface(patch.vertices.copy(), patch.faces.copy(), w.astype(float),
+                   uv.astype(float), m.astype(np.int64))
+
+
+def build_preview(hair, remainder, *, scalp_material, margin=.02):
+    """Return independent (hair, capped head) surfaces with a dedicated UV tile."""
+    strand, head = map(_surface, (hair, remainder))
+    if strand.weights.shape[1] != head.weights.shape[1]:
+        raise ValueError("incompatible joint counts")
+    if (type(scalp_material) is not int or not 0 <= scalp_material <= 2**31-1
+            or scalp_material in strand.material or scalp_material in head.material):
+        raise ValueError("expected a dedicated scalp material ID")
+    if not 0 <= margin < .5:
+        raise ValueError("invalid UV margin")
+    _, a, b = np.intersect1d(hair[0].source_vertices, remainder[0].source_vertices,
+                             return_indices=True)
+    if (not np.array_equal(strand.vertices[a], head.vertices[b])
+            or not np.array_equal(strand.weights[a], head.weights[b])):
+        raise ValueError("mismatched hair roots")
+    xyz, faces = cap_scalp(hair[0], remainder[0])
+    fan = faces[len(head.faces):]
+    ring = fan[:,0]
+    center = head.weights[ring].mean(axis=0)
+    center /= center.sum()
+
+    # A common orthonormal frame preserves aspect ratio even on tilted cuts.
+    offsets = xyz[ring] - xyz[-1]
+    offsets /= np.abs(offsets).max()
+    normal = np.cross(offsets, np.roll(offsets, -1, axis=0)).sum(axis=0)
+    normal /= np.linalg.norm(normal)
+    u = offsets[0] / np.linalg.norm(offsets[0])
+    axes = np.stack((u, np.cross(normal, u)), axis=1)
+    projected = offsets @ axes
+    uv = np.full((len(xyz), 2), .5)
+    uv[ring] += projected * ((.5-margin) / np.abs(projected).max())
+    return strand, Surface(xyz, faces, np.vstack((head.weights, center)),
+                          np.concatenate((head.uv, uv[fan])),
+                          np.append(head.material, np.full(len(fan), scalp_material)))
+
+
+def preview_glb(hair, head, *, pose=None):
+    """Return a static untextured GLB snapshot, optionally at a sampled rig pose."""
+    import json
+    import struct
+
+    doc = dict(asset={"version": "2.0"}, scene=0, scenes=[{"nodes": [0,1]}],
+               nodes=[], meshes=[], materials=[], accessors=[], bufferViews=[])
+    data = bytearray()
+    slots = {}
+
+    def accessor(array, kind):
+        values = np.asarray(array, dtype="<f4")
+        if not np.isfinite(values).all():
+            raise ValueError("invalid float32 preview data")
+        views = doc["bufferViews"]
+        views.append(dict(buffer=0, byteOffset=len(data), byteLength=values.nbytes))
+        data.extend(values.tobytes())
+        item = dict(bufferView=len(views)-1, count=len(values), type=kind, componentType=5126)
+        if kind == "VEC3":
+            item.update(min=values.min(axis=0).tolist(), max=values.max(axis=0).tolist())
+        doc["accessors"].append(item)
+        return len(doc["accessors"])-1
+
+    for name, surface in (("Hair", hair), ("Head", head)):
+        xyz = surface.vertices.astype(float)
+        if pose is not None:
+            transforms = np.asarray(pose)
+            n = surface.weights.shape[1]
+            if (transforms.shape != (n,3,4) or transforms.dtype.kind not in "iuf"
+                    or not np.isfinite(transforms).all()):
+                raise ValueError("invalid pose")
+            blended = (surface.weights @ transforms.reshape(n,12)).reshape(-1,3,4)
+            xyz = np.einsum("nij,nj->ni", blended, np.column_stack((xyz, np.ones(len(xyz)))))
+        primitives = []
+        for material in np.unique(surface.material):
+            if material not in slots:
+                slots[material] = len(slots)
+                doc["materials"].append(dict(name=f"Material_{material}",
+                    pbrMetallicRoughness={"metallicFactor": 0.0}))
+            take = surface.material == material
+            # Nonindexed triangles preserve corner UV discontinuities.
+            positions = xyz[surface.faces[take]].reshape(-1,3)
+            # Test exactly the positions the consumer will receive.
+            with np.errstate(over="raise"):
+                tri = positions.astype("<f4").astype(float).reshape(-1,3,3)
+            a, b, c = tri.transpose(1,0,2)
+            if (np.linalg.norm(np.cross(b-a, c-a), axis=1) == 0).any():
+                raise ValueError("collapsed preview triangle")
+            coords = surface.uv[take].reshape(-1,2)
+            primitives.append(dict(material=slots[material], attributes=dict(
+                POSITION=accessor(positions, "VEC3"), TEXCOORD_0=accessor(coords, "VEC2"))))
+        doc["nodes"].append(dict(name=name, mesh=len(doc["meshes"])))
+        doc["meshes"].append(dict(name=name, primitives=primitives))
+    doc["buffers"] = [dict(byteLength=len(data))]
+    raw = json.dumps(doc, separators=(",", ":"), allow_nan=False).encode()
+    raw += b" " * (-len(raw) % 4)
+    return (struct.pack("<4sIII4s", b"glTF", 2, 28+len(raw)+len(data), len(raw), b"JSON")
+            + raw + struct.pack("<I4s", len(data), b"BIN\0") + data)

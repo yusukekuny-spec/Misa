@@ -176,3 +176,13 @@ The profile evaluator ignores fully transparent margins for reuse detection whil
 56 focused CPU tests passed, including moving fan contact, enclosed attached and detached hair, shared roots, topology failures and padded image reuse. On 2,000 seeded points around a unit octahedron the winding test matched the analytic result on every point, including 330 inside. These synthetic results leave real rig and independent profile validation open. Fitting stays opt-in.
 
 Next, test scalp fan attribute generation for a removable hair preview, including center weights and per-corner UVs. Review independent captures when available.
+
+### Removable hair GLB preview
+
+Use tools.hair_preview.build_preview(*parts, scalp_material=unused_id) with split_with_attributes pairs carrying dense point weights, face material IDs and corner uv. The returned hair and capped head surfaces are copies. The cap uses a dedicated material, planar UVs and normalized mean ring weights. Pass head.weights[-1] to check_clip as center_weights before trusting motion. Mismatched roots are rejected.
+
+preview_glb(hair, head, pose=sample) returns local GLB bytes for a static snapshot. Omit pose for bind positions. Toggle Hair independently of Head. Material slots are untextured placeholders. Corner expansion preserves UV seams but does not preserve welded indexing. The snapshot contains no rig or animation. Keep actual character files private.
+
+61 focused CPU tests passed. Blender 4.3.2 and Godot 4.8 headless both imported the synthetic bind snapshot with four hair and eight head triangles. Posed positions and corner UVs passed binary readback. Real assets, AMD inference and independent profile evidence remain unverified. Keep fitting opt-in.
+
+Next, verify pose snapshots across both importers and evaluate a rigged preview with explicit joint mapping and bind matrices. Review independent captures when available.
