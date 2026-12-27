@@ -85,4 +85,8 @@ This checks interface edges only. It cannot establish geometric quality, vertex 
 
 Call neck_changes(before, after, faces, head_faces) from tools.neck_seam with matching XYZ indices and aligned coordinates. It reports area ratio extremes and the largest face normal rotation across all triangles touching the loop. Nine focused CPU tests passed, including a 16-triangle tapered fixture with fixed head labels. Doubling scale gave fourfold areas, folding the upper band produced over 150 degrees of normal change, and collapsed or nonfinite geometry was rejected. These are synthetic diagnostics only. No real graft, independent profile or animation was verified.
 
-Next offline step is to extract an explicitly labelled hair patch with source vertex mapping and verify that reassembly preserves every triangle and winding. Keep all candidate changes opt-in.
+### Explicit hair separation
+
+Call tools.hair_patch.split_hair(vertices, faces, hair_faces) with zero-based triangle IDs. Each patch owns its geometry. Index the original point attributes by source_vertices and corner attributes by source_faces. The original retains unused points. Four hair tests and nine neck tests passed on CPU. All 14 nontrivial partitions of a four-face fixture recovered the original triangle order and winding, including coincident points with distinct IDs.
+
+This opt-in operation requires labels and leaves the scalp opening untreated. Next, identify shared cut edges and flag open chains or nonmanifold cuts before attempting a scalp cap. Independent profiles and real grafts remain unverified.
