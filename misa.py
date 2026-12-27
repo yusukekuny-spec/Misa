@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.1.15"
+MISA_VERSION = "0.1.16"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -6782,6 +6782,12 @@ def in_sight(tree, p, reach):
     return sum(tree.ray_cast(Vector(p) + d * reach, d)[0] is None for d in SPHERE) >= 0.05 * len(SPHERE)
 
 
+def quad_choice(options, budget):
+    """Break equal coverage scores by excess triangles, then worst gap and seed."""
+    return min(options, key=lambda item: (item["misses"], max(0, item["triangles"] - budget),
+                                          item["gap"], item["seed"]))
+
+
 def make_quads(solid, src, height, tris, body, J, marks, own=True):
     """QuadriFlow makes a good mesh most of the time, but now and then it pinches a finger or an arm shut. So several
     attempts run side by side, each is measured against the solid copy, the best one is mended and kept if it is close
@@ -6846,7 +6852,7 @@ def make_quads(solid, src, height, tris, body, J, marks, own=True):
                 w["v"], w["f"] = pts, d["f"].astype(np.int64)
                 w["off"] = whole.off(w["v"], w["f"])
                 w["score"] = (int((w["off"] > 1).sum()), float(w["off"].max()))
-            if any(w["score"][0] == 0 for w in runs if "score" in w):
+            if any(w["score"][0] == 0 and 200 <= len(w["f"]) <= tris // 2 for w in runs if "score" in w):
                 break                                    # nothing lost anywhere: no need for the other attempts
         ranked = sorted((w for w in runs if "score" in w and len(w["f"]) >= 200), key=lambda w: w["score"])
         if not ranked and big:
@@ -6858,7 +6864,12 @@ def make_quads(solid, src, height, tris, body, J, marks, own=True):
             if w["score"][0] and (not i or (ranked[0]["off"] > 1).sum() > 0.002 * len(real)):
                 others = [(o["v"], o["f"], o["off"]) for o in ranked if o is not w and o["score"][0] < 0.1 * len(real)]
                 w["v"], w["f"], w["off"], w["mended"], w["left"] = mend_quads(w["v"], w["f"], whole, w["off"], others, height)
-        best = min(ranked[:2], key=lambda w: int((w["off"] > 1).sum()))
+        choices = [{"seed": w["seed"], "misses": int((w["off"] > 1).sum()),
+                    "gap": float(w["off"].max()), "triangles": int((w["f"] >= 0).sum()) - 2 * len(w["f"])}
+                   for w in ranked[:2]]
+        pick = quad_choice(choices, tris)
+        rep["quad_selection"] = {"candidates": choices, "selected": pick["seed"], "target": tris}
+        best = next(w for w in ranked[:2] if w["seed"] == pick["seed"])
         me = quad_mesh("try", best["v"], best["f"])
         best["v"] = to_real(me, grown, real, f)
         bpy.data.meshes.remove(me)
@@ -8797,6 +8808,14 @@ def blender_stage(exe, job, log, final, rigged=False, resume=False):
     return rep, why
 
 
+def motion_review(stretch):
+    """Surface local deformation even when too few edges stretch to fail the rig."""
+    return [f"{clip} frame {row['frame']:g}: an edge stretches to {row['worst']:.2f}x its rest length"
+            for clip, row in (stretch or {}).items()
+            if isinstance(row, dict) and isinstance(row.get("frame"), (int, float))
+            and isinstance(row.get("worst"), (int, float)) and row["worst"] >= 2.0]
+
+
 def resume_character(settings, hw, aid, height=None):
     """Keep a recovery copy before refreshing the character. A failed retry cannot replace the last good rig."""
     if not valid_asset_id(aid):
@@ -8997,6 +9016,7 @@ def rig_asset(settings, hw, aid, quiet=False, resume=False):
     if rep and not rep.get("errors") and os.path.isfile(job["output"]):
         os.replace(job["output"], out)
         rig["warnings"] += [str(w) for w in rep.get("warnings") or []]
+        rig["warnings"].extend(motion_review(rep.get("stretch")))
         rig["export"] = glb_info(out)
         if not rig["export"]["ok"]:
             rig["fails"].append("the rigged GLB is broken: " + "; ".join(rig["export"]["problems"]))

@@ -9,6 +9,25 @@ A = L.load_misa()
 
 
 class Script(unittest.TestCase):
+    def test_quad_budget_never_overrides_coverage(self):
+        fn = next(n for n in ast.parse(A.RIG_SCRIPT).body if getattr(n, "name", "") == "quad_choice")
+        scope = {}
+        exec(compile(ast.Module([fn], []), "rig", "exec"), scope)
+        a = dict(seed=4, misses=0, gap=0.7, triangles=61000)
+        b = dict(seed=1, misses=0, gap=0.8, triangles=59000)
+        choose = scope["quad_choice"]
+        self.assertIs(choose([a, b], 60000), b)
+        self.assertIs(choose([b, a], 63000), a)
+        b["misses"] = 1
+        self.assertIs(choose([b, a], 60000), a)
+
+    def test_local_stretch_review(self):
+        notes = A.motion_review({"walk": dict(worst=1.5, frame=8),
+                                 "run": dict(worst=2.5, frame=10.0)})
+        self.assertEqual(len(notes), 1)
+        self.assertIn("run frame 10", notes[0])
+        self.assertFalse(A.motion_review(None))
+
     def test_the_script_compiles_and_makes_exactly_the_bones_godot_is_told_about(self):
         tree = ast.parse(A.RIG_SCRIPT)
         ns = {}
