@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.1.16"
+MISA_VERSION = "0.1.17"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -5981,6 +5981,17 @@ def pick_device(scene):
     return "CPU"
 
 
+def render_still(scene):
+    try:
+        bpy.ops.render.render(write_still=True)
+    except RuntimeError as exc:
+        if "denois" not in str(exc).lower() or not getattr(scene.cycles, "use_denoising", False):
+            raise
+        scene.cycles.use_denoising = False
+        rep["preview_denoising"] = "unavailable"
+        bpy.ops.render.render(write_still=True)
+
+
 @step("render")
 def do_render(obj):
     if not job.get("previews_dir"):
@@ -6044,14 +6055,14 @@ def do_render(obj):
         path = os.path.join(job["previews_dir"], f"{job['name']}_{name}.png")
         scene.render.filepath = path
         try:
-            bpy.ops.render.render(write_still=True)
+            render_still(scene)
         except RuntimeError as e:
             if scene.cycles.device != "GPU":
                 raise
             scene.cycles.device = "CPU"           # a GPU that Blender lists but cannot render on: once more on the CPU
             rep["warnings"].append(f"the graphics card could not render ({e}); previews were rendered on the CPU")
             rep["render_device"] += " -> CPU"
-            bpy.ops.render.render(write_still=True)
+            render_still(scene)
         files.append(path)
     rep["previews"] = files
     for o in [o for o in scene.objects if o.type in ("LIGHT", "CAMERA")]:
@@ -8405,6 +8416,23 @@ def do_blend(arm_ob):
     bpy.ops.wm.save_as_mainfile(filepath=job["blend"], compress=True)
 
 
+def portrait_frame(neck, crown, height):
+    """Rest-space framing shared by all angles, including margin for the collar and hairstyle."""
+    span = min(0.42 * height, max(0.12 * height, crown - neck))
+    return crown - 0.60 * span, 1.55 * span
+
+
+def render_still(scene):
+    try:
+        bpy.ops.render.render(write_still=True)
+    except RuntimeError as exc:
+        if "denois" not in str(exc).lower() or not getattr(scene.cycles, "use_denoising", False):
+            raise
+        scene.cycles.use_denoising = False
+        rep["preview_denoising"] = "unavailable"
+        bpy.ops.render.render(write_still=True)
+
+
 def do_render(obj, arm_ob):
     os.makedirs(job["previews_dir"], exist_ok=True)
     scene = bpy.context.scene
@@ -8431,18 +8459,33 @@ def do_render(obj, arm_ob):
     cam.data.lens = 60
     mid = Vector((0, 0, h * 0.5))
     files = []
-    for name, clip, frame, d in (("rest", None, 0, (0, -1, 0.1)), ("walk", "walk-loop", 8, (0.9, -0.6, 0.15)),
-                                 ("run", "run-loop", 5, (0.9, -0.6, 0.15)), ("idle", "idle-loop", 20, (0, -1, 0.1))):
+    shots = [("rest", None, 0, (0, -1, 0.1)), ("walk", "walk-loop", 8, (0.9, -0.6, 0.15)),
+                                 ("run", "run-loop", 5, (0.9, -0.6, 0.15)), ("idle", "idle-loop", 20, (0, -1, 0.1))]
+    neck = arm_ob.data.bones.get("Neck")
+    if neck:
+        pivot = arm_ob.matrix_world @ neck.head_local
+        crown = max((obj.matrix_world @ Vector(p)).z for p in obj.bound_box)
+        z, width = portrait_frame(pivot.z, crown, obj.dimensions.z)
+        head = Vector((pivot.x, pivot.y, z))
+        shots.extend([("face", None, 0, (0, -1, 0)), ("temple_a", None, 0, (-1, -1, 0)),
+                      ("temple_b", None, 0, (1, -1, 0)), ("hair", None, 0, (0, 1, 0))])
+    for name, clip, frame, d in shots:
         rest_pose(arm_ob)
         if clip:
             arm_ob.animation_data.action = bpy.data.actions[clip]
             scene.frame_set(frame)
         v = Vector(d).normalized()
-        cam.location = mid + v * h * 2.25
+        portrait = clip is None and name != "rest"
+        if portrait:
+            cam.data.type = "ORTHO"
+            sun.data.angle = math.radians(40)  # soft shadows across the eyes and hairline
+            cam.data.ortho_scale = width
+            cam.data.clip_start, cam.data.clip_end = h * 0.01, h * 6
+        cam.location = (head if portrait else mid) + v * h * 2.25
         cam.rotation_euler = (-v).to_track_quat("-Z", "Y").to_euler()
         path = os.path.join(job["previews_dir"], f"{job['name']}_rig_{name}.png")
         scene.render.filepath = path
-        bpy.ops.render.render(write_still=True)
+        render_still(scene)
         files.append(path)
     rest_pose(arm_ob)
     for o in (sun, cam):
@@ -8760,7 +8803,8 @@ def reference_views(adir, spec):
 
 
 def stage_previews(adir, aid, rigged):
-    names = ("rig_rest", "rig_idle", "rig_walk", "rig_run") if rigged else ("front", "right", "back", "three_quarter")
+    names = ("rig_rest", "rig_idle", "rig_walk", "rig_run",
+             "rig_face", "rig_temple_a", "rig_temple_b", "rig_hair") if rigged else ("front", "right", "back", "three_quarter")
     return [os.path.join(adir, "previews", f"{aid}_{name}.png") for name in names]
 
 

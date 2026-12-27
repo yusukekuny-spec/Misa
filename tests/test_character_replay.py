@@ -74,3 +74,40 @@ class MemoryTelemetry(unittest.TestCase):
         info = meter.summary()
         self.assertEqual((info["samples"], info["missed"], info["longest_gap_s"]), (3, 3, 2))
         self.assertEqual(info["first_free_mib"], 800)
+
+
+class PortraitTests(unittest.TestCase):
+    def test_neck_framing_scales_with_character(self):
+        node = next(n for n in ast.parse(app["RIG_SCRIPT"]).body if getattr(n, "name", "") == "portrait_frame")
+        scope = {}
+        exec(compile(ast.Module([node], []), "rig", "exec"), scope)
+        frame = scope["portrait_frame"]
+        for h in (1.4, 1.8, 2.0):
+            z, width = frame(.81*h, h, h)
+            self.assertLess(z - width/2, .81*h)
+            self.assertGreater(z + width/2, h)
+            self.assertAlmostEqual(width/h, .19*1.55)
+            self.assertAlmostEqual(frame(.81*h+2, h+2, h)[0], z+2)
+
+    def test_only_rig_gets_head_previews(self):
+        previews = app["stage_previews"]
+        self.assertEqual(len(previews("dir","test",False)), 4)
+        files = previews("dir","test",True)
+        self.assertEqual(len(set(files)), 8)
+        for part in ("face","temple_a","temple_b","hair"):
+            self.assertIn(os.path.join("dir","previews","test_rig_"+part+".png"),files)
+
+    def test_denoising_fallback_does_not_hide_other_errors(self):
+        from unittest.mock import Mock
+        for script in ("BLENDER_SCRIPT", "RIG_SCRIPT"):
+            node = next(n for n in ast.parse(app[script]).body if getattr(n,"name","") == "render_still")
+            render = Mock(side_effect=[RuntimeError("Failed to denoise"), None, RuntimeError("disk full")])
+            scope = dict(rep={}, bpy=NS(ops=NS(render=NS(render=render))))
+            exec(compile(ast.Module([node], []), "render", "exec"), scope)
+            scene = NS(cycles=NS(use_denoising=True))
+            scope["render_still"](scene)
+            self.assertFalse(scene.cycles.use_denoising)
+            self.assertEqual(render.call_count, 2)
+            scene.cycles.use_denoising = True
+            with self.assertRaisesRegex(RuntimeError,"disk full"):
+                scope["render_still"](scene)
