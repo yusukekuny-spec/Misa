@@ -95,3 +95,43 @@ def scalp_loops(hair, remainder):
             raise ValueError("short cut")
         loops.append(loop)
     return loops
+
+
+def cap_scalp(hair, remainder):
+    """Return new XYZ and triangle arrays for a single planar convex cut.
+
+    Existing remainder indices stay fixed. The final vertex and appended
+    triangles are synthetic and require their own attributes before export.
+    """
+    loops = scalp_loops(hair, remainder)
+    if len(loops) != 1:
+        raise ValueError("expected one shared scalp loop")
+    local = {int(v): i for i, v in enumerate(remainder.source_vertices)}
+    ring = np.array([local[v] for v in loops[0]])
+    points = remainder.vertices[ring].astype(float)
+    center = points.mean(axis=0)
+    offset = points - center
+    scale = np.max(np.abs(offset))
+    if not np.isfinite(scale) or scale == 0:
+        raise ValueError("invalid scalp extent")
+    p = offset / scale
+    normal = np.cross(p, np.roll(p, -1, axis=0)).sum(axis=0)
+    length = np.linalg.norm(normal)
+    if length < 1e-10:
+        raise ValueError("degenerate scalp polygon")
+    normal /= length
+    if np.max(np.abs(p @ normal)) > 1e-6:
+        raise ValueError("nonplanar scalp polygon")
+
+    # Every other vertex must lie strictly inside each directed half-plane.
+    # Local turn signs alone would also accept a regular pentagram.
+    for i, a in enumerate(p):
+        j = (i + 1) % len(p)
+        side = (p - a) @ np.cross(normal, p[j] - a)
+        side[[i, j]] = np.inf
+        if np.min(side) <= 1e-10:
+            raise ValueError("expected a simple strictly convex scalp polygon")
+
+    fan = np.column_stack((ring, np.roll(ring, -1),
+                           np.full_like(ring, len(remainder.vertices))))
+    return np.vstack((remainder.vertices, center)), np.vstack((remainder.faces, fan))

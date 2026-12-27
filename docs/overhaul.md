@@ -95,4 +95,8 @@ This opt-in operation requires labels and leaves the scalp opening untreated. In
 
 Pass the two split_hair outputs to scalp_loops in tools.hair_patch. It returns loops in original vertex IDs following hair winding. Detached components with no shared indices yield no cut, even if their positions coincide. This checks shared edges only. All 17 focused CPU tests passed, including multiple loops, detached geometry and rejection of open, pinched, inconsistently wound and nonmanifold interfaces.
 
-Next, test an opt-in cap for one simple convex loop with planarity and winding checks. Reject ambiguous geometry and verify the capped remainder has no exposed cut edges. Fitting stays opt-in.
+### Experimental scalp closure
+
+Call cap_scalp(hair, remainder) explicitly after split_hair. It appends a center vertex and a triangle fan to copies of the remainder geometry for one planar, strictly convex cut. All 19 focused CPU tests passed. On tilted and reflected synthetic fixtures each edge had exactly one opposite partner. Concave, nonplanar, collinear and star polygons were rejected.
+
+This flat cap has no UVs or skin weights and has not been checked for collisions with other surfaces. Next, test for intersections between synthetic cap triangles and retained geometry before export. Independent face profiles and real graft validation remain open. Fitting stays opt-in.

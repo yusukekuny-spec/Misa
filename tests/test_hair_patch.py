@@ -77,3 +77,39 @@ class ScalpLoopTests(unittest.TestCase):
         faces = [[0, 1, 2], [2, 1, 0], [0, 3, 4], [4, 3, 0]]
         with self.assertRaisesRegex(ValueError, "branching"):
             self.loops(faces, [0, 2])
+
+
+class ScalpCapTests(unittest.TestCase):
+    def patches(self, ring):
+        n = len(ring)
+        vertices = list(ring) + [[0, 0, 2], [0, 0, -2]]
+        faces = [[i, (i + 1) % n, n] for i in range(n)]
+        faces += [[b, a, n + 1] for a, b, _ in faces]
+        return split_hair(vertices, faces, range(n))
+
+    def test_closed_oriented_cap(self):
+        from collections import Counter
+        from tools.hair_patch import cap_scalp
+
+        for sign in (1, -1):
+            ring = [[sign*x, y, .25*x] for x, y in ((1, 0), (0, 1), (-1, 0), (0, -1))]
+            hair, rest = self.patches(ring)
+            vertices, faces = cap_scalp(hair, rest)
+            np.testing.assert_array_equal(vertices[:-1], rest.vertices)
+            np.testing.assert_array_equal(vertices[-1], [0, 0, 0])
+            np.testing.assert_array_equal(faces[:4], rest.faces)
+            self.assertEqual(faces.shape, (8, 3))
+            edges = Counter((u, v) for face in faces for u, v in zip(face, np.roll(face, -1)))
+            for (u, v), count in edges.items():
+                self.assertEqual((count, edges[v, u]), (1, 1))
+
+    def test_unsafe_rings(self):
+        from tools.hair_patch import cap_scalp
+
+        t = np.arange(5) * 4 * np.pi / 5
+        star = np.column_stack((np.cos(t), np.sin(t), np.zeros(5)))
+        for ring in (star, [[0, 0, 0], [2, 0, 0], [.5, .5, 0], [0, 2, 0]],
+                     [[0, 0, 0], [1, 0, 0], [1, 1, .1], [0, 1, 0]],
+                     [[0, 0, 0], [1, 0, 0], [2, 0, 0]]):
+            with self.assertRaises(ValueError):
+                cap_scalp(*self.patches(ring))
