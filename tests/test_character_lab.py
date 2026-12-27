@@ -51,3 +51,13 @@ class Lab(unittest.TestCase):
         result = lab["scores"](target,a,b)
         self.assertEqual(result["full"],dict(corrected=1,regressed=1))
         self.assertEqual(result["upper"],dict(corrected=1,regressed=0))
+
+    def test_profile_outer_edges_and_missing_rows(self):
+        uv = numpy.array([[1., 0], [9., 0], [1., 10], [9., 10]])
+        marks = {"Chin": [.2, .5], "Upper lip": [.8, .5], "Nose tip": [.5, 1.]}
+        def measure(side):
+            return lab["profile_errors"](side, marks, [10, 10], [[0, 1, 2], [1, 2, 3]],
+                                         uv, uv + [1., 0])
+        self.assertEqual(measure("left")["Chin"]["delta_px"], -1.)
+        self.assertEqual(measure("right")["Upper lip"]["delta_px"], 1.)
+        self.assertEqual(measure("right")["Nose tip"]["status"], "missing_contour")

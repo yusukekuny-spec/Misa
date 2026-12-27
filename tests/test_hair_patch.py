@@ -113,3 +113,34 @@ class ScalpCapTests(unittest.TestCase):
                      [[0, 0, 0], [1, 0, 0], [2, 0, 0]]):
             with self.assertRaises(ValueError):
                 cap_scalp(*self.patches(ring))
+
+    def test_cap_clearance(self):
+        from tools.hair_patch import cap_scalp
+
+        ring = [[1, 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0]]
+        for tri, collision in [
+            ([[-2, 0, 0], [2, 0, 0], [0, 2, 0]], True),
+            ([[0, 0, -1], [0, 0, 1], [2, 0, 1]], True),
+            ([[0, 0, 0], [0, 0, 1], [2, 0, 1]], True),
+            ([[2, 0, -1], [2, 0, 1], [3, 0, 1]], False),
+            ([[0, 0, .01], [0, 1, .01], [1, 0, .01]], False),
+        ]:
+            hair, rest = self.patches(ring)
+            rest.vertices = np.vstack((rest.vertices, tri))
+            rest.faces = np.vstack((rest.faces, [5, 6, 7]))
+            rest.source_vertices = np.r_[rest.source_vertices, 6:9]
+            if collision:
+                with self.assertRaisesRegex(ValueError, "intersects"):
+                    cap_scalp(hair, rest)
+            else:
+                cap_scalp(hair, rest)
+
+    def test_contact_through_shared_vertex(self):
+        from tools.hair_patch import cap_scalp
+
+        hair, rest = self.patches([[1, 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0]])
+        rest.vertices = np.vstack((rest.vertices, [[0, 0, 1], [0, 0, -2]]))
+        rest.faces = np.vstack((rest.faces, [0, 5, 6]))
+        rest.source_vertices = np.r_[rest.source_vertices, 6:8]
+        with self.assertRaisesRegex(ValueError, "intersects"):
+            cap_scalp(hair, rest)

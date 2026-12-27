@@ -132,6 +132,48 @@ def cap_scalp(hair, remainder):
         if np.min(side) <= 1e-10:
             raise ValueError("expected a simple strictly convex scalp polygon")
 
+    _check_cap_clearance(remainder, ring, center, scale, p, normal)
     fan = np.column_stack((ring, np.roll(ring, -1),
                            np.full_like(ring, len(remainder.vertices))))
     return np.vstack((remainder.vertices, center)), np.vstack((remainder.faces, fan))
+
+
+def _check_cap_clearance(remainder, ring, center, scale, p, normal):
+    """Conservatively clip retained triangles to the thin convex cap slab."""
+    xyz = (remainder.vertices.astype(float) - center) / scale
+    heights = xyz @ normal
+    slack = np.max(np.abs(p @ normal)) + 1e-10
+    # Treat shared vertices as lying on the cap. Triangles meeting only
+    # along their welded edge or point are expected.
+    boundary = np.zeros(len(xyz), dtype=bool)
+    boundary[ring] = True
+    heights[ring] = 0
+    h = heights[remainder.faces]
+    candidates = (h.min(axis=1) <= slack) & (h.max(axis=1) >= -slack)
+    sides = np.cross(normal, np.roll(p, -1, axis=0) - p)
+    limits = (sides * p).sum(axis=1)
+    for face in remainder.faces[candidates]:
+        free = ~boundary[face]
+        z = heights[face]
+        if free.any() and (np.all(z[free] > slack) or np.all(z[free] < -slack)):
+            continue
+        # Clip in barycentric coordinates to distinguish seam-only contact
+        # from a triangle entering the cap through a shared vertex.
+        distances = np.column_stack((xyz[face] @ sides.T - limits,
+                                     slack + z, slack - z))
+        if (distances.max(axis=0) < 0).any():
+            continue
+        poly = list(np.eye(3))
+        for plane in distances.T:
+            clipped = []
+            for a, b in zip(poly, poly[1:] + poly[:1]):
+                da, db = a @ plane, b @ plane
+                if (da < 0) != (db < 0):
+                    clipped.append(a + (b - a) * (da / (da - db)))
+                if db >= 0:
+                    clipped.append(b)
+            poly = clipped
+            if not poly:
+                break
+        if poly and (not free.any() or any(w[free].sum() > 1e-8 for w in poly)):
+            raise ValueError("scalp cap intersects retained geometry")

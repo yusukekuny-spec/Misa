@@ -99,4 +99,12 @@ Pass the two split_hair outputs to scalp_loops in tools.hair_patch. It returns l
 
 Call cap_scalp(hair, remainder) explicitly after split_hair. It appends a center vertex and a triangle fan to copies of the remainder geometry for one planar, strictly convex cut. All 19 focused CPU tests passed. On tilted and reflected synthetic fixtures each edge had exactly one opposite partner. Concave, nonplanar, collinear and star polygons were rejected.
 
-This flat cap has no UVs or skin weights and has not been checked for collisions with other surfaces. Next, test for intersections between synthetic cap triangles and retained geometry before export. Independent face profiles and real graft validation remain open. Fitting stays opt-in.
+### Cap clearance and excluded profile diagnostics
+
+The experimental cap now clips retained triangles against a thin slab around the convex polygon. It allows welded boundary contact and rejects suspected crossings, including coplanar overlap and penetration through a shared vertex. This conservative static check may reject near contacts. UVs, skin weights, real scalp geometry and motion remain unverified.
+
+With --fit --holdout left or right, summary.json now includes excluded_contour. At each supplied nose tip, upper lip and chin row it compares the projected outer silhouette to the excluded horizontal coordinate in original pixels. Positive delta_px means worse. A missing crossing is reported separately. Hair or clothes can obscure the actual face, and a row can switch surfaces. Inspect overlays before attributing a change to anatomy.
+
+39 focused CPU tests passed across calibration, triangulation, fitting, character lab, neck and hair. Replaying both side trials with saved cameras reproduced both fitted mesh hashes and all previous silhouette counts. Contour evidence remains mixed. The available profiles share one identity and calibration used the images. Keep fitting opt-in.
+
+Next, add a fixed-camera evaluation path for an extra view excluded from reconstruction and calibration, with explicit provenance checks. Verify on independent identities when available. For hair, test attribute transfer and animated clearance before export.
