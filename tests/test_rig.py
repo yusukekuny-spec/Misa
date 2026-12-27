@@ -74,6 +74,44 @@ class Script(unittest.TestCase):
 
 
 class Rig(unittest.TestCase):
+    def test_masked_resume_requires_evidence_and_can_revert(self):
+        from unittest.mock import patch
+        spec_file = os.path.join(self.adir, "spec.json")
+        spec = A.load_json(spec_file, {})
+        spec["engine"] = "pixal3d_mv"
+        A.save_json(spec_file, spec)
+        self.s["match_picture_3d"] = True
+        ref = os.path.join(self.adir, "reference")
+        os.makedirs(ref)
+        profile = dict(schema=1, identity="knight", total_height_m=1.7, views={},
+                       coordinates="normalized image xy, origin top left")
+        for width, view in enumerate(("front", "left"), 80):
+            path = os.path.join(ref, "used-" + view + "-hero.png")
+            with open(path, "wb") as f:
+                f.write(G.png_bytes(width, 80))
+            profile["views"][view] = dict(pixels=[width, 80], sha256=A.file_sha256(path), landmarks={},
+                                          masks={"Front hair": [[0,0],[1,0],[0,.5]]})
+        file = os.path.join(self.tmp, "profile.json")
+        A.save_json(file, profile)
+        # The stand-in does not apply masks. Its otherwise valid GLB must not be accepted.
+        self.assertFalse(self.quiet(A.resume_character, self.s, {}, self.aid, profile=file))
+        self.assertEqual(A.load_json(spec_file, {}), spec)
+        stage = A.blender_stage
+        def applied(exe, job, *args, **kwargs):
+            report, why = stage(exe, job, *args, **kwargs)
+            if not kwargs.get("rigged"):
+                self.assertEqual(set(job["head_masks"]), {"front", "left"})
+                report["pictures"] = dict(result="matched", temple_repaired=2,
+                                          views={k:dict(hair_samples=3) for k in job["head_masks"]})
+            return report, why
+        with patch.object(A, "blender_stage", side_effect=applied):
+            self.assertTrue(self.quiet(A.resume_character, self.s, {}, self.aid, profile=file), self.text.getvalue())
+            os.remove(file)
+            self.assertTrue(self.quiet(A.resume_character, self.s, {}, self.aid))
+        self.assertEqual(A.load_json(spec_file, {})["size_m"], 1.8)
+        self.assertTrue(self.quiet(A.resume_character, self.s, {}, self.aid, profile="off"))
+        self.assertNotIn("reference_profile", A.load_json(spec_file, {}))
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)

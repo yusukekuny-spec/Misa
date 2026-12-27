@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.1.17"
+MISA_VERSION = "0.1.18"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -5740,6 +5740,125 @@ def spread(P, col, change, known):
     return got[:, 1:] / (got[:, :1] + 0.5)
 
 
+UNKNOWN, SKIN, HAIR = 0, 1, 2
+_CLASSES = {"Face": SKIN, "Neck": SKIN, "Front hair": HAIR, "Back hair": HAIR, "Ponytail": HAIR,
+            "Left eyebrow": 4, "Right eyebrow": 4, "Left eye": 4, "Right eye": 4, "Lips": 4, "Clothing": 4}
+_LANDMARKS = {"Crown", "Chin", "Nose tip", "Left pupil", "Right pupil", "Left inner eye", "Left outer eye",
+              "Right inner eye", "Right outer eye", "Left mouth corner", "Right mouth corner", "Upper lip",
+              "Lower lip", "Hairline", "Ponytail tie", "Left ear", "Right ear", "Neck centre"}
+
+
+def _point(p):
+    return isinstance(p, list) and len(p) == 2 and all(type(v) in (float, int) and 0 <= v <= 1 for v in p)
+
+
+def _check_masks(masks):
+    if not isinstance(masks, dict) or not masks.keys() <= _CLASSES.keys():
+        raise ValueError("Invalid reference regions")
+    for region, poly in masks.items():
+        if not isinstance(poly, list) or not 3 <= len(poly) <= 2048 or not all(map(_point, poly)):
+            raise ValueError("Expected 3–2048 normalized points for " + region)
+        area = sum(a[0]*b[1] - a[1]*b[0] for a, b in zip(poly, poly[1:]+poly[:1]))
+        if abs(area) <= 1e-12:
+            raise ValueError("Empty polygon for " + region)
+
+
+def _size(w, h):
+    if type(w) is not int or type(h) is not int or min(w,h) < 1 or max(w,h) > 8192 or w*h > 24000000:
+        raise ValueError("Invalid reference dimensions")
+
+
+def rasterize_masks(masks, width, height, *, bottom_up=False):
+    """Even-odd pixel-centre fill. Overlap between owners and explicitly marked features stays unknown."""
+    import numpy as np
+    _size(width, height)
+    _check_masks(masks)
+    owners = np.zeros((height, width), dtype=np.uint8)
+    for region, poly in masks.items():
+        points = np.asarray(poly, dtype=np.float64) * (width, height) - .5
+        (x0, y0), (x1, y1) = np.ceil([points.min(0), points.max(0)]).astype(int)
+        if x0 >= x1 or y0 >= y1:
+            continue
+        # Toggle crossings in a bounding box. Each edge includes its top vertex and excludes its bottom.
+        flags = np.zeros((y1-y0, x1-x0+1), dtype=np.uint8)
+        for a, b in zip(points, np.roll(points, -1, axis=0)):
+            if a[1] > b[1]:
+                a, b = b, a
+            start, end = int(np.ceil(a[1])), int(np.ceil(b[1]))
+            if start == end:
+                continue
+            rows = np.arange(start, end)
+            xs = a[0] + (rows-a[1])/(b[1]-a[1]) * (b[0]-a[0])
+            cols = np.ceil(xs).astype(int).clip(x0, x1)
+            flags[rows-y0, cols-x0] ^= _CLASSES[region]
+        np.bitwise_xor.accumulate(flags, axis=1, out=flags)
+        owners[y0:y1, x0:x1] |= flags[:, :-1]
+    owners[owners > HAIR] = UNKNOWN
+    return owners[::-1] if bottom_up else owners
+
+
+def projected_owners(owners, x, y):
+    """Sample in pixel indices (pixel 0 centred at 0). Only unanimous bilinear contributors count."""
+    import numpy as np
+    h, w = owners.shape
+    x, y = np.broadcast_arrays(x, y)
+    ok = (x >= 0) & (x <= w-1) & (y >= 0) & (y <= h-1)
+    x, y = np.where(ok, x, 0), np.where(ok, y, 0)
+    left, top = x.astype(np.intp), y.astype(np.intp)
+    right, bottom = np.ceil(x).astype(np.intp), np.ceil(y).astype(np.intp)
+    label = owners[top, left]
+    ok &= (label == owners[bottom, left]) & (label == owners[top, right]) & (label == owners[bottom, right])
+    return np.where(ok, label, np.uint8(UNKNOWN))
+
+
+def temple_repair(P, r, c, base, new, allowed=None):
+    """Repair local outliers using colour changes on nearby surfaces with similar original albedo."""
+    height = float(np.ptp(P[:, 2]))
+    if height <= 0:
+        return 0
+    down = (P[:, 2].max() - P[:, 2]) / height
+    side = np.abs(P[:, 0] - np.median(P[:, 0])) / height
+    mid = (down > .11) & (down < .18)
+    if not mid.any():
+        return 0
+    # Exclude the forward facial plane so original brows and lashes cannot ghost through.
+    front = np.percentile(P[mid, 1], 2)
+    depth = np.clip(((P[:, 1] - front) / height - .033) / .012, 0, 1)
+    ix = np.flatnonzero((down < .234) & (side > .032) & (side < .125) & (depth > 0))
+    if len(ix) < 100:
+        return 0
+    r, c = r[ix], c[ix]
+    original = np.sqrt(np.clip(base[r, c], 0, 1))
+    painted = np.sqrt(np.clip(new[r, c], 0, 1))
+    p = P[ix] / (.04 * height)
+    palette = (original * 6).astype(np.int32) @ np.array([49, 7, 1], np.int32)
+    corr = np.zeros_like(original)
+    count = np.zeros(len(p), np.float32)
+    delta = painted - original
+    good = np.abs(delta).max(1) < .27
+    # Two overlapping grids limit hard boundaries. Sparse groups keep their projection.
+    for shift in (0., .5):
+        cell = np.floor(p + shift).astype(np.int32)
+        key = np.ravel_multi_index((cell - cell.min(0)).T, np.ptp(cell, axis=0) + 1) * 343 + palette
+        idx = np.unique(key, return_inverse=True)[1].ravel()
+        nums = np.bincount(idx, weights=good)
+        total = np.bincount(idx)
+        sums = np.stack([np.bincount(idx, weights=v * good) for v in delta.T], 1)
+        means = sums / np.maximum(1, nums[:, None])
+        valid = (nums >= 12) & (nums >= total * .3)
+        corr += means[idx] * valid[idx, None]
+        count += valid[idx]
+    expect = original + corr / np.maximum(1, count[:, None])
+    distance = np.abs(expect - painted).max(1)
+    lateral = np.clip((side[ix] - .032) / .01, 0, 1) * np.clip((.125 - side[ix]) / .02, 0, 1)
+    alpha = np.clip((distance - .15) / .16, 0, 1) * lateral * np.clip((.234 - down[ix]) / .035, 0, 1)
+    alpha *= (count > 0) * depth[ix]
+    if allowed is not None:
+        alpha *= allowed[ix]
+    new[r, c] += alpha[:, None] * (np.clip(expect, 0, 1)**2 - new[r, c])
+    return int((alpha > .5).sum())
+
+
 def do_pictures(obj):
     pics = {v: p for v, p in (job.get("pictures") or {}).items() if v in AZIMUTH and os.path.isfile(p)}
     if not pics:
@@ -5836,6 +5955,8 @@ def do_pictures(obj):
         painting.append(v)
     if sum(v["lines_up"] for v in painting) * 2 <= len(painting):     # another pose or drawing: only the colours are used
         painting = []
+    masks = job.get("head_masks") or {}
+    allowed = np.zeros(len(col), bool) if masks else None
     for v in painting:
         if not v["lines_up"]:
             continue
@@ -5847,6 +5968,13 @@ def do_pictures(obj):
         g *= v["clear"].ravel()[v["cell"]]
         wt = g * np.maximum(np.maximum(v["cos"], v["facing"]), 0) ** 4
         s = wt > 0
+        if masks.get(v["view"]):
+            ids = np.flatnonzero(s)
+            h, w = v["pic"].shape[:2]
+            owners = rasterize_masks(masks[v["view"]], w, h, bottom_up=True)
+            marked = ids[projected_owners(owners, x[s], y[s]) == HAIR]
+            allowed[marked] = True
+            out["views"][v["view"]]["hair_samples"] = len(marked)
         num[s] += bilinear(v["pic"], x[s], y[s]) * wt[s, None]
         den[s] += wt[s]
         best = np.maximum(best, g)
@@ -5858,6 +5986,8 @@ def do_pictures(obj):
         new[r, c] = col
     s = den > 0
     new[r[s], c[s]] = col[s] * (1 - best[s, None]) + num[s] / den[s, None] * best[s, None]
+    if job.get("character") and job.get("rig_camera") and sum(v["lines_up"] for v in painting) >= 2:
+        out["temple_repaired"] = temple_repair(P, r, c, base, new, allowed)
     # the gutter between UV islands takes its neighbours' colour, else seams show
     known = np.zeros((n, n), bool)
     known[r, c] = True
@@ -8860,7 +8990,97 @@ def motion_review(stretch):
             and isinstance(row.get("worst"), (int, float)) and row["worst"] >= 2.0]
 
 
-def resume_character(settings, hw, aid, height=None):
+UNKNOWN, SKIN, HAIR = 0, 1, 2
+_CLASSES = {"Face": SKIN, "Neck": SKIN, "Front hair": HAIR, "Back hair": HAIR, "Ponytail": HAIR,
+            "Left eyebrow": 4, "Right eyebrow": 4, "Left eye": 4, "Right eye": 4, "Lips": 4, "Clothing": 4}
+_LANDMARKS = {"Crown", "Chin", "Nose tip", "Left pupil", "Right pupil", "Left inner eye", "Left outer eye",
+              "Right inner eye", "Right outer eye", "Left mouth corner", "Right mouth corner", "Upper lip",
+              "Lower lip", "Hairline", "Ponytail tie", "Left ear", "Right ear", "Neck centre"}
+
+
+def _point(p):
+    return isinstance(p, list) and len(p) == 2 and all(type(v) in (float, int) and 0 <= v <= 1 for v in p)
+
+
+def _check_masks(masks):
+    if not isinstance(masks, dict) or not masks.keys() <= _CLASSES.keys():
+        raise ValueError("Invalid reference regions")
+    for region, poly in masks.items():
+        if not isinstance(poly, list) or not 3 <= len(poly) <= 2048 or not all(map(_point, poly)):
+            raise ValueError("Expected 3–2048 normalized points for " + region)
+        area = sum(a[0]*b[1] - a[1]*b[0] for a, b in zip(poly, poly[1:]+poly[:1]))
+        if abs(area) <= 1e-12:
+            raise ValueError("Empty polygon for " + region)
+
+
+def _size(w, h):
+    if type(w) is not int or type(h) is not int or min(w,h) < 1 or max(w,h) > 8192 or w*h > 24000000:
+        raise ValueError("Invalid reference dimensions")
+
+
+def validated_masks(profile, images):
+    """Bind parsed profile annotations to the original PNG bytes before resizing or view conversion."""
+    if (not isinstance(profile, dict) or type(profile.get("schema")) is not int or profile["schema"] != 1
+            or profile.get("coordinates") != "normalized image xy, origin top left"
+            or not isinstance(profile.get("identity"), str)
+            or not re.fullmatch("[a-z][a-z0-9_]{0,47}", profile["identity"])
+            or type(profile.get("total_height_m")) not in (float, int) or not .01 <= profile["total_height_m"] <= 1000):
+        raise ValueError("Invalid reference profile")
+    views = profile.get("views")
+    if (not isinstance(views, dict) or not isinstance(images, dict) or views.keys() != images.keys()
+            or "front" not in views or not views.keys() <= {"front", "left", "back", "right"}):
+        raise ValueError("Reference view set changed")
+    result, seen = {}, set()
+    for name, view in views.items():
+        data = images[name]
+        if isinstance(data, (str, os.PathLike)):
+            with open(data, "rb") as f:
+                data = f.read((32 << 20) + 1)
+        if (not isinstance(data, bytes) or not 24 <= len(data) <= 32 << 20
+                or data[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
+            raise ValueError("Expected original PNG for " + name)
+        sha = hashlib.sha256(data).hexdigest()
+        if not isinstance(view, dict) or view.get("sha256") != sha or sha in seen:
+            raise ValueError("Changed or duplicate reference for " + name)
+        seen.add(sha)
+        w, h = struct.unpack(">II", data[16:24])
+        _size(w, h)
+        if min(w,h) < 64 or view.get("pixels") != [w,h]:
+            raise ValueError("Reference dimensions changed for " + name)
+        points = view.get("landmarks")
+        if not isinstance(points, dict) or not points.keys() <= _LANDMARKS or not all(map(_point, points.values())):
+            raise ValueError("Invalid landmarks for " + name)
+        _check_masks(view.get("masks"))
+        result[name] = view["masks"]
+    return result
+
+
+def head_regions(profile, images):
+    masks = validated_masks(profile, images)
+    chosen = {}
+    for name, regions in masks.items():
+        classes = {_CLASSES[k] for k in regions}
+        if HAIR in classes:
+            chosen[name] = regions
+    if not chosen:
+        raise ValueError("Mark a hair region in at least one view and save the profile.")
+    return chosen
+
+
+def read_character_profile(path, adir, spec):
+    with open(os.path.expanduser(path), "rb") as f:
+        data = f.read(2000001)
+    if len(data) > 2000000:
+        raise ValueError("Reference profile exceeds 2 MB")
+    profile = json.loads(data)
+    head_regions(profile, reference_views(adir, spec))
+    # Store only the checked fields. Never reopen a path supplied by asset metadata.
+    return {**{k: profile[k] for k in ("identity", "schema", "coordinates", "total_height_m")},
+            "views": {k: {key: v[key] for key in ("sha256", "pixels", "masks", "landmarks")}
+                      for k, v in profile["views"].items()}}
+
+
+def resume_character(settings, hw, aid, height=None, profile=None):
     """Keep a recovery copy before refreshing the character. A failed retry cannot replace the last good rig."""
     if not valid_asset_id(aid):
         err("Expected a character asset ID.")
@@ -8880,6 +9100,14 @@ def resume_character(settings, hw, aid, height=None):
                                    for d, dirs, files in os.walk(adir) for n in dirs + files):
         err("Resume requires a self-contained asset folder without symbolic links.")
         return False
+    if profile == "off":
+        spec.pop("reference_profile", None)
+    elif profile is not None:
+        try:
+            spec["reference_profile"] = read_character_profile(profile, adir, spec)
+        except (OSError, ValueError, RecursionError) as exc:
+            err(f"Cannot apply reference profile: {exc}")
+            return False
     history = os.path.join(PATHS.assets, ".history", aid)
     os.makedirs(history, exist_ok=True)
     backup = tempfile.mkdtemp(prefix="before-", dir=history)
@@ -8893,6 +9121,7 @@ def resume_character(settings, hw, aid, height=None):
     try:
         if height is not None:
             spec.update(size_m=float(height), size_axis="height")
+        if height is not None or profile is not None:
             if not save_json(os.path.join(adir, "spec.json"), spec):
                 return False
         qa = finish_asset(settings, hw, aid, resume=True)
@@ -8907,7 +9136,7 @@ def resume_character(settings, hw, aid, height=None):
             if abs(measured - float(height)) > 0.02 * float(height):
                 err(f"Rig height {measured:.3f} m misses the requested {height} m.")
                 return False
-        unchanged = height is None and qa["blender"].get("reused") and rig["blender"].get("reused")
+        unchanged = profile is None and height is None and qa["blender"].get("reused") and rig["blender"].get("reused")
         success = True
         return True
     finally:
@@ -8953,9 +9182,25 @@ def finish_asset(settings, hw, aid, quiet=False, resume=False):
             job["pictures"] = reference_views(adir, spec)
             used = (spec.get("generate") or {}).get("engine") or spec.get("engine")
             if used == "pixal3d_mv":          # made to fit these pictures from known cameras: their detail fits too
-                job.update(rig_camera=True, paint_views=sorted(job["pictures"]))
+                job.update(rig_camera=True, character=spec.get("kind") == "character", paint_views=sorted(job["pictures"]))
+        if "reference_profile" in spec:
+            try:
+                if not job.get("rig_camera") or spec.get("kind") != "character":
+                    raise ValueError("Profile masks require Pixal3D multi-view character colour matching.")
+                job["head_masks"] = head_regions(spec["reference_profile"], job["pictures"])
+            except (ValueError, OSError) as exc:
+                err(str(exc))
+                qa["fails"].append(str(exc))
+                return qa
         rep, why = blender_stage(exe, job, os.path.join(adir, "work", "blender.log"), export, resume=resume)
         qa["blender"] = rep or {"errors": [why]}
+        if job.get("head_masks"):
+            pictures = (rep or {}).get("pictures", {})
+            if "temple_repaired" not in pictures or pictures.get("result") != "matched" or any(
+                    not pictures.get("views", {}).get(k, {}).get("hair_samples") for k in job["head_masks"]):
+                err("Blender could not align all marked head regions. Check the masks and view alignment.")
+                qa["fails"].append("head masks not applied")
+                return qa
         if rep and not rep.get("errors") and os.path.isfile(job["output"]) and os.path.getsize(job["output"]) > 100:
             os.replace(job["output"], export)
             blend_ok = True
@@ -9152,7 +9397,7 @@ def recheck_asset(settings, hw, aid):
     """Blender, Godot and QA again; a rig belongs to the exact model, so it is made again too."""
     had = rig_state(aid)[0] != "none"
     qa = finish_asset(settings, hw, aid)
-    if had and qa_state(aid)[0] == "ok":
+    if had and not qa.get("fails") and qa_state(aid)[0] == "ok":
         rig_asset(settings, hw, aid)
     return qa
 
@@ -9208,6 +9453,9 @@ def print_asset_summary(aid, qa):
     if pics.get("result") == "matched":
         painted = [v for v, d in (pics.get("views") or {}).items() if d.get("painted")]
         ok("Colours matched to your picture" + ("s; detail painted on from: " + ", ".join(painted) if painted else "") + ".")
+        if "temple_repaired" in pics:
+            mode = "profile" if any("hair_samples" in d for d in pics["views"].values()) else "automatic"
+            info(f"Temple colour correction ({mode}) adjusted {pics['temple_repaired']:,} texels above half strength.")
     elif pics.get("result"):
         info(f"Colours left as the 3D model made them: {pics['result']}.")
     g = qa.get("godot")
@@ -11785,7 +12033,7 @@ Command line
   ./misa.sh --make3d NAME.zip | FOLDER | NAME_front.png      views named NAME_front/_left/_back/_right.png together
   ./misa.sh --picture-prompt         the prompt to give an image AI so its pictures suit Misa (also menu 9 -> P)
   ./misa.sh --send ASSET [--godot-project PATH]   copy an asset's GLB into your Godot project (res://assets/misa/)
-  ./misa.sh --resume ASSET [--size-m METRES]   reuse verified character stages and repeat Godot checks
+  ./misa.sh --resume ASSET [--size-m METRES] [--profile FILE|off]   reuse verified character stages and repeat Godot checks
   ./misa.sh --recheck ASSET          run Blender, the Godot import check and QA again on an asset
   ./misa.sh --rig ASSET              a standing character -> exports/ASSET_rigged.glb: quad mesh, skeleton with Godot's
                                      humanoid bones, idle/walk/run (new characters get this by themselves)
@@ -12408,7 +12656,7 @@ def cancel_job(pid=None):
 COMMANDS_3D = frozenset({"--resume", "--make3d", "--prompt3d", "--send", "--recheck", "--rig", "--install-tools", "--godot-project"})
 FLAGS_WITH_VALUE = ("--generate", "--workflow", "--seed", "--count", "--steps", "--size", "--neg", "--model", "--out",
                     "--selftest", "--rollback", "--init", "--denoise", "--make3d", "--prompt3d", "--name", "--res", "--engine3d", "--kind",
-                    "--faces", "--texture-size", "--size-m", "--send", "--godot-project", "--recheck", "--rig", "--resume", "--cancel")
+                    "--faces", "--texture-size", "--size-m", "--send", "--godot-project", "--recheck", "--rig", "--resume", "--profile", "--cancel")
 KNOWN_FLAGS = FLAGS_WITH_VALUE + ("--help", "-h", "--version", "--picture-prompt", "--report", "--status", "--scan", "--yes", "-y", "--json", "--upscale",
                                   "--update", "--gpu-check", "--uninstall", "--no-texture", "--no-rig", "--install-tools", "--jsonl")
 
@@ -12432,6 +12680,8 @@ def parse_cli(args):
         else:
             pos.append(a)
         i += 1
+    if "--profile" in flags and "--resume" not in flags:
+        raise ValueError("--profile requires --resume ASSET")
     return {"flags": flags, "values": values, "positional": pos}
 
 
@@ -12544,7 +12794,7 @@ def cli_3d(settings, hw, cli):
     Exit code 0 = done, 1 = could not do it, 2 = wrong command line, 4 = a model was made but failed its check."""
     v, fl = cli["values"], cli["flags"]
     if "--resume" in v:
-        if fl - {"--resume", "--yes", "-y", "--jsonl", "--size-m"}:
+        if fl - {"--resume", "--yes", "-y", "--jsonl", "--size-m", "--profile"}:
             err("--resume takes one asset ID and cannot be combined with other operations.")
             return 2
         aid = v["--resume"]
@@ -12552,7 +12802,7 @@ def cli_3d(settings, hw, cli):
             return 2
         RT.asset = aid
         try:
-            return 0 if resume_character(settings, hw, aid, v.get("--size-m")) else QA_EXIT
+            return 0 if resume_character(settings, hw, aid, v.get("--size-m"), v.get("--profile")) else QA_EXIT
         except OSError as e:
             err(f"Could not resume {aid}: {e}")
             return 1
@@ -12618,8 +12868,8 @@ def cli_3d(settings, hw, cli):
                 err(f"No asset {v['--recheck']} with a raw model in assets/.")
                 return 1
             RT.asset = aid
-            recheck_asset(settings, hw, aid)
-            return 0 if qa_state(aid)[0] == "ok" else QA_EXIT
+            checked = recheck_asset(settings, hw, aid)
+            return 0 if not checked.get("fails") and qa_state(aid)[0] == "ok" else QA_EXIT
         if "--rig" in v:
             aid = v["--rig"] if valid_asset_id(v["--rig"]) else asset_slug(v["--rig"])
             if not os.path.isfile(os.path.join(PATHS.assets, aid, "exports", f"{aid}.glb")):
