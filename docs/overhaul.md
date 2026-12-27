@@ -156,3 +156,13 @@ patch_motion.check_clip accepts a rig evaluator returning mesh-space bind-relati
 For an offline swap preview call patch_motion.prepare_swap(donor, recipient, correspondence, tolerance=...) with two split_with_attributes results in the same bind space and joint order. Supply a complete list of donor and recipient source vertex ID pairs around one cut. Pass the returned hair and recipient[1] to check_clip. Root weights come from the recipient. Interior IDs are temporary. This checks attachment, not strand collisions or export compatibility.
 
 44 focused CPU tests passed across profiles, hair, neck and motion. Synthetic evidence only. Fitting stays opt-in. Next, test donor hair against retained geometry outside the attachment ring during motion and review independent captures when available.
+
+### Moving hair contact and mirrored evidence
+
+Pass contacts=True to check_motion or check_clip on the two aligned patches from a split or swap. The CPU check prunes triangle pairs with a bounding box tree and clips the remaining candidates. It exempts exact shared attachment points and edges. The first detected contact reports local face indices and the sample, plus time for clips. This tests sampled surface intersections only. Containment, self-contact and motion between samples are unresolved.
+
+The profile evaluator also rejects exact horizontal reflections and differences confined to fully transparent RGB when checking stage leakage and duplicate sides. Crops, approximate copies and capture provenance still require review.
+
+50 focused CPU tests passed. A synthetic clip showed contact between clear keys. An additional seeded comparison against separating axes on 2,000 random noncoplanar triangle pairs agreed on all pairs including 550 intersections. No independent character or real rig evidence was added. Fitting remains opt-in.
+
+Next, check swapped hair against the generated scalp fan and test for enclosed strands on closed head meshes. Review real independent captures when available.

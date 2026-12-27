@@ -17,7 +17,13 @@ def digest(blob):
 def pixels(blob):
     calibration.references["inspect_png"](blob)
     with Image.open(io.BytesIO(blob)) as image:
-        return image.size, digest(image.convert("RGBA").tobytes())
+        # Ignore hidden color and treat an exact horizontal reflection
+        # as reused evidence even if it was saved under a different label.
+        rgba = image.convert("RGBA")
+        rgba.paste((0, 0, 0, 0), mask=rgba.getchannel("A").point([255] + [0]*255))
+        direct = digest(rgba.tobytes())
+        reflected = digest(rgba.transpose(Image.Transpose.FLIP_LEFT_RIGHT).tobytes())
+        return image.size, min(direct, reflected)
 
 
 def evaluate(original, candidate, reference, camera, inputs):

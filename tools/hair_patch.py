@@ -157,25 +157,7 @@ def _check_cap_clearance(remainder, ring, center, scale, p, normal):
         z = heights[face]
         if free.any() and (np.all(z[free] > slack) or np.all(z[free] < -slack)):
             continue
-        # Clip in barycentric coordinates to distinguish seam-only contact
-        # from a triangle entering the cap through a shared vertex.
-        distances = np.column_stack((xyz[face] @ sides.T - limits,
-                                     slack + z, slack - z))
-        if (distances.max(axis=0) < 0).any():
-            continue
-        poly = list(np.eye(3))
-        for plane in distances.T:
-            clipped = []
-            for a, b in zip(poly, poly[1:] + poly[:1]):
-                da, db = a @ plane, b @ plane
-                if (da < 0) != (db < 0):
-                    clipped.append(a + (b - a) * (da / (da - db)))
-                if db >= 0:
-                    clipped.append(b)
-            poly = clipped
-            if not poly:
-                break
-        if poly and (not free.any() or any(w[free].sum() > 1e-8 for w in poly)):
+        if _clip_contact(xyz[face], sides, limits, slack, z, free):
             raise ValueError("scalp cap intersects retained geometry")
 
 
@@ -204,3 +186,25 @@ def split_with_attributes(vertices, faces, hair_faces, *, point=None, face=None,
                 indices = patch.source_vertices if domain == "point" else patch.source_faces
                 attributes[domain][name] = data[indices]
     return results
+
+
+def _clip_contact(points, sides, limits, slack, z, free):
+    # Clip in barycentric coordinates to distinguish seam-only contact
+    # from a triangle entering the cap through a shared vertex.
+    distances = np.column_stack((points @ sides.T - limits,
+                                 slack + z, slack - z))
+    if (distances.max(axis=0) < 0).any():
+        return False
+    poly = list(np.eye(3))
+    for plane in distances.T:
+        clipped = []
+        for a, b in zip(poly, poly[1:] + poly[:1]):
+            da, db = a @ plane, b @ plane
+            if (da < 0) != (db < 0):
+                clipped.append(a + (b - a) * (da / (da - db)))
+            if db >= 0:
+                clipped.append(b)
+        poly = clipped
+        if not poly:
+            break
+    return bool(poly) and (not free.any() or any(w[free].sum() > 1e-8 for w in poly))

@@ -37,7 +37,7 @@ class MotionError(ValueError):
         super().__init__(f"sample {index}: {reason}")
 
 
-def check_motion(first, second, poses, *, tolerance, scalp=False, center_weights=None):
+def check_motion(first, second, poses, *, tolerance, scalp=False, center_weights=None, contacts=False):
     """Check split_with_attributes pairs with dense point['weights'].
 
     poses is (samples, joints, 3, 4) of bind-relative affine transforms
@@ -88,6 +88,14 @@ def check_motion(first, second, poses, *, tolerance, scalp=False, center_weights
             area = np.linalg.norm(np.cross(v-u, w-u), axis=1)
             if not np.all(np.isfinite(area) & (area > 0)):
                 raise MotionError(index, "collapsed seam triangle")
+        if contacts:
+            from tools.hair_contact import first_contact
+            try:
+                hit = first_contact(*moved)
+            except ValueError as error:
+                raise MotionError(index, error) from error
+            if hit is not None:
+                raise MotionError(index, f"surface contact at local faces {hit}")
         worst = max(worst, float(gap))
         if scalp:
             try:
@@ -103,7 +111,7 @@ def check_motion(first, second, poses, *, tolerance, scalp=False, center_weights
 
 
 def check_clip(first, second, sample_pose, times, *, subdivisions, tolerance,
-               scalp=False, center_weights=None):
+               scalp=False, center_weights=None, contacts=False):
     """Sample the rig's own pose evaluator at keys and equal subintervals.
 
     sample_pose(time) returns bind-relative mesh-space (joints, 3, 4).
@@ -122,7 +130,7 @@ def check_clip(first, second, sample_pose, times, *, subdivisions, tolerance,
     matrices = np.stack([_numeric(sample_pose(float(t))).copy() for t in schedule])
     try:
         gap = check_motion(first, second, matrices, tolerance=tolerance, scalp=scalp,
-                           center_weights=center_weights)
+                           center_weights=center_weights, contacts=contacts)
     except MotionError as error:
         raise ValueError(f"time {float(schedule[error.index])}: {error}") from error
     return dict(samples=len(schedule), max_gap=gap)

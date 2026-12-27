@@ -145,3 +145,16 @@ class MotionTests(unittest.TestCase):
         for ids in ([0,1,2], [0,0,2,3], [0,3,2,1], [1,2,3,0]):
             with self.assertRaises(ValueError):
                 prepare_swap(self.parts, self.parts, list(enumerate(ids)), tolerance=0)
+
+    def test_contact_between_keys_away_from_roots(self):
+        from tools.patch_motion import check_clip
+        def sample(t):
+            pose = self.frames[0].copy()
+            pose[0,2,3] = -16*t*(1-t)
+            return pose
+        def check(n):
+            return check_clip(*self.parts, sample, [0,1], subdivisions=n,
+                              tolerance=0, contacts=True)
+        self.assertEqual(check(1)["max_gap"], 0)
+        with self.assertRaisesRegex(ValueError, "time 0.5: sample 1: surface contact"):
+            check(2)

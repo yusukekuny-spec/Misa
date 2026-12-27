@@ -131,3 +131,19 @@ class Holdout(unittest.TestCase):
         for x in (0, 2):
             with self.assertRaisesRegex(ValueError, "side-facing"):
                 self.pair(x)
+
+    def test_mirror_with_hidden_rgb_is_reuse(self):
+        from tools.profile_holdout import evaluate_pair
+        with Image.open(io.BytesIO(self.assets[2])) as im:
+            mirrored = im.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        mirrored.putpixel((0,0), (99,20,1,0))
+        out = io.BytesIO()
+        mirrored.save(out, "PNG")
+        mirror = out.getvalue()
+        with self.assertRaisesRegex(ValueError, "duplicate profile"):
+            evaluate_pair(*self.assets[:2], (self.assets[2], b""),
+                          (mirror, b""), self.inputs)
+        self.inputs["reconstruction"].append(mirror)
+        self.bind()
+        with self.assertRaisesRegex(ValueError, "reused in reconstruction"):
+            self.run_trial()
