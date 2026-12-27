@@ -90,7 +90,7 @@ def run_job_3d(pid, graph):
     bake = cls.get("BakeTextureFromVoxel", {}).get("resolution") or cls.get("UnwrapMesh", {}).get("resolution") or 0
     if mode.get("oom_3d_texture_over") and int(bake or 0) > int(mode["oom_3d_texture_over"]):
         return fail(pid, "BakeTextureFromVoxel", "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 1.50 GiB")
-    prefix = cls["SaveGLB"].get("filename_prefix", "mesh/ComfyUI")
+    prefix = graph["40"]["inputs"].get("filename_prefix", "mesh/ComfyUI")
     sub = os.path.dirname(prefix)
     os.makedirs(os.path.join(OUT, sub), exist_ok=True)
     with LOCK:
@@ -100,8 +100,13 @@ def run_job_3d(pid, graph):
                        truncate=40 if mode.get("glb_cut") else 0)
     with open(os.path.join(HERE, "last_3d_graph.json"), "w") as f:
         json.dump(graph, f)
-    HISTORY[pid] = {"status": {"status_str": "success", "completed": True, "messages": []},
-                    "outputs": {"40": {"3d": [{"filename": name, "subfolder": sub, "type": "output"}]}}}
+    outputs = {}
+    if "100" in graph and not mode.get("missing_master"):
+        master = "master_" + name
+        glb_tools.make_glb(os.path.join(OUT, sub, master), size=(.5, .8, .3), textured=False)
+        outputs["100"] = {"3d": [{"filename": master, "subfolder": sub, "type": "output"}]}
+    outputs["40"] = {"3d": [{"filename": name, "subfolder": sub, "type": "output"}]}
+    HISTORY[pid] = {"status": {"status_str": "success", "completed": True, "messages": []}, "outputs": outputs}
 
 
 def run_job(pid, graph):

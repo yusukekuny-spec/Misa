@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.1.18"
+MISA_VERSION = "0.2.0-dev"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -3976,6 +3976,10 @@ def info_3d(path):
         out["texture"] = _has_key(keys, "shape2txt.t_embedder.mlp.0.weight")
         out["int8"] = any(isinstance(v, dict) and v.get("dtype") in ("I8", "U8") for k, v in hdr.items()
                           if k != "__metadata__") or "int8" in out["name"].lower()
+        # Record stored tensor formats, not a claim about the inference device's math.
+        dtypes = {v.get("dtype") for k, v in hdr.items() if k != "__metadata__" and isinstance(v, dict)}
+        out["precision"] = ("int8" if dtypes & {"I8", "U8"} else "bf16" if "BF16" in dtypes
+                            and dtypes <= {"BF16", "F32", "I64", "I32", "BOOL"} else "other")
         if out["pixal3d"]:                    # same layout for one and four views; the file name tells them apart
             out["role"] = "pixal3d_mv" if re.search(r"multi[-_ ]?view", out["name"], re.I) else "pixal3d"
     elif not out.get("role") and folder == "geometry_estimation" and any(
@@ -4024,6 +4028,9 @@ def models_3d(settings):
             pick = next((m for m in items if m["name"] == "birefnet.safetensors"), items[0])
         else:
             pick = items[0]
+        precision = RT.overrides.get("precision_3d")
+        if precision and role in ("pixal3d", "pixal3d_mv", "trellis2") and pick.get("precision") != precision:
+            pick = next((m for m in items if m.get("precision") == precision), pick)
         chosen[role] = pick
     eng = engine_3d(settings, chosen)
     needed = [r for r, _, _, _ in ROLES_3D if r != "bg_removal" or settings.get("remove_bg_3d")]
@@ -4212,6 +4219,9 @@ def build_graph3d(models, p3, image, seed, prefix="misa-3d/asset", views=None):
         add(38, "MeshSmoothNormals", mesh=["37", 0], crease_angle=180.0)
         final = ["38", 0]
     add(40, "SaveGLB", mesh=final, filename_prefix=prefix)
+    if p3.get("master"):
+        # Preserve the original decoded surface before solidification, smoothing or decimation.
+        add(100, "SaveGLB", mesh=["21", 0], filename_prefix=prefix + "_master")
     return n
 
 
@@ -4226,6 +4236,25 @@ def saved_files(entry, kind="images"):
             if os.path.commonpath([p, os.path.abspath(PATHS.outputs)]) == os.path.abspath(PATHS.outputs) and os.path.isfile(p):
                 out.append(p)
     return out
+
+
+def reconstruction_outputs(entry, master):
+    """Resolve both products by node ID. Never infer roles from completion order."""
+    if not master:
+        return saved_files(entry, "3d"), None
+    def output(node):
+        result = (entry.get("outputs") or {}).get(node, {})
+        files = saved_files({"outputs": {node: result}}, "3d")
+        if len(files) != 1 or not files[0].lower().endswith(".glb"):
+            raise RuntimeError(f"Expected one GLB from output node {node}")
+        return files[0]
+    game, dense = output("40"), output("100")
+    if os.path.samefile(game, dense):
+        raise RuntimeError("The master and game outputs share a file")
+    report = glb_info(dense)
+    if not report["ok"] or not report.get("triangles"):
+        raise RuntimeError("Invalid dense GLB from the shape decoder")
+    return [game], (dense, report["triangles"])
 
 
 def memory_fallback3d(settings, p3, plan, tried):
@@ -4697,6 +4726,10 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
         err(str(e), code="bad_picture")
         return None
     unet_role = "pixal3d_mv" if views else ("pixal3d" if engine_3d(settings, models) == "pixal3d" else "trellis2")
+    precision = RT.overrides.get("precision_3d")
+    if precision and models.get(unet_role, {}).get("precision") != precision:
+        err(f"No installed {unet_role} model with verified {precision} weights.", code="missing_model")
+        return None
     forced_engine = RT.overrides.get("engine_3d") in ("pixal3d", "trellis2")
     look = split_figures(settings, picture) or {}
     kind, guessed = asset_kind(settings, picture, look)
@@ -4755,6 +4788,10 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
         if staged_views:                      # the multi-view model works without the single-picture one
             p3["engine"] = "pixal3d"
         models, _ = models_3d(settings)
+        if precision and models.get(unet_role, {}).get("precision") != precision:
+            err("Requested weight precision is unavailable.", code="missing_model")
+            return None
+        p3["master"] = bool(RT.overrides.get("master_3d"))
         port = ensure_server(settings, hw, plan, quiet=quiet)
         if not port:
             return None
@@ -4772,7 +4809,7 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
             with MemSampler(settings, port) as ms:
                 pid = queue_prompt(settings, g, port)
                 entry = wait_result(settings, pid, port, timeout=7200, show=not quiet, since=before)
-            files = saved_files(entry, "3d")
+            files, master_output = reconstruction_outputs(entry, p3["master"])
             if not files:
                 raise RuntimeError("ComfyUI finished but saved no 3D model (see logs/comfyui.log)")
             break
@@ -4788,7 +4825,7 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
             elif kind == "hipblas" and settings.get("hipblaslt") != "off" and ("hipblaslt", "off") not in tried:
                 tried.add(("hipblaslt", "off"))
                 fix = ("hipblaslt", "off", "AMD's hipBLASLt refused an operation (known on RDNA3); use hipBLAS instead")
-            elif kind == "int8" and ("model_3d", "bf16") not in tried:
+            elif kind == "int8" and not precision and ("model_3d", "bf16") not in tried:
                 tried.add(("model_3d", "bf16"))
                 bf = next((m for m in scan_3d().get("trellis2", []) if not m.get("int8")), None)
                 # (Pixal3D INT8 failing: TRELLIS.2 full precision is the way through, below; not when the engine
@@ -4827,6 +4864,12 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
     dt = time.time() - t0
     raw = os.path.join(adir, "raw", f"{aid}_raw.glb")
     shutil.move(files[0], raw)
+    if master_output:
+        src, triangles = master_output
+        dense = os.path.join(adir, "raw", f"{aid}_master.glb")
+        shutil.move(src, dense)
+        spec.update(master_sha256=file_sha256(dense), master_triangles=triangles)
+        ok(f"Dense master saved before remeshing ({triangles:,} triangles).")
     for extra in files[1:]:
         with contextlib.suppress(OSError):
             os.remove(extra)
@@ -4835,6 +4878,8 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
     spec.update({"generate": {"seconds": round(dt, 1), "engine": unet_role, "upscaled_with": p3.get("upscale"), "res": p3["res"], "texture_size": p3["texture_size"] if p3["texture"] else 0,
                               "bake": p3["bake"], "faces": p3["faces"], "peak_vram_mb": int(peak) if peak is not None else None, "memory": ms.summary(),
                               "gpu": plan.get("gpu")}})
+    spec["generate"]["precision"] = models[unet_role].get("precision", "other")
+    spec["generate"]["weights"] = models[unet_role]["name"]
     spec["raw_sha256"] = file_sha256(raw)
     spec["view_sha256"] = {v: file_sha256(path) for v, path in kept.items()}
     save_json(os.path.join(adir, "spec.json"), spec)
@@ -12027,7 +12072,7 @@ Command line
   ./misa.sh <number>                 open that menu item
   ./misa.sh --make3d PICTURE [--name NAME] [--seed N] [--res 512|1024|1536] [--faces N] [--texture-size N]
                      [--no-texture] [--size-m METRES] [--engine3d pixal3d|trellis2]
-                     [--kind auto|character|object] [--no-rig] [--send]
+                     [--kind auto|character|object] [--master] [--precision int8|bf16] [--no-rig] [--send]
                                      picture (or a turnaround sheet) -> assets/<name>_001/exports/<name>_001.glb
   ./misa.sh --prompt3d "a courier with a ponytail" --kind character [--count N] [--seed N] [...]   prompt -> pictures -> 3D (needs a picture model)
   ./misa.sh --make3d NAME.zip | FOLDER | NAME_front.png      views named NAME_front/_left/_back/_right.png together
@@ -12656,9 +12701,9 @@ def cancel_job(pid=None):
 COMMANDS_3D = frozenset({"--resume", "--make3d", "--prompt3d", "--send", "--recheck", "--rig", "--install-tools", "--godot-project"})
 FLAGS_WITH_VALUE = ("--generate", "--workflow", "--seed", "--count", "--steps", "--size", "--neg", "--model", "--out",
                     "--selftest", "--rollback", "--init", "--denoise", "--make3d", "--prompt3d", "--name", "--res", "--engine3d", "--kind",
-                    "--faces", "--texture-size", "--size-m", "--send", "--godot-project", "--recheck", "--rig", "--resume", "--profile", "--cancel")
+                    "--faces", "--texture-size", "--size-m", "--send", "--godot-project", "--recheck", "--rig", "--resume", "--profile", "--precision", "--cancel")
 KNOWN_FLAGS = FLAGS_WITH_VALUE + ("--help", "-h", "--version", "--picture-prompt", "--report", "--status", "--scan", "--yes", "-y", "--json", "--upscale",
-                                  "--update", "--gpu-check", "--uninstall", "--no-texture", "--no-rig", "--install-tools", "--jsonl")
+                                  "--update", "--gpu-check", "--uninstall", "--master", "--no-texture", "--no-rig", "--install-tools", "--jsonl")
 
 
 def parse_cli(args):
@@ -12680,6 +12725,10 @@ def parse_cli(args):
         else:
             pos.append(a)
         i += 1
+    if flags & {"--precision", "--master"} and not flags & {"--make3d", "--prompt3d"}:
+        raise ValueError("--precision and --master require a new reconstruction")
+    if "--precision" in values and values["--precision"] not in ("int8", "bf16"):
+        raise ValueError("--precision requires int8 or bf16")
     if "--profile" in flags and "--resume" not in flags:
         raise ValueError("--profile requires --resume ASSET")
     return {"flags": flags, "values": values, "positional": pos}
@@ -12855,6 +12904,10 @@ def cli_3d(settings, hw, cli):
     except ValueError as e:
         err(str(e).replace("invalid literal for int() with base 10", "not a whole number"))
         return 2
+    if "--master" in fl:
+        ov["master_3d"] = True
+    if "--precision" in v:
+        ov["precision_3d"] = v["--precision"]
     if "--no-texture" in fl:
         ov["texture_3d"] = False
     if "--no-rig" in fl:

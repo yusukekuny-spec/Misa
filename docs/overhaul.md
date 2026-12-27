@@ -1,0 +1,54 @@
+# Misa 0.2 development checkpoint
+
+The stable baseline is 0.1.18. Keep experiments on codex/misa-0.2 until there is real hardware and visual evidence. Never commit private character data, measurements tied to an owner, or local model files. Mark an item complete only after its stated test passes.
+
+## 1. Reconstruction and evidence
+
+- [x] Add opt-in --master to save decoded geometry before solidification and decimation. Node 100 saves the untextured master and node 40 saves the game candidate. Simulated CLI tests cover reversed output order.
+- [x] Select installed INT8 or BF16 weights by header with --precision. This describes stored weights only.
+- [x] Plan and resume multi-seed jobs for Pixal3D and TRELLIS.2. Simulated two-engine runs passed. Checkpoint reuse verified with a disabled launcher.
+- [x] Fit perspective, angle and framing offline against a static mesh. Check calibrated silhouette overlap for the whole figure and upper 23 percent. Treat search boundary flags as uncertainty.
+- [ ] Verify both output nodes on real ComfyUI, measure AMD runtime and memory, and check master detail. Never replace a missing master with an enlarged game mesh.
+- [ ] Compare precision within each available backend at fixed inputs. Evaluate Hunyuan3D-2mv locally with a held-out view. Its adapter has input and mock tests only.
+- [ ] Integrate camera estimates into reconstruction if held-out tests show a gain. Compare blind renders of several independent identities, including hard hair and outfit cases.
+
+## 2. Face and identity
+
+- [x] Prepare separate head inputs from original PNGs and retain reversible coordinates. Resampling cannot invent detail.
+- [ ] Detect and triangulate reviewed landmarks. Test frontal, oblique, stylized and occluded cases.
+- [ ] Reconstruct a dedicated head, fit to the face, fix the neck seam and verify held-out likeness.
+- [ ] Create independent eyes and eyelids, facial loops, expression targets and reusable identity.
+
+## 3. Hair
+
+- [ ] Move from masked colour repair to semantic segmentation, separable geometry, interchangeable hair components, collision and secondary motion.
+
+## 4. Character production
+
+- [ ] Fit reusable bodies, transfer and swap clothing, check clipping across poses, share skeletons and animations.
+
+## 5. Production checks
+
+- [ ] Add multiple LODs, resolve local deformation and budget misses, verify facial clips and Godot imports.
+- [ ] Validate batch production and performance across multiple AMD devices and driver versions.
+
+## 6. Specialization
+
+- [ ] Collect original approved assets, paired views and geometry. Split by identity before training.
+- [ ] Assess training feasibility, licensing and cost. Train and compare on unseen identities only if data and compute support it.
+
+## Local trials
+
+Use fresh output folders. Keep the Python tools in the installation's tools directory. Reference processing uses NumPy and Pillow. The benchmark defaults to a dry plan. Add --execute to run installed engines and repeat the identical command to resume. It requests static characters and excludes rigging.
+
+```bash
+python3 tools/benchmark_characters.py views.zip runs --size-m 1.7 --seeds 41 42 43 --variants pixal3d:int8 trellis2:int8 trellis2:bf16
+python3 tools/calibrate_views.py character.glb views.zip calibration
+python3 tools/reference_profile.py views.zip references --identity hero --height 1.7
+python3 tools/head_inputs.py views.zip references/profile.json head --identity hero
+python3 tools/hunyuan_shape.py views.zip trial --seed 41
+```
+
+Hunyuan is an optional geometry-only experiment in a separate environment. Use the upstream hy3dgen implementation, trusted local config and compatible weights under their applicable terms. Add --weights FILE.safetensors --config FILE.yaml --execute to run. It uses front, left and back, reserving right for review. Its GPU allocation counter differs from ComfyUI device polling. Neither speed nor silhouette overlap alone establishes visual quality.
+
+Run the local test suite with python3 tests/run_tests.py misa.py. When continuing, verify the remote branch head before writing. Keep working on unblocked offline tasks while awaiting hardware evidence.

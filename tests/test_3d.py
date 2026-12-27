@@ -595,6 +595,28 @@ class Flow3D(unittest.TestCase):
     def last_graph(self):
         return json.load(open(os.path.join(self.root, "bin", "ComfyUI", "last_3d_graph.json")))
 
+    def test_dense_master_and_precision(self):
+        args = ["--make3d", self.pic, "--kind", "character", "--no-rig", "--master", "--engine3d", "trellis2"]
+        rc, out = self.misa(*args, "--precision", "bf16")
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("verified bf16", out)
+        L.write_st(os.path.join(self.root, "models", "diffusion_models", "trellis_bf16.safetensors"), L.TRELLIS2)
+        for prec in ("int8", "bf16"):
+            rc, out = self.misa(*args, "--precision", prec, "--name", "hero_" + prec)
+            self.assertEqual(rc, 0, out)
+            graph = self.last_graph()
+            self.assertEqual(graph["100"]["inputs"]["mesh"], ["21", 0])
+            self.assertEqual(graph["40"]["inputs"]["mesh"], ["38", 0])
+            aid = "hero_" + prec + "_001"
+            adir = os.path.join(self.root, "assets", aid)
+            spec = A.load_json(os.path.join(adir, "spec.json"), {})
+            self.assertEqual(spec["generate"]["precision"], prec)
+            self.assertIn(prec, graph["7"]["inputs"]["unet_name"])
+            dense = os.path.join(adir, "raw", aid + "_master.glb")
+            self.assertEqual(A.file_sha256(dense), spec["master_sha256"])
+            self.assertNotEqual(spec["master_sha256"], spec["raw_sha256"])
+            self.assertGreater(spec["master_triangles"], 0)
+
     def test_picture_to_godot_project(self):
         rc, out = self.misa("--make3d", self.pic, "--size-m", "2", "--godot-project", self.proj, "--send")
         self.assertEqual(rc, 0, out)
