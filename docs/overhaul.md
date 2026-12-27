@@ -52,3 +52,19 @@ python3 tools/hunyuan_shape.py views.zip trial --seed 41
 Hunyuan is an optional geometry-only experiment in a separate environment. Use the upstream hy3dgen implementation, trusted local config and compatible weights under their applicable terms. Add --weights FILE.safetensors --config FILE.yaml --execute to run. It uses front, left and back, reserving right for review. Its GPU allocation counter differs from ComfyUI device polling. Neither speed nor silhouette overlap alone establishes visual quality.
 
 Run the local test suite with python3 tests/run_tests.py misa.py. When continuing, verify the remote branch head before writing. Keep working on unblocked offline tasks while awaiting hardware evidence.
+
+## Face experiment and training data checks
+
+Use the original four views, matching static export and saved editor profile. Use a new directory for each trial.
+
+```bash
+python3 tools/character_lab.py character.glb views.zip references/profile.json experiment
+```
+
+The tool prepares four head crops, a review profile with tentative pupils, fitted cameras, triangulated manual observations, and a separate plan for head reconstruction. It never moves the original mesh. Pupil suggestions need review via Load edits. Each 3D anchor needs two or more visible nonparallel views. Label anatomical left and right consistently. Inspect camera overlays before approval.
+
+- Add --fit to test local surface fitting with explicitly annotated lip, nose or chin points. This requires SciPy. It writes a separate static GLB. The fit uses local mesh distances and limits edge stretch, movement and triangle changes. It measures proximity to the surface, which does not prove improved likeness. Never accept the result solely because the fit residual decreased.
+- Add --generate-head to request a separate 100,000-triangle head candidate and dense source from the installed Pixal3D multi-view backend. The height includes whatever part of the collar is visible. This is an isolated trial, with no graft, rig or auto-promotion. Real GPU testing is outstanding.
+- tools/dataset_manifest.py validates explicit local asset approvals and groups splits by character. It does not grant training rights. No private example has been enrolled in training.
+
+Next offline checks include fixed-camera evaluation on unseen angles, inspection of independent reference identities and a test for reliable neck attachment. Keep automatic fitting disabled until the geometry and appearance hold up outside the original test kit.
