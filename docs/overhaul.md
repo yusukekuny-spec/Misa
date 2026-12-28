@@ -186,3 +186,11 @@ preview_glb(hair, head, pose=sample) returns local GLB bytes for a static snapsh
 61 focused CPU tests passed. Blender 4.3.2 and Godot 4.8 headless both imported the synthetic bind snapshot with four hair and eight head triangles. Posed positions and corner UVs passed binary readback. Real assets, AMD inference and independent profile evidence remain unverified. Keep fitting opt-in.
 
 Next, verify pose snapshots across both importers and evaluate a rigged preview with explicit joint mapping and bind matrices. Review independent captures when available.
+
+### Shared rig for the removable hair preview
+
+Pass rig=PreviewRig(names, parents, bind) to preview_glb instead of a baked pose. Joint names follow the dense weight column order on both surfaces. Use one root at index zero with parent -1, parents before children, and rigid global 4 by 4 bind transforms in mesh coordinates. The preview writes one shared skin, local joint transforms and inverse binds. More than four nonzero influences on any point, including the scalp center, are rejected without pruning. No animation clips are embedded.
+
+63 focused CPU tests passed, including binary skin readback and rotation around an offset joint with a rotated parent. On a synthetic two-joint preview Godot 4.8 imported Hair and Head under one skeleton with a shared skin and the baked snapshot had the expected shifted bounds. Blender 4.3.2 evaluated both meshes after a skull translation and their vertex positions matched the baked snapshot to five decimal places. No real character or new profile evidence was available. Fitting stays opt-in.
+
+Next, compare animated rotation against sampled reference poses in both importers and test motion on an independently reviewed rig when available.

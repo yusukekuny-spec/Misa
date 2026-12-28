@@ -67,8 +67,62 @@ def build_preview(hair, remainder, *, scalp_material, margin=.02):
                           np.append(head.material, np.full(len(fan), scalp_material)))
 
 
-def preview_glb(hair, head, *, pose=None):
-    """Return a static untextured GLB snapshot, optionally at a sampled rig pose."""
+@dataclass
+class PreviewRig:
+    """Columns of both weight arrays follow names. Bind matrices are global."""
+    names: tuple
+    parents: tuple
+    bind: np.ndarray
+
+
+def _attach_rig(doc, rig, accessor, count):
+    names, parents = rig.names, rig.parents
+    bind = np.asarray(rig.bind)
+    if (not 1 <= count <= 65536 or len(names) != count or len(parents) != count
+            or any(not isinstance(n, str) or not n.strip() for n in names)
+            or len(set(names)) != count):
+        raise ValueError("invalid joint mapping")
+    if (bind.shape != (count,4,4) or bind.dtype.kind not in "iuf"
+            or not np.isfinite(bind).all() or not np.all(bind[:,3] == [0,0,0,1])):
+        raise ValueError("invalid global bind transforms")
+    bind = bind.astype(float)
+    rotation = bind[:,:3,:3]
+    if (not np.allclose(rotation.transpose(0,2,1) @ rotation, np.eye(3), atol=1e-6)
+            or not np.allclose(np.linalg.det(rotation), 1, atol=1e-6)):
+        raise ValueError("expected rigid bind transforms")
+    inverse = np.linalg.inv(bind)
+    for i, (name, parent) in enumerate(zip(names, parents)):
+        if type(parent) is not int or not (-1 if i == 0 else 0) <= parent < i:
+            raise ValueError("expected one root and parent-first joint order")
+        local = bind[i] if i == 0 else inverse[parent] @ bind[i]
+        if i:
+            doc["nodes"][parent+2].setdefault("children", []).append(i+2)
+        doc["nodes"].append(dict(name=name, matrix=local.T.flatten().tolist()))
+    doc["scenes"][0]["nodes"].append(2)
+    doc["skins"] = [dict(skeleton=2, joints=list(range(2,count+2)),
+                         inverseBindMatrices=accessor(inverse.transpose(0,2,1), "MAT4"))]
+    for node in doc["nodes"][:2]:
+        node["skin"] = 0
+
+
+def _influences(weights):
+    if (not np.isfinite(weights).all() or (weights < 0).any()
+            or not np.allclose(weights.sum(axis=1), 1, rtol=0, atol=1e-6)):
+        raise ValueError("invalid skin weights")
+    rows, columns = np.nonzero(weights)
+    counts = np.count_nonzero(weights, axis=1)
+    if (counts > 4).any():
+        raise ValueError("preview supports at most four influences per vertex")
+    slots = np.arange(len(rows)) - np.repeat(counts.cumsum()-counts, counts)
+    joints = np.zeros((len(weights),4), dtype="<u2")
+    values = np.zeros((len(weights),4))
+    joints[rows,slots] = columns
+    values[rows,slots] = weights[rows,columns]
+    return joints, values / values.sum(axis=1, keepdims=True)
+
+
+def preview_glb(hair, head, *, pose=None, rig=None):
+    """Return an untextured GLB with an optional shared rig or baked pose."""
     import json
     import struct
 
@@ -77,14 +131,14 @@ def preview_glb(hair, head, *, pose=None):
     data = bytearray()
     slots = {}
 
-    def accessor(array, kind):
-        values = np.asarray(array, dtype="<f4")
+    def accessor(array, kind, *, joints=False):
+        values = np.asarray(array, dtype="<u2" if joints else "<f4")
         if not np.isfinite(values).all():
             raise ValueError("invalid float32 preview data")
         views = doc["bufferViews"]
         views.append(dict(buffer=0, byteOffset=len(data), byteLength=values.nbytes))
         data.extend(values.tobytes())
-        item = dict(bufferView=len(views)-1, count=len(values), type=kind, componentType=5126)
+        item = dict(bufferView=len(views)-1, count=len(values), type=kind, componentType=5123 if joints else 5126)
         if kind == "VEC3":
             item.update(min=values.min(axis=0).tolist(), max=values.max(axis=0).tolist())
         doc["accessors"].append(item)
@@ -100,6 +154,10 @@ def preview_glb(hair, head, *, pose=None):
                 raise ValueError("invalid pose")
             blended = (surface.weights @ transforms.reshape(n,12)).reshape(-1,3,4)
             xyz = np.einsum("nij,nj->ni", blended, np.column_stack((xyz, np.ones(len(xyz)))))
+        if rig is not None:
+            if pose is not None or hair.weights.shape[1] != head.weights.shape[1]:
+                raise ValueError("expected two bind surfaces with common joint layout")
+            indices, influences = _influences(surface.weights)
         primitives = []
         for material in np.unique(surface.material):
             if material not in slots:
@@ -118,8 +176,15 @@ def preview_glb(hair, head, *, pose=None):
             coords = surface.uv[take].reshape(-1,2)
             primitives.append(dict(material=slots[material], attributes=dict(
                 POSITION=accessor(positions, "VEC3"), TEXCOORD_0=accessor(coords, "VEC2"))))
+            if rig is not None:
+                rows = surface.faces[take].ravel()
+                primitives[-1]["attributes"].update(
+                    JOINTS_0=accessor(indices[rows], "VEC4", joints=True),
+                    WEIGHTS_0=accessor(influences[rows], "VEC4"))
         doc["nodes"].append(dict(name=name, mesh=len(doc["meshes"])))
         doc["meshes"].append(dict(name=name, primitives=primitives))
+    if rig is not None:
+        _attach_rig(doc, rig, accessor, hair.weights.shape[1])
     doc["buffers"] = [dict(byteLength=len(data))]
     raw = json.dumps(doc, separators=(",", ":"), allow_nan=False).encode()
     raw += b" " * (-len(raw) % 4)

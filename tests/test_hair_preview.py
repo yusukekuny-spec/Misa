@@ -97,3 +97,66 @@ class Preview(unittest.TestCase):
         self.parts[0][1]["point"]["weights"][0] = [.5,.5]
         with self.assertRaisesRegex(ValueError, "mismatched hair roots"):
             build_preview(*self.parts, scalp_material=4)
+
+    def test_shared_skin_rotation(self):
+        import json
+        import struct
+        from tools.hair_preview import PreviewRig, preview_glb
+        surfaces = build_preview(*self.parts, scalp_material=4)
+        bind = np.tile(np.eye(4), (2,1,1))
+        bind[:,1,3] = [-1,.5]
+        bind[0,:2,:2] = [[0,-1],[1,0]]
+        rig = PreviewRig(("Neck","Skull"), (-1,0), bind)
+        blob = preview_glb(*surfaces, rig=rig)
+        size = struct.unpack_from("<I", blob, 12)[0]
+        doc = json.loads(blob[20:20+size])
+        skin, = doc["skins"]
+        self.assertEqual(skin["joints"], [2,3])
+        self.assertEqual(doc["nodes"][2]["children"], [3])
+        root, child = [np.array(n["matrix"]).reshape(4,4).T for n in doc["nodes"][2:]]
+        np.testing.assert_allclose(root @ child, bind[1])
+
+        def read(index):
+            acc = doc["accessors"][index]
+            view = doc["bufferViews"][acc["bufferView"]]
+            dtype = {5123:"<u2",5126:"<f4"}[acc["componentType"]]
+            start = 28+size+view["byteOffset"]
+            return np.frombuffer(blob[start:start+view["byteLength"]], dtype).reshape(acc["count"],-1)
+
+        inverse = read(skin["inverseBindMatrices"]).reshape(-1,4,4).transpose(0,2,1)
+        world = bind.copy()
+        world[1,:2,:2] = [[0,-1],[1,0]]
+        transforms = world @ inverse
+        for node, surface in zip(doc["nodes"][:2], surfaces):
+            self.assertEqual(node["skin"], 0)
+            for prim in doc["meshes"][node["mesh"]]["primitives"]:
+                attrs = prim["attributes"]
+                joints = read(attrs["JOINTS_0"])
+                weights = read(attrs["WEIGHTS_0"])
+                xyz = read(attrs["POSITION"])
+                pts = np.column_stack((xyz,np.ones(len(xyz))))
+                actual = np.einsum("ni,nijk,nk->nj", weights, transforms[joints], pts)
+                mat = int(doc["materials"][prim["material"]]["name"].split("_")[1])
+                ids = surface.faces[surface.material == mat].ravel()
+                expected = xyz.copy()
+                expected[:,0] = .5 - xyz[:,1]
+                expected[:,1] = .5 + xyz[:,0]
+                blend = surface.weights[ids,1:2]
+                np.testing.assert_allclose(actual[:,:3], xyz*(1-blend)+expected*blend)
+
+    def test_rig_rejections(self):
+        from tools.hair_preview import PreviewRig, preview_glb
+        surfaces = build_preview(*self.parts, scalp_material=4)
+        bind = np.tile(np.eye(4), (2,1,1))
+        for names, parents in [(("a","a"),(-1,0)), (("a","b"),(-1,1)),
+                               (("a","b"),(-1,-1))]:
+            with self.assertRaises(ValueError):
+                preview_glb(*surfaces, rig=PreviewRig(names,parents,bind))
+        bind[0,1,1] = 0
+        with self.assertRaisesRegex(ValueError, "rigid"):
+            preview_glb(*surfaces, rig=PreviewRig(("a","b"),(-1,0),bind))
+        for surface in surfaces:
+            surface.weights = np.full((len(surface.vertices),5), .2)
+        with self.assertRaisesRegex(ValueError, "four influences"):
+            preview_glb(*surfaces, rig=PreviewRig(tuple("abcde"),(-1,0,1,2,3),
+                                                 np.tile(np.eye(4),(5,1,1))))
