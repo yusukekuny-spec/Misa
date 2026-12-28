@@ -54,3 +54,33 @@ class FaceProfile(unittest.TestCase):
             propose(self.mask.astype(float),"right",self.bands)
         result = propose(self.mask,"left",{"Chin":[0,.03]})
         self.assertEqual(result["diagnostics"]["Chin"]["status"],"insufficient_resolution")
+
+
+class Review(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        fixture = FaceProfile()
+        fixture.setUp()
+        self.mask = fixture.mask
+        self.bands = fixture.bands
+        self.mask[37] = False
+        self.review = dict(side="right", pixels=[100,75], source="blind_manual",
+                           mask_sha256=hashlib.sha256(self.mask.astype("uint8").tobytes()).hexdigest(),
+                           landmarks={"Nose tip":[.57,12.5/75],"Upper lip":[.55,.5],"Chin":None})
+
+    def test_miss_and_unexpected(self):
+        from tools.face_profile import compare_review
+        results = compare_review(self.mask,"right",self.bands,self.review)
+        self.assertEqual(results["Upper lip"]["status"],"miss")
+        self.assertEqual(results["Chin"]["status"],"unexpected_proposal")
+        self.assertGreater(results["Nose tip"]["dx_px"],2)
+        self.review["landmarks"]["Upper lip"]=None
+        self.assertEqual(compare_review(self.mask,"right",self.bands,self.review)["Upper lip"]["status"],
+                         "correct_abstention")
+
+    def test_wrong_evidence(self):
+        from tools.face_profile import compare_review
+        for attr,value in [("source","automatic"),("mask_sha256","stale"),("pixels",[75,100]),
+                           ("side","left"),("landmarks",{})]:
+            with self.assertRaises(ValueError):
+                compare_review(self.mask,"right",self.bands,{**self.review,attr:value})

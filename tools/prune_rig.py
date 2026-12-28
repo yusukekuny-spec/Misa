@@ -6,6 +6,15 @@ import numpy as np
 
 
 def prune(blob):
+    return _rewrite(blob, False)
+
+
+def repair_neck(blob):
+    """Return a candidate GLB and flip count. Run prune separately first."""
+    return _rewrite(blob, True)
+
+
+def _rewrite(blob, flip):
     magic, version, length, size, kind = struct.unpack_from("<4sIII4s", blob)
     binary, tag = struct.unpack_from("<I4s", blob, 20+size)
     if ((magic, version, length, kind, tag) != (b"glTF", 2, len(blob), b"JSON", b"BIN\0")
@@ -23,7 +32,7 @@ def prune(blob):
                 or view.get("buffer",0) != 0 or "extensions" in view):
             raise ValueError("unsupported rig accessor")
         dtype = np.dtype({5121:"u1",5123:"<u2",5125:"<u4",5126:"<f4"}[a["componentType"]])
-        cols = {"SCALAR":1,"VEC3":3,"VEC4":4}[kind]
+        cols = {"VEC2":2,"SCALAR":1,"VEC3":3,"VEC4":4}[kind]
         base, offset = view.get("byteOffset",0), a.get("byteOffset",0)
         row = cols*dtype.itemsize
         stride = view.get("byteStride",row)
@@ -48,17 +57,35 @@ def prune(blob):
             faces = read(prim["indices"],"SCALAR",{5121,5123,5125}).reshape(-1,3)
             if faces.max() >= len(values) or not np.isfinite(values).all():
                 raise ValueError("invalid geometry")
-            # Same position AND all influences guarantees coincident endpoints
-            # under every linear skin pose. Keep collinear or movable triangles.
-            bad = np.zeros(len(faces),bool)
-            for i in range(3):
-                bad |= (values[faces[:,i]] == values[faces[:,(i+1)%3]]).all(axis=1)
-            if not bad.any():
-                continue
-            kept = faces[~bad].ravel()
-            if not len(kept):
-                raise ValueError("would empty primitive")
-            removed += int(bad.sum())
+            if flip:
+                from tools.neck_diagonal import repair
+                skin, = doc["skins"]
+                if len(doc["meshes"]) != 1 or len(mesh["primitives"]) != 1:
+                    raise ValueError("expected a single primitive")
+                names = [doc["nodes"][idx].get("name") for idx in skin["joints"]]
+                if names.count("Neck") != 1 or "JOINTS_1" in attrs:
+                    raise ValueError("expected one Neck and one influence set")
+                joints = read(attrs["JOINTS_0"], "VEC4", {5121,5123})
+                weights = read(attrs["WEIGHTS_0"], "VEC4", {5126})
+                uv = read(attrs["TEXCOORD_0"], "VEC2", {5126})
+                mask = ((joints == names.index("Neck")) & (weights > 0)).any(axis=1)
+                result, count = repair(arrays[0], uv, faces, mask)
+                if not count:
+                    continue
+                removed += count
+                kept = result.ravel()
+            else:
+                # Same position AND all influences guarantees coincident endpoints
+                # under every linear skin pose. Keep collinear or movable triangles.
+                bad = np.zeros(len(faces),bool)
+                for i in range(3):
+                    bad |= (values[faces[:,i]] == values[faces[:,(i+1)%3]]).all(axis=1)
+                if not bad.any():
+                    continue
+                kept = faces[~bad].ravel()
+                if not len(kept):
+                    raise ValueError("would empty primitive")
+                removed += int(bad.sum())
             doc["bufferViews"].append(dict(buffer=0,byteOffset=len(data),
                                            byteLength=kept.nbytes,target=34963))
             doc["accessors"].append(dict(bufferView=len(doc["bufferViews"])-1,

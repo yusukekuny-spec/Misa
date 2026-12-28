@@ -91,6 +91,40 @@ def propose(mask, side, bands, *, min_prominence_px=2.0):
     return report
 
 
+def compare_review(mask, side, bands, review):
+    """Score a frozen independent annotation set without feeding it to propose.
+
+    mask_sha256 binds the row-major uint8 0/1 array, with shape checked
+    separately. Collection history must still be verified by the reviewer.
+    """
+    import hashlib
+    report = propose(mask, side, bands)
+    key = hashlib.sha256(np.asarray(mask, dtype=np.uint8).tobytes()).hexdigest()
+    if (review.get("side") != side or review.get("pixels") != report["pixels"]
+            or review.get("mask_sha256") != key or review.get("source") != "blind_manual"):
+        raise ValueError("manual review does not match the proposal input")
+    marks = review.get("landmarks")
+    if not isinstance(marks, dict) or set(marks) != set(bands):
+        raise ValueError("each requested feature requires a mark or explicit null")
+    result = {}
+    for name, mark in marks.items():
+        guess = report["candidates"].get(name)
+        if mark is None:
+            result[name] = dict(status="unexpected_proposal" if guess else "correct_abstention")
+            continue
+        xy = np.asarray(mark)
+        if (xy.shape != (2,) or xy.dtype.kind not in "iuf" or not np.isfinite(xy).all()
+                or (xy < 0).any() or (xy > 1).any()):
+            raise ValueError("invalid normalized manual landmark")
+        if guess is None:
+            result[name] = dict(status="miss", reason=report["diagnostics"][name]["status"])
+            continue
+        delta = (np.asarray(guess) - xy) * report["pixels"]
+        result[name] = dict(status="measured", dx_px=float(delta[0]), dy_px=float(delta[1]),
+                            distance_px=float(np.linalg.norm(delta)))
+    return result
+
+
 def main():
     from PIL import Image
     parser = argparse.ArgumentParser(description=__doc__)

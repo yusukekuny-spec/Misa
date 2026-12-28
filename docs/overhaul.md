@@ -214,3 +214,15 @@ Next, compare Godot skinned positions against baked poses and test a combined ne
 - Run godot --headless --script tests/godot_neck.gd -- ABSOLUTE_GLB on Misa rigs with Neck and Head. Default headless image handling crashed on an original and its cleaned copy. In-memory uncompressed texture import passed. Two existing rig variants completed 17 samples each for idle, walk and run with finite head and neck transforms. Blender found no separation of tested coincident pairs. These variants do not establish independent likeness or general rig quality.
 
 82 focused Python tests passed. Next, address thin-triangle deformation without altering features, test profile suggestions against independent manual annotations and validate hair selections on a labeled character. The GPU and independent identity checks remain open.
+
+### Workstation preflight and guarded geometry experiments
+
+The local operator reported native gfx1030 execution on RX 6900 XT with Python 3.12, PyTorch 2.9.1+rocm6.4 and ComfyUI 0.50.0. Preserve this working environment for comparisons. Numerical checks, sustained FP32 and the built-in synthetic render passed. This is not a reconstruction measurement or an official compatibility claim. No pretrained weights were installed. Before a real run, review model terms, size and authorized four-view inputs. Start with one 512 INT8 seed and fresh output.
+
+Reproduced the isolated runner import failure. The child now adds the checkout beside the tests explicitly while retaining -I. 87 focused tests passed outside the checkout.
+
+tools.face_profile.compare_review accepts a binary mask, side, bands and blind_manual review with side, pixels [width,height], mask_sha256 of row-major uint8 zero/one bytes and normalized landmarks. Use null for unobservable features. Misses and unexpected suggestions remain visible. Freeze marks separately and verify origin manually. Synthetic checks only. Fitting remains opt-in.
+
+tools.prune_rig.repair_neck optionally returns candidate bytes and a diagonal flip count after pruning. Only use on a separate single-primitive candidate with one skin. It skips boundary edges, creases and non-linear UVs. Two internal diagonals changed on one existing rig and none on another. Across 99 Blender samples of the changed rig the affected bind area decreased slightly with no detected duplicate separation or new collapse. Worst area expansion remained unchanged. No automatic cleanup or visual quality claim.
+
+Next, investigate thin triangles at split UV boundaries without welding texture seams. Compare blind annotations on independent identities and verify actual model memory once authorized weights and references are available.

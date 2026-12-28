@@ -6,10 +6,13 @@ here = os.path.dirname(os.path.abspath(__file__))
 target = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(here, "..", "misa.py")
 env = dict(os.environ, MISA_TARGET=target, MISA_NO_DEBUG_LOG="1", NO_COLOR="1")
 only = set(sys.argv[2:])
+# Keep -I isolation and import only the checkout beside these trusted tests.
+bootstrap = ("import sys, unittest; sys.path.insert(0, sys.argv.pop(1)); "
+             "unittest.main(module=None)")
 bad = 0
 failures = []
 for name in sorted(f for f in os.listdir(here) if f.startswith("test_") and f.endswith(".py") and (not only or f in only)):
-    r = subprocess.run([sys.executable, "-I", "-W", "ignore", "-m", "unittest", "discover", "-s", here, "-p", name],
+    r = subprocess.run([sys.executable, "-I", "-W", "ignore", "-c", bootstrap, os.path.dirname(here), "discover", "-s", here, "-p", name],
                        capture_output=True, text=True, timeout=1200, env=env)
     last = (r.stderr.strip().splitlines() or ["?"])[-1]
     ran = next((ln for ln in r.stderr.splitlines() if ln.startswith("Ran ")), "")
