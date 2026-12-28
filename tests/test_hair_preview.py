@@ -160,3 +160,35 @@ class Preview(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "four influences"):
             preview_glb(*surfaces, rig=PreviewRig(tuple("abcde"),(-1,0,1,2,3),
                                                  np.tile(np.eye(4),(5,1,1))))
+
+    def test_shared_rotation_clock(self):
+        import json
+        import struct
+        from tools.hair_preview import PreviewRig, RotationClip, preview_glb
+        surfaces = build_preview(*self.parts, scalp_material=4)
+        rig = PreviewRig(("Neck","Skull"), (-1,0), np.tile(np.eye(4),(2,1,1)))
+        identity = [0,0,0,1]
+        end = [0,0,-.5,-np.sqrt(.75)]
+        clip = RotationClip([0,1,3], {"Neck":[identity]*3,"Skull":[identity,end,end]},4)
+        blob = preview_glb(*surfaces,rig=rig,clip=clip)
+        size = struct.unpack_from("<I",blob,12)[0]
+        doc = json.loads(blob[20:20+size])
+        def read(i):
+            acc = doc["accessors"][i]
+            view = doc["bufferViews"][acc["bufferView"]]
+            start = 28+size+view["byteOffset"]
+            return np.frombuffer(blob[start:start+view["byteLength"]],"<f4")
+        a,b = doc["animations"][0]["samplers"]
+        self.assertEqual(a["input"],b["input"])
+        np.testing.assert_allclose(read(a["input"]),[0,.25,.5,.75,1,1.5,2,2.5,3])
+        q = read(b["output"]).reshape(-1,4)
+        np.testing.assert_allclose(q[:,2], np.sin(np.minimum(np.arange(9),4)*np.pi/24))
+        self.assertNotIn("matrix",doc["nodes"][3])
+        self.assertEqual(doc["nodes"][3]["rotation"],identity)
+        for bad in (RotationClip([0,1],{"Other":[identity,end]}),
+                    RotationClip([0,1],{"Neck":[end,identity]}),
+                    RotationClip([0,1],{"Neck":[identity,[0]*4]}),
+                    RotationClip([0,1,1+1e-9],clip.tracks),
+                    RotationClip([0,1],{"Neck":[identity,end]},0)):
+            with self.assertRaises(ValueError):
+                preview_glb(*surfaces,rig=rig,clip=bad)

@@ -121,7 +121,75 @@ def _influences(weights):
     return joints, values / values.sum(axis=1, keepdims=True)
 
 
-def preview_glb(hair, head, *, pose=None, rig=None):
+@dataclass
+class RotationClip:
+    """Times in seconds and absolute local XYZW keys, starting at bind."""
+    times: np.ndarray
+    tracks: dict
+    subdivisions: int = 1
+
+
+def _subdivide(q, steps):
+    # Shortest-arc signs have already been resolved.
+    if steps == 1:
+        return q
+    a, b = q[:-1], q[1:]
+    angles = np.arccos(np.clip((a*b).sum(axis=1), 0, 1))[:,None]
+    t = np.arange(steps)[None,:] / steps
+    def factor(f):
+        return f * np.sinc(f*angles/np.pi) / np.sinc(angles/np.pi)
+    keys = factor(1-t)[...,None]*a[:,None] + factor(t)[...,None]*b[:,None]
+    return np.vstack((keys.reshape(-1,4), q[-1]))
+
+
+def _animate(doc, rig, clip, accessor):
+    times = np.asarray(clip.times)
+    if (times.ndim != 1 or times.dtype.kind not in "iuf" or len(times) < 2
+            or times[0] != 0 or not np.isfinite(times).all()
+            or not np.all(np.diff(times.astype("<f4")) > 0)):
+        raise ValueError("expected increasing float32 key times starting at zero")
+    if not clip.tracks or not set(clip.tracks).issubset(rig.names):
+        raise ValueError("expected known joint tracks")
+    steps = clip.subdivisions
+    if type(steps) is not int or steps < 1:
+        raise ValueError("expected positive integer subdivisions")
+    seconds = times.astype(float)
+    dense = np.linspace(seconds[:-1], seconds[1:], steps, endpoint=False, axis=1)
+    clock_times = np.append(dense.ravel(), seconds[-1]).astype("<f4")
+    if not np.all(np.diff(clock_times) > 0):
+        raise ValueError("subdivision collapsed key times")
+    clock = accessor(clock_times, "SCALAR")
+    animation = dict(name="Preview", samplers=[], channels=[])
+    for name, keys in clip.tracks.items():
+        target = 2 + rig.names.index(name)
+        node = doc["nodes"][target]
+        local = np.array(node.pop("matrix")).reshape(4,4).T
+        q = np.asarray(keys)
+        if (q.shape != (len(times),4) or q.dtype.kind not in "iuf"
+                or not np.isfinite(q).all()):
+            raise ValueError("invalid rotation track")
+        q = q.astype(float)
+        lengths = np.linalg.norm(q, axis=1)
+        if not np.allclose(lengths, 1, atol=1e-6, rtol=0):
+            raise ValueError("expected unit quaternion")
+        q /= lengths[:,None]
+        for i in range(1,len(q)):
+            if q[i-1] @ q[i] < 0:
+                q[i] *= -1
+        x,y,z,w = q[0]
+        skew = np.array([[0,-z,y],[z,0,-x],[-y,x,0]])
+        rotation = np.eye(3) + 2*(w*skew + skew@skew)
+        if not np.allclose(rotation, local[:3,:3], atol=1e-6, rtol=0):
+            raise ValueError("first key must match local bind rotation")
+        node.update(translation=local[:3,3].tolist(), rotation=q[0].tolist())
+        animation["channels"].append(dict(sampler=len(animation["samplers"]),
+                                          target=dict(node=target, path="rotation")))
+        animation["samplers"].append(dict(input=clock, output=accessor(_subdivide(q, steps), "VEC4"),
+                                          interpolation="LINEAR"))
+    doc["animations"] = [animation]
+
+
+def preview_glb(hair, head, *, pose=None, rig=None, clip=None):
     """Return an untextured GLB with an optional shared rig or baked pose."""
     import json
     import struct
@@ -139,6 +207,8 @@ def preview_glb(hair, head, *, pose=None, rig=None):
         views.append(dict(buffer=0, byteOffset=len(data), byteLength=values.nbytes))
         data.extend(values.tobytes())
         item = dict(bufferView=len(views)-1, count=len(values), type=kind, componentType=5123 if joints else 5126)
+        if kind == "SCALAR":
+            item.update(min=[float(values.min())], max=[float(values.max())])
         if kind == "VEC3":
             item.update(min=values.min(axis=0).tolist(), max=values.max(axis=0).tolist())
         doc["accessors"].append(item)
@@ -185,6 +255,10 @@ def preview_glb(hair, head, *, pose=None, rig=None):
         doc["meshes"].append(dict(name=name, primitives=primitives))
     if rig is not None:
         _attach_rig(doc, rig, accessor, hair.weights.shape[1])
+    if clip is not None:
+        if rig is None:
+            raise ValueError("rotation clip requires a rig")
+        _animate(doc, rig, clip, accessor)
     doc["buffers"] = [dict(byteLength=len(data))]
     raw = json.dumps(doc, separators=(",", ":"), allow_nan=False).encode()
     raw += b" " * (-len(raw) % 4)

@@ -194,3 +194,11 @@ Pass rig=PreviewRig(names, parents, bind) to preview_glb instead of a baked pose
 63 focused CPU tests passed, including binary skin readback and rotation around an offset joint with a rotated parent. On a synthetic two-joint preview Godot 4.8 imported Hair and Head under one skeleton with a shared skin and the baked snapshot had the expected shifted bounds. Blender 4.3.2 evaluated both meshes after a skull translation and their vertex positions matched the baked snapshot to five decimal places. No real character or new profile evidence was available. Fitting stays opt-in.
 
 Next, compare animated rotation against sampled reference poses in both importers and test motion on an independently reviewed rig when available.
+
+### Animated neck and hair preview
+
+Pass clip=RotationClip(times, tracks, subdivisions=1) alongside rig to preview_glb. Use increasing seconds from zero and a mapping from joint name to absolute local unit XYZW rotations starting at bind. Optional shortest-arc spherical interpolation adds equal subintervals per key pair. Translation and scale tracks are unsupported.
+
+64 focused CPU tests passed. A synthetic one-second 60-degree skull turn around an offset pivot had zero seam gap and cleared sampled scalp, contact and containment checks at five times. Godot 4.8 headless showed the expected skull rotation at quarter intervals after scene initialization. Blender 4.3.2 showed a 0.00285 mesh-unit vertex discrepancy at 0.75 s with sparse keys. With 24 subdivisions, maximum nearest-position error across both meshes at five times was below 2e-7 against baked snapshots. This does not verify Godot rendered vertices or real rigs. Independent profile evidence remains open and fitting stays opt-in.
+
+Next, compare Godot skinned positions against baked poses and test a combined neck and skull turn with different local axes.
