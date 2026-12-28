@@ -202,3 +202,15 @@ Pass clip=RotationClip(times, tracks, subdivisions=1) alongside rig to preview_g
 64 focused CPU tests passed. A synthetic one-second 60-degree skull turn around an offset pivot had zero seam gap and cleared sampled scalp, contact and containment checks at five times. Godot 4.8 headless showed the expected skull rotation at quarter intervals after scene initialization. Blender 4.3.2 showed a 0.00285 mesh-unit vertex discrepancy at 0.75 s with sparse keys. With 24 subdivisions, maximum nearest-position error across both meshes at five times was below 2e-7 against baked snapshots. This does not verify Godot rendered vertices or real rigs. Independent profile evidence remains open and fitting stays opt-in.
 
 Next, compare Godot skinned positions against baked poses and test a combined neck and skull turn with different local axes.
+
+### Profile review, hair components and rig checks
+
+- Run python -m tools.face_profile mask.png bands.json on a reviewed binary side-face mask with normalized search bands. Review all proposals. Do not score against labels derived from the candidate. Rechecking the existing side trials confirmed mixed contours and no independent identity evidence. Fitting remains opt-in.
+- tools.hair_components.components and select use edge islands or explicit face labels. Selection protects roots and shared cuts by default. This does not infer semantics.
+- Run python tools/precision_pairs.py benchmark.json --engine trellis2 for matched stored INT8 and BF16 runs. No new GPU measurements. Timing and triangle counts do not measure likeness.
+- Run python tests/godot_preview.py for combined neck and skull rotation. Godot 4.8 CPU skinning using imported arrays agreed with baked poses within 0.000032 mesh units at 324 positions across nine synthetic samples. No rendered GPU comparison.
+- In a fresh process run blender -b --factory-startup --python-exit-code 1 -P tools/audit_neck_blender.py -- ABSOLUTE_GLB. Check duplicate splits, collapsed faces and area changes across clips. Exact coincident pairs are a proxy for seams. Very thin triangles can have extreme ratios.
+- tools.prune_rig.prune(glb_bytes) returns new bytes and a removal count. Only use on plain indexed triangle rigs without morphs. It removes faces with identical positions and skin influences on two endpoints. Keep the original. Repeat the audit on a separate copy.
+- Run godot --headless --script tests/godot_neck.gd -- ABSOLUTE_GLB on Misa rigs with Neck and Head. Default headless image handling crashed on an original and its cleaned copy. In-memory uncompressed texture import passed. Two existing rig variants completed 17 samples each for idle, walk and run with finite head and neck transforms. Blender found no separation of tested coincident pairs. These variants do not establish independent likeness or general rig quality.
+
+82 focused Python tests passed. Next, address thin-triangle deformation without altering features, test profile suggestions against independent manual annotations and validate hair selections on a labeled character. The GPU and independent identity checks remain open.
