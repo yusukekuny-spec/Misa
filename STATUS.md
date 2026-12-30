@@ -17,3 +17,11 @@ Optional camera JSON review.regions supplies one reviewed landmark label per tri
 Both synthetic profiles expose a six-pixel hidden defect. Six archived trials replayed within 0.000001 px of legacy values. Both upper lips still regress. No reviewed anatomy inferred from those trials. tools/hair_overlay.py inspect_layers marks unexpected cover in orange and hidden hair in cyan on aligned depth layers. Missing depth is excluded.
 
 Next, capture authorized native control views and independently review anatomy and hair before any promotion.
+
+## D · Linux benchmark execution
+
+One campaign lock and one conservative per-user device lock serialize participating workers. Each attempt records its job, UUID and stage before launch. Only benchmark.json commits results. Incomplete attempt directories move to quarantine on restart. A crash before commit may repeat computation. Failed assets remain private in Misa's asset tree. No cleanup or artistic approval is automatic.
+
+Repeat the campaign command with --cancel in place of --execute to stop publication and further launches. The current worker may finish. Repeat with --clear-cancel when idle, then --execute to resume. Import-only retries require a sole Godot import failure and verified unchanged artifacts. The CLI repeats Godot QA without regenerating geometry. Campaigns from earlier code require a new folder.
+
+Tests cover malformed or stale terminal data, competing locks, corruption, cancellation, both sides of the publication boundary and failed imports. Worker tests use simulated generation. Hardware inference remains untested here.

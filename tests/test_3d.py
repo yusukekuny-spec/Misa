@@ -34,6 +34,29 @@ class Unit(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
         A.RT.overrides = {}
 
+    def test_benchmark_import_verifies_bytes_and_retains_qa(self):
+        from unittest.mock import patch
+        aid = "bench_pixal3d_int8_41_001"
+        base = os.path.join(A.PATHS.assets, aid)
+        os.makedirs(os.path.join(base,"exports"))
+        path = os.path.join(base,"exports",aid+".glb")
+        G.make_glb(path)
+        digest = A.file_sha256(path)
+        report = os.path.join(base,"qa.json")
+        old = dict(asset=aid,verdict="fail",fails=["Godot could not import the model: timeout"],
+                   godot={"ok":False},blender={"finished":True},export_sha256=digest)
+        A.save_json(report,old)
+        with patch.object(A,"ensure_tool",return_value="godot"), patch.object(A,"godot_check") as check:
+            self.assertFalse(A.retry_benchmark_import(self.s,aid,"wrong"))
+            check.assert_not_called()
+            check.return_value = {"ok":False}
+            self.assertFalse(A.retry_benchmark_import(self.s,aid,digest))
+            self.assertEqual(A.load_json(report,{}),old)
+            check.return_value = {"ok":True}
+            self.assertTrue(A.retry_benchmark_import(self.s,aid,digest))
+            self.assertEqual(A.qa_state(aid)[0],"ok")
+            self.assertEqual(A.file_sha256(path),digest)
+
     # models ---------------------------------------------------------------------------------------------
     def test_detects_the_five_roles_and_skips_them_in_picture_models(self):
         L.write_3d_set(A.PATHS.models)

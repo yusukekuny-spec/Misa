@@ -9,6 +9,10 @@ kit views and TRELLIS.2 receives only the front. Scores from different view coun
 measure end-to-end workflows. Compare precision within a single engine and view set.
 """
 import argparse
+import fcntl
+from functools import lru_cache
+import uuid
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -62,7 +66,12 @@ def command(source, campaign, variant, seed):
             "--no-rig", "--jsonl"]
 
 
-def inspect(root, aid, campaign, variant, seed):
+@lru_cache(maxsize=1)
+def glb_reader():
+    return runpy.run_path(str(Path(__file__).resolve().parents[1]/"misa.py"))["glb_info"]
+
+
+def inspect(root, aid, campaign, variant, seed, *, failed_import=False):
     engine, precision = variant.split(":")
     if not isinstance(aid, str) or not re.fullmatch(f"bench_{engine}_{precision}_{seed}_[0-9]+", aid):
         raise ValueError("Unexpected asset ID")
@@ -84,15 +93,23 @@ def inspect(root, aid, campaign, variant, seed):
     if (g["res"], g["texture_size"], g["faces"], spec["size_m"]) != (
             campaign["resolution"], campaign["texture"], campaign["faces"], campaign["height"]):
         raise ValueError("Settings differ from plan, possibly due to memory fallback")
-    if qa["asset"] != aid or qa["verdict"] not in ("pass", "pass with notes") or qa.get("fails"):
+    if any(x.get("placeholder") or x.get("fallback") for x in (spec,g,qa)):
+        raise ValueError("Placeholder or fallback")
+    if qa["asset"] != aid or qa.get("blender", {}).get("finished") is not True:
+        raise ValueError("Unverified Blender output")
+    imported = qa.get("godot", {}).get("ok")
+    if failed_import:
+        failures = qa.get("fails")
+        if (qa["verdict"] != "fail" or imported is not False or not isinstance(failures,list)
+                or len(failures)!=1 or not str(failures[0]).startswith("Godot could not import the model: ")):
+            raise ValueError("Not a recoverable import failure")
+    elif imported is not True or qa["verdict"] not in ("pass", "pass with notes") or qa.get("fails"):
         raise ValueError("Asset QA failed")
-    if not qa.get("godot", {}).get("ok") or not qa.get("blender", {}).get("finished"):
-        raise ValueError("Missing Blender or Godot verification")
     artifacts = {"raw": (base/"raw"/(aid+"_raw.glb"), spec["raw_sha256"]),
                  "master": (base/"raw"/(aid+"_master.glb"), spec["master_sha256"]),
                  "export": (base/"exports"/(aid+".glb"), qa["export_sha256"])}
     for role, (path, sha) in artifacts.items():
-        if not path.stat().st_size or digest(path) != sha:
+        if digest(path) != sha or glb_reader()(str(path)).get("ok") is not True:
             raise ValueError("Invalid artifact " + role)
     if spec["master_triangles"] <= 0 or not math.isfinite(g["seconds"]) or g["seconds"] < 0:
         raise ValueError("Invalid master or timing")
@@ -104,60 +121,160 @@ def inspect(root, aid, campaign, variant, seed):
                 peak_vram_mb=g.get("peak_vram_mb"), memory=g.get("memory"), warnings=qa.get("warnings", []))
 
 
+@contextmanager
+def commit_lock(directory):
+    with (directory/".publish.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def save(path, report):
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf8")
-    os.replace(tmp, path)
+    tmp = path.with_name("." + uuid.uuid4().hex)
+    try:
+        with tmp.open("x") as out:
+            json.dump(report, out, indent=2, allow_nan=False)
+            out.write("\n")
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
-def launch(cmd, log):
+@contextmanager
+def claim(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def terminal(lines, identity, code):
+    events = [json.loads(line) for line in lines]
+    if (not events or any(type(e) is not dict for e in events)
+            or any(e.get("event") == "result" for e in events[:-1])):
+        raise ValueError("Invalid benchmark stream")
+    row = events[-1]
+    if (row.get("event") != "result" or type(row.get("ok")) is not bool
+            or type(row.get("exit_code")) is not int or row["exit_code"] != code
+            or any(row.get(k) != v for k,v in identity.items())
+            or not isinstance(row.get("asset"), str) or not row["asset"]
+            or row.get("placeholder") or row.get("fallback")
+            or (code,row.get("status"),row["ok"]) not in
+               ((0,"done",True),(4,"quality_failed",False))):
+        raise ValueError("Invalid or stale benchmark terminal")
+    return row
+
+
+def launch(cmd, stage, identity, locks, export=None):
+    env = dict(os.environ, **{"MISA_BENCH_"+k.upper():v for k,v in identity.items()})
+    if export:
+        env["MISA_BENCH_EXPORT"] = export
     start = time.monotonic()
-    with log.open("ab") as out:
-        result = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=out)
+    with (stage/"worker.log").open("xb") as out:
+        result = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=out, pass_fds=locks, env=env)
         out.write(result.stdout)
-    lines = result.stdout.splitlines()
-    row = json.loads(lines[-1]) if lines else {}
-    if result.returncode or row.get("event") != "result" or not row.get("ok"):
-        raise ValueError(f"Misa exited {result.returncode}. See {log.name}")
-    return row["asset"], round(time.monotonic() - start, 3)
+    if result.returncode in (129,130,143,-1,-2,-15):
+        save(stage.parent/"cancelled", True)
+        raise ValueError("Worker cancelled")
+    row = terminal(result.stdout.splitlines(), identity, result.returncode)
+    return row, round(time.monotonic()-start,3)
 
 
 def run(args, campaign):
     directory = args.output
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    device = Path.home()/".cache"/"misa"/"benchmark-device"
+    device.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with claim(directory) as first, claim(device) as second:
+        return execute(args, campaign, (first,second))
+
+
+def execute(args, campaign, locks):
+    directory = args.output
     path = directory/"benchmark.json"
+    stop = directory/"cancelled"
+    if stop.exists():
+        return 130
     data = dict(plan=campaign, results={}, summary={})
     if path.exists():
-        data = json.loads(path.read_text(encoding="utf8"))
+        data = json.loads(path.read_text())
         if data["plan"] != campaign:
             raise ValueError("Changed plan or source code. Choose a fresh output folder.")
     elif any(directory.iterdir()):
         raise ValueError("Choose an empty output folder")
-    save(path, data)
     results = data["results"]
+    pending = data.pop("pending", None)
+    if pending:
+        # A crash before commit cannot create a published result.
+        attempt = uuid.UUID(hex=pending["attempt"]).hex
+        stage = directory/attempt
+        if stage.exists():
+            stage.rename(directory/("quarantine-"+attempt))
+    save(path, data)
     for seed in campaign["seeds"]:
         for variant in campaign["variants"]:
+            if stop.exists():
+                return 130
             key = f"{variant.replace(':','_')}_{seed}"
             prev = results.get(key, {})
-            if prev.get("ok"):
+            retry = prev.get("retry")
+            if prev.get("ok") is True:
                 try:
                     checked = inspect(ROOT, prev["asset"], campaign, variant, seed)
-                    if all(prev.get(k) == v for k, v in checked.items()):
+                    if all(prev.get(k) == v for k,v in checked.items()):
                         continue
-                except (KeyError, TypeError, ValueError, OSError):
+                except (KeyError, TypeError, ValueError, OSError, AttributeError):
                     pass
-            print("Running", key, flush=True)
-            results[key] = dict(ok=False, variant=variant, seed=seed, error="interrupted")
-            data["summary"] = {}
-            save(path, data)
+                data.setdefault("previous", {})[key] = prev
+            identity = dict(job=key,attempt=uuid.uuid4().hex,stage="import" if retry else "generate")
+            stage = directory/identity["attempt"]
+            data.update(pending=identity,summary={})
+            save(path,data)
+            stage.mkdir(mode=0o700)
+            save(stage/"request.json",identity)
+            result = dict(ok=False,variant=variant,seed=seed,**identity)
             try:
-                aid, elapsed = launch(command(args.source, campaign, variant, seed), directory/(key+".log"))
-                row = inspect(ROOT, aid, campaign, variant, seed)
-                results[key] = dict(ok=True, variant=variant, wall_seconds=elapsed, **row)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                results[key]["error"] = str(exc)
+                cmd = command(args.source,campaign,variant,seed)
+                if retry:
+                    verified = inspect(ROOT,retry["asset"],campaign,variant,seed,failed_import=True)
+                    if verified != retry:
+                        raise ValueError("Changed import inputs")
+                    cmd = [str(ROOT/"misa.sh"),"--recheck",retry["asset"],"--jsonl"]
+                if stop.exists():
+                    return 130
+                existing = {p.name for p in (ROOT/"assets").glob("bench_*")}
+                row,elapsed = launch(cmd,stage,identity,locks,retry and retry["export_sha256"])
+                aid = row["asset"]
+                if not retry and aid in existing:
+                    raise ValueError("Generation returned a pre-existing asset")
+                checked = inspect(ROOT,aid,campaign,variant,seed,failed_import=not row["ok"])
+                if retry and checked != retry:
+                    raise ValueError("Retry changed verified artifacts")
+                if not row["ok"]:
+                    result["retry"] = checked
+                    raise ValueError("Godot import failed")
+                result.update(checked,ok=True,wall_seconds=elapsed)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                result["error"] = str(exc)
                 print(key, exc, file=sys.stderr)
-            save(path, data)
+            save(stage/"result.json",result)
+            with commit_lock(directory):
+                if stop.exists():
+                    return 130
+                if not result["ok"]:
+                    stage.rename(directory/("quarantine-"+identity["attempt"]))
+                results[key] = result
+                del data["pending"]
+                save(path,data)
     for variant in campaign["variants"]:
         rows = [r for r in results.values() if r["ok"] and r["variant"] == variant]
         complete = len(rows) == len(campaign["seeds"]) and len({(r["weights"],r["bake"]) for r in rows}) == 1
@@ -178,12 +295,26 @@ def main(argv=None):
     parser.add_argument("--res", type=int, choices=[512,1024,1536,2048], default=1536)
     parser.add_argument("--texture-size", type=int, choices=[512,1024,2048,4096], default=2048)
     parser.add_argument("--faces", type=int, default=60000)
-    parser.add_argument("--execute", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--execute", action="store_true")
+    mode.add_argument("--cancel", action="store_true", help="Stop before the next publication")
+    mode.add_argument("--clear-cancel", action="store_true")
     args = parser.parse_args(argv)
     args.source = args.source.resolve()
     if not 500 <= args.faces <= 2000000:
         parser.error("Use 500–2000000 triangles")
     try:
+        if args.cancel or args.clear_cancel:
+            if not (args.output/"benchmark.json").is_file():
+                raise ValueError("No campaign")
+            marker = args.output/"cancelled"
+            if args.cancel:
+                with commit_lock(args.output):
+                    save(marker, True)
+            else:
+                with claim(args.output), commit_lock(args.output):
+                    marker.unlink(missing_ok=True)
+            return 0
         campaign = plan(args)
         if args.execute:
             return run(args, campaign)

@@ -9438,6 +9438,30 @@ def rig_state(aid):
     return "ok", ""
 
 
+def retry_benchmark_import(settings, aid, expected):
+    """Repeat only a failed Godot check on the exact benchmark export."""
+    base = os.path.join(PATHS.assets, aid)
+    path = os.path.join(base, "qa.json")
+    export = os.path.join(base, "exports", aid + ".glb")
+    qa = load_json(path, {})
+    failures = qa.get("fails")
+    if (not aid.startswith("bench_") or qa.get("asset") != aid or qa.get("verdict") != "fail"
+            or qa.get("blender", {}).get("finished") is not True
+            or qa.get("godot", {}).get("ok") is not False
+            or not isinstance(failures, list) or len(failures) != 1
+            or not str(failures[0]).startswith("Godot could not import the model: ")
+            or qa.get("export_sha256") != expected or file_sha256(export) != expected):
+        return False
+    exe = ensure_tool(settings, "godot", "to retry the benchmark import")
+    if not exe:
+        return False
+    check = godot_check(exe, export)
+    if check.get("ok") is not True or file_sha256(export) != expected or load_json(path, {}) != qa:
+        return False
+    qa.update(godot=check, fails=[], verdict="pass with notes" if qa.get("warnings") else "pass")
+    return save_json(path, qa) and qa_state(aid)[0] == "ok"
+
+
 def recheck_asset(settings, hw, aid):
     """Blender, Godot and QA again; a rig belongs to the exact model, so it is made again too."""
     had = rig_state(aid)[0] != "none"
@@ -12921,6 +12945,9 @@ def cli_3d(settings, hw, cli):
                 err(f"No asset {v['--recheck']} with a raw model in assets/.")
                 return 1
             RT.asset = aid
+            if os.environ.get("MISA_BENCH_STAGE") == "import":
+                expected = os.environ.get("MISA_BENCH_EXPORT")
+                return 0 if expected and retry_benchmark_import(settings, aid, expected) else QA_EXIT
             checked = recheck_asset(settings, hw, aid)
             return 0 if not checked.get("fails") and qa_state(aid)[0] == "ok" else QA_EXIT
         if "--rig" in v:
@@ -13128,6 +13155,11 @@ def job_result(code):
         code, "cancelled" if code in CANCELLED else "failed")
     out = {"ok": code == 0, "status": status, "exit_code": code, "asset": RT.asset, "asset_dir": None, "glb": None,
            "rigged_glb": None, "previews": [], "qa": None, "rig": None, "godot": RT.sent, "error": None}
+    # Echo coordinator identity only for supervised benchmark jobs.
+    for key in ("job", "attempt", "stage"):
+        value = os.environ.get("MISA_BENCH_" + key.upper())
+        if value:
+            out[key] = value
     if RT.asset:
         adir = os.path.join(PATHS.assets, RT.asset)
         glb = os.path.join(adir, "exports", f"{RT.asset}.glb")

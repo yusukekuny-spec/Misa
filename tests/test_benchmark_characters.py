@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 bench = runpy.run_path(str(Path(__file__).resolve().parents[1]/"tools"/"benchmark_characters.py"))
+make_glb = runpy.run_path(str(Path(__file__).parent/"fake"/"glb_tools.py"))["make_glb"]
 main = bench["main"]
 
 
@@ -29,6 +30,7 @@ class Campaign(unittest.TestCase):
         self.calls = 0
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
+        stack.enter_context(patch.object(Path,"home",return_value=self.root))
         stack.enter_context(patch.dict(main.__globals__, ROOT=self.root))
         stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
@@ -38,6 +40,19 @@ class Campaign(unittest.TestCase):
         self.calls += 1
         def arg(key):
             return cmd[cmd.index(key)+1]
+        ids = {k:options["env"]["MISA_BENCH_"+k.upper()] for k in ("job","stage","attempt")}
+        def finish(name,code):
+            row = dict(event="result",asset=name,ok=code==0,exit_code=code,
+                       status="quality_failed" if code else "done",**ids)
+            return subprocess.CompletedProcess(cmd,code,stdout=(json.dumps(row)+"\n").encode())
+        if "--recheck" in cmd:
+            name = arg("--recheck")
+            path = self.root/"assets"/name/"qa.json"
+            qa = json.loads(path.read_text())
+            self.assertEqual(options["env"]["MISA_BENCH_EXPORT"],qa["export_sha256"])
+            qa.update(godot={"ok":True},fails=[],verdict="pass")
+            path.write_text(json.dumps(qa))
+            return finish(name,0)
         self.assertIn("--master", cmd)
         self.assertIn("--no-rig", cmd)
         name = arg("--name")+f"_{self.calls:03d}"
@@ -55,7 +70,7 @@ class Campaign(unittest.TestCase):
                 hashes[view] = bench["digest"](p)
         def artifact(stem, folder="raw"):
             path = asset/folder/(name+stem+".glb")
-            path.write_bytes(b"glTF"+stem.encode())
+            make_glb(str(path),bad_index=self.mode=="corrupt")
             return bench["digest"](path)
         g = dict(engine=engine, precision=arg("--precision"), weights="weights", seconds=7,
                  res=int(arg("--res")), faces=int(arg("--faces")), texture_size=int(arg("--texture-size")))
@@ -69,13 +84,75 @@ class Campaign(unittest.TestCase):
                     master_triangles=5000, misa="test", comfyui="test")
         qa = dict(asset=name, verdict="pass", godot={"ok":True}, blender={"finished":True},
                   export={"triangles":500}, export_sha256=artifact("", "exports"))
+        if self.mode == "import":
+            qa.update(verdict="fail",godot={"ok":False},fails=["Godot could not import the model: error"])
+        if self.mode == "cancel":
+            main(self.args+["--cancel"])
         (asset/"qa.json").write_text(json.dumps(qa))
         (asset/"spec.json").write_text(json.dumps(spec))
-        row = json.dumps(dict(event="result", asset=name, ok=True))
-        return subprocess.CompletedProcess(cmd, 0, stdout=(row+"\n").encode())
+        return finish(name,4 if self.mode=="import" else 0)
 
     def report(self):
         return json.loads((self.output/"benchmark.json").read_text())
+
+    def test_terminal_contract(self):
+        ids = dict(job="job",attempt="a",stage="import")
+        row = dict(event="result",ok=True,status="done",exit_code=0,asset="asset",**ids)
+        line = json.dumps(row)
+        for bad in ([], [line,line], ["[]"], *([json.dumps({**row,k:v})] for k,v in
+                [("ok","false"),("ok",1),("stage",None),("attempt","stale"),("asset",None),
+                 ("job","other"),("placeholder",True),("exit_code",False)])):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bench["terminal"](bad,ids,0)
+
+    def test_locks_and_cancel(self):
+        self.output.mkdir()
+        with bench["claim"](self.output), self.assertRaises(SystemExit):
+            main(self.args+["--execute"])
+        device = self.root/".cache"/"misa"/"benchmark-device"
+        with bench["claim"](device), self.assertRaises(SystemExit):
+            main(self.args+["--execute"])
+        self.assertEqual(self.calls,0)
+        self.mode = "cancel"
+        self.assertEqual(main(self.args+["--execute"]),130)
+        self.assertEqual(main(self.args+["--execute"]),130)
+        self.assertFalse(self.report()["results"])
+        self.assertEqual(self.calls,1)
+        main(self.args+["--clear-cancel"])
+        self.mode = ""
+        self.assertEqual(main(self.args+["--execute"]),0)
+        self.assertEqual(len(list(self.output.glob("quarantine-*"))),1)
+
+    def test_corrupt_even_with_matching_digest(self):
+        self.mode = "corrupt"
+        self.assertEqual(main(self.args+["--execute"]),1)
+
+    def test_import_retry(self):
+        self.mode = "import"
+        args = self.args+["--execute","--variants","pixal3d:int8","--seeds","42"]
+        self.assertEqual(main(args),1)
+        self.assertIn("retry",next(iter(self.report()["results"].values())))
+        self.assertEqual(main(args),0)
+        self.assertEqual(self.calls,2)
+        self.assertEqual(next(iter(self.report()["results"].values()))["stage"],"import")
+
+    def test_crash_at_publication(self):
+        args = self.args+["--execute","--variants","pixal3d:int8","--seeds","42"]
+        for after in (False,True):
+            self.output = self.root/str(after)
+            args[1] = str(self.output)
+            def interrupt(path,data):
+                if path.name=="benchmark.json" and data["results"]:
+                    if after:
+                        bench["save"](path,data)
+                    raise KeyboardInterrupt
+                bench["save"](path,data)
+            count = self.calls
+            with patch.dict(main.__globals__,save=interrupt), self.assertRaises(KeyboardInterrupt):
+                main(args)
+            self.assertEqual(main(args),0)
+            self.assertEqual(self.calls-count,1 if after else 2)
+            self.assertEqual(len(self.report()["results"]),1)
 
     def test_dry(self):
         self.assertEqual(main(self.args), 0)
