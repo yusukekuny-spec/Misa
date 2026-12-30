@@ -46,6 +46,17 @@ class Holdout(unittest.TestCase):
     def run_trial(self):
         return evaluate(*self.assets, json.dumps(self.view).encode(), self.inputs)
 
+    def test_reviewed_coverage(self):
+        review=dict(regions=["Nose tip"],visibility={"Nose tip":"observed"})
+        self.view.update(side="right",landmarks={"Nose tip":[.46,30/90]},review=review)
+        result=self.run_trial()
+        self.assertEqual(result["diagnostic"]["observed"],1)
+        center=result["diagnostic"]["features"]["Nose tip"]["samples"][2]
+        self.assertAlmostEqual(center["delta_px"],result["contour"]["Nose tip"]["delta_px"])
+        self.assertEqual(center["before"]["outer"]["depth"],1)
+        review["visibility"]["Nose tip"]="occluded"
+        self.assertEqual(self.run_trial()["diagnostic"]["observed"],0)
+
     def test_opposing_changes(self):
         result = self.run_trial()
         counts = result["pixel_changes"]["full"]
@@ -163,3 +174,35 @@ class Holdout(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate profile"):
             evaluate_pair(*self.assets[:2], (self.assets[2], b""),
                           (reused, b""), self.inputs)
+
+
+class ContourOwnership(unittest.TestCase):
+    def test_foreground_hides_change(self):
+        from tools.character_lab import contour_diagnostics, profile_errors
+        import numpy as np
+        for side in ("left","right"):
+            a=np.array([[80.,40],[80,60],[60,50],[95,40],[95,60],[90,50]])
+            b=a.copy()
+            b[:2,0]-=6
+            if side=="left":
+                a[:,0]=100-a[:,0]
+                b[:,0]=100-b[:,0]
+            key="Upper lip"
+            marks={key:[.2 if side=="left" else .8,.5]}
+            faces=np.arange(6).reshape(2,3)
+            self.assertEqual(profile_errors(side,marks,100,faces,a,b)[key]["delta_px"],0)
+            for status in ("occluded","observed","ambiguous","missing"):
+                review={"regions":[key,"hair"],"visibility":{key:status}}
+                report=contour_diagnostics(side,marks,100,faces,a,b,[np.ones(6)]*2,review)
+                self.assertEqual(report["observed"],0)
+                rows=report["features"][key]["samples"]
+                self.assertEqual(len(rows),5)
+                self.assertNotIn("delta_px",rows[2])
+                self.assertEqual(rows[2]["diagnostic_delta_px"],6)
+                self.assertEqual(rows[2]["before"]["outer"]["triangle"],1)
+            review={"regions":[key],"visibility":{key:"observed"}}
+            report=contour_diagnostics(side,marks,100,faces[:1],a,b,[np.ones(6)]*2,review)
+            self.assertEqual(report["observed"],1)
+            self.assertEqual(report["features"][key]["samples"][2]["delta_px"],6)
+            with self.assertRaises(ValueError):
+                contour_diagnostics(side,marks,100,faces[:1],a,b,[np.zeros(6)]*2,review)

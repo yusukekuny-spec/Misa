@@ -7,7 +7,7 @@ import numpy as np
 from PIL import Image
 
 from tools import calibrate_views as calibration
-from tools.character_lab import profile_errors, scores
+from tools.character_lab import profile_errors, scores, contour_diagnostics
 
 
 def digest(blob):
@@ -92,7 +92,13 @@ def evaluate(original, candidate, reference, camera, inputs):
                     or not np.isfinite(xy).all() or (xy < 0).any() or (xy > 1).any()):
                 raise ValueError("expected normalized landmark")
         contour = profile_errors(view.get("side"), marks, size, faces, old, new)
-    return dict(contour=contour, camera_sha256=digest(camera), inputs=hashes,
+    diagnostic = None
+    if "review" in view:
+        if "landmarks" not in view:
+            raise ValueError("review needs landmarks")
+        depths = [vertices @ p[2,:3]+p[2,3] for vertices in (a,b)]
+        diagnostic = contour_diagnostics(view["side"],marks,size,faces,old,new,depths,view["review"])
+    return dict(diagnostic=diagnostic, contour=contour, camera_sha256=digest(camera), inputs=hashes,
                 pixel_changes=scores(target, before, after),
                 iou=[float(calibration.iou(target, m)) for m in (before, after)])
 
@@ -121,6 +127,10 @@ def evaluate_pair(original, candidate, left, right, inputs):
         results[side] = result
         for name in ("Nose tip", "Upper lip", "Chin"):
             delta = result["contour"].get(name, {}).get("delta_px")
+            if result["diagnostic"] is not None:
+                feature = result["diagnostic"]["features"][name]
+                delta = (feature["samples"][2]["delta_px"]
+                         if feature["status"] == "observed" else None)
             if delta is None:
                 unresolved.append((side, name))
             elif delta > 0:

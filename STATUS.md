@@ -7,3 +7,13 @@ M0 remains blocked in this workspace. No /dev/kfd or /dev/dri, PyTorch or verifi
 Strict swap preparation requires equal positions. Explicit align=True snaps a copied donor at or below tolerance and checks orientation, triangle quality, UV shape and contact. The downstream exact guard stays enabled. rigid_attachment_report measures shared seam gap separately from skull-local drift for rigid roots only.
 
 Synthetic regression fixtures cover 0, 0.05, 0.10 and 0.20 mm at 0.10 mm tolerance. A deliberately mixed root with zero seam gap drifts 23.667 mm during a 50 degree turn. This is not a real character measurement.
+
+Two synthetic styles, 21 matched samples each. Blender 4.3.2 peak position error under 1.1e-7 mesh units. Godot 4.8 CPU import compared 756 positions per style with error below 1.76e-6. These checks do not validate rendered likeness.
+
+## C · profile and hair evidence
+
+Optional camera JSON review.regions supplies one reviewed landmark label per triangle and review.visibility supplies a status per landmark. Inspect diagnostic.features for five scanlines per feature, outer and regional winners, triangle IDs and projective depth (not metres). Only observed samples receive delta_px. Diagnostic deltas on obscured surfaces cannot approve a fit.
+
+Both synthetic profiles expose a six-pixel hidden defect. Six archived trials replayed within 0.000001 px of legacy values. Both upper lips still regress. No reviewed anatomy inferred from those trials. tools/hair_overlay.py inspect_layers marks unexpected cover in orange and hidden hair in cyan on aligned depth layers. Missing depth is excluded.
+
+Next, capture authorized native control views and independently review anatomy and hair before any promotion.

@@ -166,6 +166,82 @@ def run(args):
     return summary
 
 
+def contour_diagnostics(side, marks, pixels, faces, before, after, depths, review):
+    """Supplement legacy scores with reviewed ownership and projective depth.
+
+    Depths are positive homogeneous denominators, not metric camera distances.
+    Unknown or obscured marks never contribute to observed coverage.
+    """
+    import numpy as np
+    if side not in ("left","right") or not isinstance(review,dict):
+        raise ValueError("invalid contour review")
+    tri = np.asarray(faces)
+    labels = review.get("regions")
+    visibility = review.get("visibility")
+    names = ("Nose tip","Upper lip","Chin")
+    if (not isinstance(labels,list) or len(labels)!=len(tri)
+            or any(not isinstance(t,str) or not t for t in labels)
+            or not isinstance(visibility,dict) or set(visibility)-set(names)
+            or any(v not in ("observed","missing","occluded","ambiguous")
+                   for v in visibility.values())):
+        raise ValueError("invalid reviewed regions or visibility")
+    labels = np.asarray(labels)
+    frames = []
+    for uv,z in zip((before,after), depths, strict=True):
+        z = np.asarray(z)
+        if (z.shape != (len(uv),) or not np.isfinite(z).all()
+                or np.any(z<=0) or not np.isfinite(uv).all()):
+            raise ValueError("invalid projection depth")
+        frames.append((uv[tri],z[tri]))
+
+    def sample(frame, y, name):
+        a,z = frame
+        b = np.roll(a,-1,axis=1)
+        i,j = np.nonzero((a[:,:,1]>y)!=(b[:,:,1]>y))
+        if not len(i):
+            return {"outer":None,"region":None}
+        t = (y-a[i,j,1])/(b[i,j,1]-a[i,j,1])
+        x = a[i,j,0]+t*(b[i,j,0]-a[i,j,0])
+        depth = 1/((1-t)/z[i,j]+t/z[i,(j+1)%3])
+        def winner(mask):
+            ids = np.flatnonzero(mask)
+            if not len(ids):
+                return None
+            extreme = (min if side=="left" else max)(x[ids])
+            ties = ids[np.abs(x[ids]-extreme)<=1e-8]
+            k = ties[np.argmin(depth[ties])]
+            tied = ties[np.abs(depth[ties]-depth[k])<=1e-8]
+            return dict(x=float(x[k]), triangle=int(i[k]), depth=float(depth[k]),
+                        region=str(labels[i[k]]), ambiguous=len(set(labels[i[tied]]))>1)
+        return dict(outer=winner(np.ones(len(i),bool)),region=winner(labels[i]==name))
+
+    rows={}
+    for name in names:
+        if name not in marks:
+            rows[name]={"status":"missing"}
+            continue
+        x,y = np.asarray(marks[name])*pixels
+        samples=[]
+        for offset in range(-2,3):
+            pair = [sample(frame,y+offset,name) for frame in frames]
+            status = visibility.get(name,"ambiguous")
+            if status=="observed":
+                if any(p["region"] is None for p in pair):
+                    status="missing"
+                elif any(p["outer"]["ambiguous"] or p["outer"]["region"]!=name for p in pair):
+                    status="ambiguous"
+            row=dict(offset=offset,status=status,before=pair[0],after=pair[1])
+            if all(p["region"] is not None for p in pair):
+                old,new = [abs(p["region"]["x"]-float(x)) for p in pair]
+                row["diagnostic_delta_px"]=new-old
+                if status=="observed":
+                    row["delta_px"]=new-old
+            samples.append(row)
+        rows[name]=dict(status=samples[2]["status"],samples=samples)
+    return dict(features=rows,observed=sum(x["status"]=="observed" for x in rows.values()),
+                requested=len(names))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("model","source","profile","destination"):
