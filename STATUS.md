@@ -29,3 +29,17 @@ Tests cover malformed or stale terminal data, competing locks, corruption, cance
 ## Repeatable attachment audit
 
 Run python tests/attachment_engines.py with Blender and Godot on PATH. Both engines sample the same 0–1 second reversal at 50 ms intervals. The fixture deliberately uses mixed roots and tests two styles including a 0.05 mm correction. The Blender head positions match exactly across styles. The separate A → B → A regression in test_patch_motion restores identical preview GLB bytes and preserves neutral head vertices. The original nine-sample Godot check also passes.
+
+## M0 camera preparation
+
+Use a private empty working directory and standalone direct GLB. Set MISA_ROOT to the absolute checkout, MODEL to the absolute GLB, OUT to a fresh absolute output directory and YAW to the verified front camera azimuth in degrees (+Z toward +X).
+
+```sh
+umask 077
+godot --headless --path . --script "$MISA_ROOT/tools/capture_character.gd" -- "$MODEL" "$OUT-plan" "$YAW" --plan
+godot --path . --resolution 1600x1200 --script "$MISA_ROOT/tools/capture_character.gd" -- "$MODEL" "$OUT" "$YAW"
+```
+
+The plan uses static visible mesh bounds. Check framing, orientation and actual scale before comparing. Profile names indicate camera offsets. The gameplay proxy is illustrative. Clay overrides transparency. Unlit preserves standard material textures. Keep the lit originals and compare against the game importer and matched Blender views separately. Only a completed capture.json with verified images is native evidence.
+
+Local regression run passed 312 tests in 30 available modules. python tests/capture_plan.py separately checked eight planned cameras, source digest, refusal to overwrite and rejection of headless capture on a synthetic GLB. The displayed capture path and real materials remain untested. No artistic approvals.
