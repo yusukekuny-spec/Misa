@@ -241,3 +241,18 @@ class AttachmentTests(unittest.TestCase):
             report=rigid_attachment_report(*self.parts(mixed=mixed),frames,skull=1)
             self.assertEqual(report["max_gap"],0)
             self.assertAlmostEqual(report["max_drift"]*1000,23.667 if mixed else 0,places=3)
+
+    def test_restore_style(self):
+        from tools.patch_motion import prepare_swap
+        from tools.hair_preview import build_preview, preview_glb
+        target = self.parts()
+        donor = self.parts(.00005)
+        donor[0][0].vertices[-1,2] += .01
+        original = target[1][0].vertices.copy()
+        def export(parts):
+            hair = prepare_swap(parts,target,[(i,i) for i in range(4)],tolerance=.0001,align=True)
+            return preview_glb(*build_preview(hair,target[1],scalp_material=2))
+        control = export(target)
+        self.assertNotEqual(export(donor), control)
+        self.assertEqual(export(target), control)
+        np.testing.assert_array_equal(target[1][0].vertices, original)

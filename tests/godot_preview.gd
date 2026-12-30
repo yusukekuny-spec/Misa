@@ -11,6 +11,8 @@ func _initialize():
     var ext = GLTFDocumentExtensionConvertImporterMesh.new()
     GLTFDocument.register_gltf_document_extension(ext)
     var folder = OS.get_cmdline_user_args()[0]
+    var args = OS.get_cmdline_user_args()
+    var samples = 21 if args.size() == 2 and args[1] == "21" else 9
     var scene = read_scene(folder.path_join("rig.glb"))
     root.add_child(scene)
     await process_frame
@@ -19,8 +21,8 @@ func _initialize():
     var skel = scene.get_node("Skeleton3D")
     var peak = 0.0
     var count = 0
-    for i in range(9):
-        player.seek(i/8.0, true)
+    for i in range(samples):
+        player.seek(float(i)/(samples-1), true)
         var reference = read_scene(folder.path_join("pose%d.glb" % i))
         for part in ["Hair", "Head"]:
             var node = skel.get_node(part)
@@ -50,6 +52,6 @@ func _initialize():
                     peak = maxf(peak, pos.distance_to(baked[v]))
                     count += 1
         reference.free()
-    print("Godot CPU skinning samples = 9, positions = ", count, ", max error = ", peak)
+    print("Godot CPU skinning samples = ", samples, ", positions = ", count, ", max error = ", peak)
     scene.free()
-    quit(0 if count == 324 and peak < 0.0001 else 1)
+    quit(0 if count == samples * 36 and peak < 0.0001 else 1)

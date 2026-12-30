@@ -25,3 +25,7 @@ One campaign lock and one conservative per-user device lock serialize participat
 Repeat the campaign command with --cancel in place of --execute to stop publication and further launches. The current worker may finish. Repeat with --clear-cancel when idle, then --execute to resume. Import-only retries require a sole Godot import failure and verified unchanged artifacts. The CLI repeats Godot QA without regenerating geometry. Campaigns from earlier code require a new folder.
 
 Tests cover malformed or stale terminal data, competing locks, corruption, cancellation, both sides of the publication boundary and failed imports. Worker tests use simulated generation. Hardware inference remains untested here.
+
+## Repeatable attachment audit
+
+Run python tests/attachment_engines.py with Blender and Godot on PATH. Both engines sample the same 0–1 second reversal at 50 ms intervals. The fixture deliberately uses mixed roots and tests two styles including a 0.05 mm correction. The Blender head positions match exactly across styles. The separate A → B → A regression in test_patch_motion restores identical preview GLB bytes and preserves neutral head vertices. The original nine-sample Godot check also passes.
