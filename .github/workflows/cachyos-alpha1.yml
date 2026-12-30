@@ -1,0 +1,25 @@
+name: Publish CachyOS alpha 1
+on:
+  push:
+    branches: [release/cachyos-0.2.0-alpha.1]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sha256sum -c Misa-0.2.0-alpha.1-CachyOS.tar.gz.sha256
+          mkdir smoke
+          tar -xzf Misa-0.2.0-alpha.1-CachyOS.tar.gz -C smoke
+          cd smoke/Misa-0.2.0-alpha.1-CachyOS
+          ./misa.sh --version | grep -Fx 'Misa 0.2.0-alpha.1'
+          ./misa.sh --help >/dev/null
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.2.0-alpha.1-cachyos --target 58839b6d402fed400970730c9d0d8b7e96d4256f --prerelease --title 'Misa 0.2.0-alpha.1 for CachyOS' --notes-file CACHYOS.md Misa-0.2.0-alpha.1-CachyOS.tar.gz{,.sha256}
