@@ -189,3 +189,55 @@ class MotionTests(unittest.TestCase):
             self.volume()
         hair.vertices[-3:,2] = 3
         self.assertEqual(self.volume(), 0)
+
+class AttachmentTests(unittest.TestCase):
+    @staticmethod
+    def parts(dx=0, mixed=False):
+        root = [.4, .6] if mixed else [0., 1.]
+        ring = [[.07,dx,0], [0,.07,0], [-.07,0,0], [0,-.07,0]]
+        faces = [[i,(i+1)%4,4] for i in range(4)]
+        faces += [[b,a,5] for a,b,_ in faces]
+        return split_with_attributes(ring+[[0,0,.1],[0,0,-.1]], faces, range(4),
+            point={"weights":[root]*4+[[0.,1.],[1.,0.]]},
+            corner={"uv":np.arange(48).reshape(8,3,2)/48},
+            face={"material":[0]*4+[1]*4})
+
+    def test_boundary(self):
+        from tools.patch_motion import prepare_swap
+        from tools.hair_preview import build_preview
+        target = self.parts()
+        for dx in (0.,.00005,.0001,.0002):
+            for align in (False,True):
+                donor = self.parts(dx)
+                args = (donor,target,[(i,i) for i in range(4)])
+                if dx > (.0001 if align else 0):
+                    with self.assertRaises(ValueError):
+                        prepare_swap(*args,tolerance=.0001,align=align)
+                else:
+                    hair = prepare_swap(*args,tolerance=.0001,align=align)
+                    build_preview(hair,target[1],scalp_material=2)
+                    np.testing.assert_array_equal(hair[1]["corner"]["uv"],donor[0][1]["corner"]["uv"])
+                self.assertEqual(donor[0][0].vertices[0,1],dx)
+
+    def test_invalid_alignment(self):
+        from tools.patch_motion import prepare_swap
+        for defect in ("nan","uv","weights","collapsed","flipped"):
+            donor=self.parts(.00005)
+            patch,attrs=donor[0]
+            if defect=="nan": patch.vertices[0,1]=np.nan
+            if defect=="uv": attrs["corner"]["uv"][0]=np.nan
+            if defect=="weights": attrs["point"]["weights"]=np.ones((5,1))
+            if defect=="collapsed": patch.vertices[-1]=[.07,0,0]
+            if defect=="flipped": patch.vertices[-1]=[.07,.000025,0]
+            with self.subTest(defect=defect), self.assertRaises(ValueError):
+                prepare_swap(donor,self.parts(),[(i,i) for i in range(4)],tolerance=.0001,align=True)
+
+    def test_rigid_control(self):
+        from tools.patch_motion import rigid_attachment_report
+        frames=np.tile(np.eye(3,4),(2,2,1,1))
+        c,s=np.cos(np.deg2rad(50)),np.sin(np.deg2rad(50))
+        frames[1,1,:2,:2]=[[c,-s],[s,c]]
+        for mixed in [True,False]:
+            report=rigid_attachment_report(*self.parts(mixed=mixed),frames,skull=1)
+            self.assertEqual(report["max_gap"],0)
+            self.assertAlmostEqual(report["max_drift"]*1000,23.667 if mixed else 0,places=3)

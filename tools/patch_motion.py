@@ -143,9 +143,10 @@ def check_clip(first, second, sample_pose, times, *, subdivisions, tolerance,
     return dict(samples=len(schedule), max_gap=gap)
 
 
-def prepare_swap(donor, recipient, correspondence, *, tolerance):
+def prepare_swap(donor, recipient, correspondence, *, tolerance, align=False):
     """Prepare a preview from two split_with_attributes results in one rig space.
 
+    Strict by default. align=True snaps a copy up to and including tolerance.
     correspondence pairs donor and recipient source vertex IDs on the cut.
     Return a copied hair pair for check_clip with recipient[1]. Synthetic
     IDs apply only to preview vertices. Keep original patches for provenance.
@@ -176,8 +177,65 @@ def prepare_swap(donor, recipient, correspondence, *, tolerance):
     target = _numeric(channels["point"]["weights"])
     if weights.ndim != 2 or target.ndim != 2 or weights.shape[1] != target.shape[1]:
         raise ValueError("expected common joint layout")
+    limit = _numeric(tolerance)
+    if limit.ndim or limit < 0 or type(align) is not bool:
+        raise ValueError("invalid alignment options")
+    original = _numeric(hair.vertices)
+    destination = _numeric(rest.vertices)[j]
+    distance = np.linalg.norm(original[i] - destination, axis=1)
+    if np.any(distance > limit) or (not align and not np.array_equal(original[i], destination)):
+        raise ValueError("unequal attachment roots")
+    for patch, data in ((hair, attrs), (rest, channels)):
+        uv = data.get("corner", {}).get("uv")
+        if uv is not None and _numeric(uv).shape != (len(patch.faces),3,2):
+            raise ValueError("invalid corner UVs")
+    if align:
+        snapped = original.copy()
+        snapped[i] = destination
+        faces = hair.faces[np.isin(hair.faces, i).any(axis=1)]
+        def normals(points):
+            x,y,z = points[faces].transpose(1,0,2)
+            longest = np.maximum.reduce([np.sum(edge**2,axis=1)
+                                         for edge in (x-y,y-z,z-x)])
+            n = _numeric(np.cross(y-x,z-x))
+            if np.any(np.linalg.norm(n,axis=1) <= longest*1e-8):
+                raise ValueError("thin attachment face")
+            return n
+        if np.any(np.sum(normals(original)*normals(snapped),axis=1) <= 0):
+            raise ValueError("attachment orientation changed")
+        hair.vertices = snapped
     weights[i] = target[j]
     attrs["point"]["weights"] = weights
     identity = np.tile(np.eye(3, 4), (1, weights.shape[1], 1, 1))
-    check_motion((hair, attrs), recipient[1], identity, tolerance=tolerance)
+    check_motion((hair, attrs), recipient[1], identity, tolerance=0, contacts=align, scalp=align, containment=align)
     return hair, attrs
+
+
+def rigid_attachment_report(hair, head, poses, *, skull):
+    """Report gap and drift separately for roots authored rigid, in mesh units.
+
+    Poses are bind-relative mesh-space transforms. Sample index refers to
+    the caller's time grid. Flexible attachments require a different policy.
+    """
+    matrices = _numeric(poses)
+    gap = check_motion(hair, head, matrices, tolerance=np.finfo(float).max)
+    if type(skull) is not int or not 0 <= skull < matrices.shape[1]:
+        raise ValueError("invalid skull index")
+    ids, i, _ = np.intersect1d(hair[0].source_vertices, head[0].source_vertices,
+                               return_indices=True)
+    roots = _numeric(hair[0].vertices[i])
+    weights = _numeric(hair[1]["point"]["weights"])[i]
+    report = {"max_gap": gap, "max_drift": -1.}
+    for index, pose in enumerate(matrices):
+        rotation = pose[skull,:,:3]
+        if (not np.allclose(rotation.T@rotation, np.eye(3), atol=1e-6, rtol=0)
+                or np.linalg.det(rotation) <= 0):
+            raise MotionError(index, "expected rigid skull")
+        transforms = (weights @ pose.reshape(len(pose),12)).reshape(-1,3,4)
+        moved = np.einsum("nij,nj->ni",transforms[:,:,:3],roots)+transforms[:,:,3]
+        local = np.linalg.solve(rotation,(moved-pose[skull,:,3]).T).T
+        distances = _numeric(np.linalg.norm(local-roots,axis=1))
+        k = int(distances.argmax())
+        if distances[k] > report["max_drift"]:
+            report.update(max_drift=float(distances[k]), sample=index, root=int(ids[k]))
+    return report
