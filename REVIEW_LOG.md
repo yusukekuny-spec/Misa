@@ -347,3 +347,16 @@ Still open: small shards behind the outer eye corner from 45 degrees, painted ey
    export and the rig's bake. Mixed or unreadable files are left alone and reported.
 Proof: `tests/real/run_relief.py` with real Blender 4.5.18 on a real raw character: relief agreement with the raw model 0.013
 with the code before this round, 0.998 with it. `test_relief.py` (4): standard, reversed, mixed and no tangents.
+
+## Round 25 (2026-12-31, 0.2.0-alpha.7, milestone 3: is a new head justified, and what may judge the sides)
+1. `tools/face_compare.py` measured one private character. Master to raw to static keeps 85 to 99 % of the small face shapes
+   (one brow 77 %), and static equals raw. **The rig's quad mesh loses the rest**: lips keep 64 %, the eye regions 70 and
+   79 %, nose 87 %; about 70 triangles describe both lips.
+   The master does have lids around a sunken eye surface, so an earlier reading ("lids closed") was wrong.
+2. Decision: **no replacement head for likeness.** Shape is lost at the rig's remesh, not in the reconstruction, so the
+   face needs more quads there. New geometry is needed only for what no stage has: eyes and a mouth that move.
+3. `tools/evidence.py` lists what shaped a character. All four views of the tested one were inputs to reconstruction and
+   paint: **independent side evidence is missing** and stays missing until the owner supplies an unused picture.
+   Its first crop test failed (0.954 against a limit of 0.965) because the scale steps were too coarse; it now searches between them.
+Proof: `test_face_compare.py` (3, relief of known height, strand in front, wrong raw model), `test_evidence.py` (4, copies, mirrors, crops,
+recoloured, new pictures).

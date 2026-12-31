@@ -57,3 +57,13 @@ Works on a copy. It needs the asset folder with its raw model, static export, pa
 Mesh, weights, skeleton, clips and size never change. The picture is the paint source, so a close front match proves nothing about likeness. Look at `face-preview.glb` from the side and under moving light. Known limits: the outer two picture pixels of a fringe may still blend, surfaces no picture shows keep an estimated colour, painted eyes cannot move, and lighting painted into the front picture stays in the texture.
 
 `tools/face_probe.py ASSET NEW_DIR [--candidate PREVIEW.glb]` draws what each face pixel shows: colour, clay, normals, UV layout, UV islands and a second surface close behind. Its `probe.json` prints the numbers for `capture_character.gd -- MODEL NEW_DIR YAW --face X Y Z SIZE`, which takes matched close-ups from ten cameras under four lights.
+
+## How much face does each stage keep?
+
+`python3 tools/face_compare.py ASSET NEW_DIR` lays the generator's full-detail master, the raw model, the static export and the rigged game model over each other by their recorded transforms and measures eyes, brows, nose, lips and cheeks from the front and 45 degrees to each side: distance, surface angle and `relief_kept`, the share of small shapes that survive. Pictures show clay above distance (red stands out further than the master, blue lies deeper, full colour at 3 mm). It needs the opt-in master (`spec.json` names it); without one the raw model is the reference.
+
+Read it this way. Relief lost between master and raw: ask the generator step for more faces. Lost between static and game: the rig's new quad mesh is too coarse there. Kept everywhere but still wrong: the generator made the wrong shape, and more triangles will not help.
+
+## Which pictures may judge a character?
+
+`python3 tools/evidence.py ASSET [--view oblique_left=PICTURE.png ...]` lists the pictures that reached reconstruction, painting or face fitting and compares extra ones with them. Copies, mirror images, crops and recoloured versions count as reused. A picture that was not used is reported as `unused`; whether it is truly independent is for the owner to say. A character made from front, left, back and right pictures has no independent side view until someone supplies one that no step has seen.
