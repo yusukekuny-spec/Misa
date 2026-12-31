@@ -360,3 +360,20 @@ with the code before this round, 0.998 with it. `test_relief.py` (4): standard, 
    Its first crop test failed (0.954 against a limit of 0.965) because the scale steps were too coarse; it now searches between them.
 Proof: `test_face_compare.py` (3, relief of known height, strand in front, wrong raw model), `test_evidence.py` (4, copies, mirrors, crops,
 recoloured, new pictures).
+
+## Round 26 (2026-12-31, 0.2.0-alpha.7, milestone 4: live eyes and lids on one head)
+1. `tools/live_eyes.py`: eye bones, balls and lids with two blend shapes, measured from the front picture.
+2. Thrown away on the way: joining the lids to the old skin's vertices one by one (generated skin is torn and strands are
+   welded to it: no single rim), one fixed ball size (it stuck out of the brow), and plain stretching of the lid (lashes smeared
+   over the whole closed lid; now the crease does the stretching).
+3. Naming the ball's mesh like its bone made Godot rename the bone. The meshes are `LeftEyeball` and `RightEyeball`.
+4. Tried and dropped: a bigger head for the rig's remesher (2.0 instead of 1.5), to keep more of lips and lids. Lips went from
+   70 to 72 % of the master's relief, one eye got worse, 9 % more triangles. Not worth it; `RIG_SCRIPT` is unchanged.
+5. The face pass no longer needs recognisable old paint when the shape itself shows nose and mouth. Found on a remake whose old
+   paint was refused.
+6. Checking with Blender 4.5 showed dark lines along texture seams that Blender 5.3.1 does not make. Real checks now use 5.3.1,
+   the version Misa downloads.
+Proof: `test_live_eyes.py` (6) on the made-up head; two builds of one private character in displayed Godot 4.8 (software Vulkan):
+12 poses, bones, blend shapes and picture back at neutral, `EYES CHECK PASS`; over the whole blink lids stay at least
+0.15 mm off the ball, no ball pixel visible when closed, eye corners do not move, the other eye does not move.
+Not proven: likeness and style. Only the owner can approve them.

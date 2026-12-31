@@ -67,3 +67,18 @@ Read it this way. Relief lost between master and raw: ask the generator step for
 ## Which pictures may judge a character?
 
 `python3 tools/evidence.py ASSET [--view oblique_left=PICTURE.png ...]` lists the pictures that reached reconstruction, painting or face fitting and compares extra ones with them. Copies, mirror images, crops and recoloured versions count as reused. A picture that was not used is reported as `unused`; whether it is truly independent is for the owner to say. A character made from front, left, back and right pictures has no independent side view until someone supplies one that no step has seen.
+
+## Eyes that move and lids that close (prototype)
+
+```bash
+./misa.sh --face-paint assets/character_001 /private/face_paint_001
+./misa.sh --live-eyes assets/character_001 /private/face_paint_001 /private/eyes_001
+```
+
+Works on a copy of the repainted model. The eye opening, the iris and the colours are measured on the front picture, the skin is cut open around each eye, a ball goes behind it and new lids lie on the old skin with their rim. Check `eyes.png` first: green is the opening, pink the iris. If they are off, correct the numbers in `eyes.json` and pass the file with `--shapes`.
+
+In Godot turn the bones `LeftEye` and `RightEye` (children of `Head`; local Y looks sideways, local X up and down, about 22 and 15 degrees each way) and set the blend shapes `blink_L` and `blink_R` of the mesh `Lids` from 0 to 1. L and R are the character's own sides. The clips do not touch eyes or lids, so walking and blinking run together.
+
+`report.json` gives, per eye, the smallest distance between lids and ball over the whole movement, how far the eye corners travel, and how many pixels of the ball stay visible at five steps of a blink. `tools/capture_eyes.gd` poses the model in a displayed Godot and checks that it returns to neutral.
+
+Limits: one front picture decides both eyes, a very large eye makes a thick lid (up to a millimetre of air so that a straight-line blink clears a round ball), there is no wet line, no lashes as geometry and no mouth. Lids carry the painted lashes with them.

@@ -341,9 +341,13 @@ def paint(model, raw, view, raw_view, source, landmarks, *, reviewed=None, size=
     # Where the features sit on the surface now, measured on the texture the export already has.
     old = probe.layers(model,view,box,1)
     grey = np.asarray(Image.fromarray(crop).convert("L"))
-    painted,matches = detail.fit_offsets(grey,np.asarray(Image.fromarray(old["rgb"]).convert("L")),
-                                       old["hit"]&(crop[:,:,3]>200),[tuple(map(int,local[k])) for k in detail.KEYS],d)
-    middle = np.median(painted,axis=0)
+    try:
+        painted,matches = detail.fit_offsets(grey,np.asarray(Image.fromarray(old["rgb"]).convert("L")),
+                                           old["hit"]&(crop[:,:,3]>200),[tuple(map(int,local[k])) for k in detail.KEYS],d)
+        middle = np.median(painted,axis=0)
+    except ValueError as exc:
+        # Old paint too broken to recognise. Fine as long as the shape itself shows where the features are.
+        painted,matches,middle = None,[str(exc)]*4,np.zeros(2)
 
     # The raw reconstruction names its own surfaces: its colours follow its shape exactly.
     big = probe.layers(raw,raw_view,box,s)
@@ -356,6 +360,7 @@ def paint(model, raw, view, raw_view, source, landmarks, *, reviewed=None, size=
         points,delta = (np.array([a[i] for a in anchors.values()]) for i in (0,1))
         reach = .3
     else:
+        require(painted is not None,"Neither the shape nor the old paint shows where the face is")
         points,delta,reach = np.array([local[k] for k in detail.KEYS],float),painted.astype(float),.45
     def moved(p):
         return np.asarray(p,float)+shifts(np.array([p],float)-shifts(np.array([p],float),points,delta,d,reach),points,delta,d,reach)[0]
@@ -537,10 +542,13 @@ def paint(model, raw, view, raw_view, source, landmarks, *, reviewed=None, size=
     doc["bufferViews"].append(dict(buffer=0,byteOffset=len(model.bin),byteLength=buf.tell()))
     model.bin.extend(buf.getvalue())
     review = dict(reference=np.where(ref[:,:,None]==0,40,np.array([[0,0,0],[90,200,90],[90,90,230],[220,70,70]])[ref]),
-                  surface=np.array([[40,40,40],[90,200,90],[90,90,230],[220,70,70]])[own][::s,::s])
+                  surface=np.array([[40,40,40],[90,200,90],[90,90,230],[220,70,70]])[own][::s,::s],
+                  # The face alone, with the skin continued behind the hair. tools/live_eyes.py paints lids from it.
+                  face=face_image+bias["skin"])
     placed = {k:dict(picture=(np.array(a)+box[:2]).tolist(),offset_px=o) for k,(a,o) in (anchors or {}).items()}
     zones = [((c+box[:2]+[0,.02*d]),np.array([.75,.5])*d) for c in pupils]
-    return dict(eyes=zones,placed_on="shape" if anchors else "old paint",anchors=placed,
+    align = dict(box=[int(v) for v in box],points=points.tolist(),delta=delta.tolist(),pupil_px=d,reach=reach)
+    return dict(eyes=zones,align=align,placed_on="shape" if anchors else "old paint",anchors=placed,
                 old_paint=dict(zip(detail.KEYS,matches)),labels=info,texels=int(use.sum()),filled_hidden=patched,
                 gutter=int(ok.sum()),size=[size,size],bias={k:v.tolist() for k,v in bias.items()},
                 shared_texels=dict(share=share,skipped=int((clash).sum()))),review
@@ -615,13 +623,13 @@ def run(folder, dest, labels=None, size=4096, relight=True):
     report.update(method="surface labels",original=model.digest,candidate=candidate.digest,visual_approval=False,raw_gap_m=gap,
                   settings=SETTINGS,inputs=dict(raw=raw.digest,static=static.digest,front=view["sha256"],
                       camera=sha((folder/"review/camera.json").read_bytes()),marks=sha((folder/"review/marks.json").read_bytes()),
-                      labels=sha(Path(labels).read_bytes()) if labels else None,camera_projection=view["projection"]),
+                      labels=sha(Path(labels).read_bytes()) if labels else None,camera_projection=view["projection"],camera_azimuth=view["azimuth_deg"]),
                   code={n:sha((here/n).read_bytes()) for n in ("face_paint.py","face_detail.py","face_probe.py","normal_rebuild.py","refine.py")},
                   evidence="The front picture is the paint source, so a closer front match is expected and proves nothing about likeness.")
     dest.mkdir(mode=0o700)
     (dest/"face-preview.glb").write_bytes(out)
     for name,a in review.items():
-        Image.fromarray(a.astype(np.uint8)).save(dest/f"labels-{name}.png")
+        Image.fromarray(np.clip(a,0,255).astype(np.uint8)).save(dest/("face-only.png" if name=="face" else f"labels-{name}.png"))
     (dest/"detail.json").write_text(json.dumps(report,indent=2))
     return report
 

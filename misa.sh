@@ -31,6 +31,10 @@ if [ "$1" = "--face-paint" ]; then
     shift
     exec "$PY" "$DIR/tools/face_paint.py" "$@"
 fi
+if [ "$1" = "--live-eyes" ]; then
+    shift
+    exec "$PY" "$DIR/tools/live_eyes.py" "$@"
+fi
 if [ "$1" = "--refine" ]; then
     shift
     exec "$PY" "$DIR/tools/refine.py" "$@"
