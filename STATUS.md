@@ -51,3 +51,9 @@ See [refinement instructions](docs/refinement.md). One private rig, independent 
 ## Offline refinement · hair
 
 A manually reviewed colour and region proposal plus an explicit lower ponytail selection produced three skinned objects. Godot 4.8 imported the original 55,942 triangles with 52 bones and all three loops. Separate editing is available. Segmentation accuracy, hidden scalp coverage and spring physics remain unverified.
+
+## Offline refinement · facial registration and integration
+
+The new face command measures reviewed patches on a calibrated static export. A private input-view trial found a common offset of 2 px right and 8 px down across both eyes, nose and lips. Both brows remained ambiguous. Check camera alignment before modifying likeness. No independent quality claim or automatic texture edits.
+
+The combined rig and hair trial preserved every sampled skinned position in Blender compared with the corrected unsplit control across idle, walk and run. 139 targeted tests across 17 modules passed. Review instructions in docs/refinement.md.

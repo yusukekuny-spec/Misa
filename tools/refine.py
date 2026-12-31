@@ -217,8 +217,7 @@ def rig(model, repair=False):
     return report
 
 
-def hair_proposal(model, palette, tolerance, bounds):
-    """Classify triangle interiors by base colour within an explicit Y-up box."""
+def texture(model):
     from PIL import Image
     import io
     d = model.doc
@@ -231,6 +230,145 @@ def hair_proposal(model, palette, tolerance, bounds):
     with Image.open(io.BytesIO(model.bin[start:start+view["byteLength"]])) as src:
         pixels = np.asarray(src.convert("RGBA"))
     uv = model.read(model.attrs["TEXCOORD_0"],"VEC2")
+    return pixels,uv
+
+
+def feature_offset(reference, rendered, valid, x, y, radius, search):
+    """Offset of painted feature relative to reference, in top-left pixel coordinates."""
+    h,w = reference.shape
+    if not (radius+search<=x<w-radius-search and radius+search<=y<h-radius-search):
+        return dict(status="outside")
+    def patch(a,i,j,r):
+        return a[j-r:j+r+1,i-r:i+r+1]
+    tpl = patch(reference,x,y,radius).astype(float)
+    tpl -= tpl.mean()
+    if tpl.std()<3:
+        return dict(status="low contrast")
+    r = radius+search
+    side = 2*radius+1
+    windows = np.lib.stride_tricks.sliding_window_view
+    good = windows(patch(valid,x,y,r),(side,side)).all(axis=(-2,-1))
+    if not good[search,search]:
+        return dict(status="occluded or missing")
+    candidates = windows(patch(rendered,x,y,r),(side,side)).astype(float)
+    candidates -= candidates.mean(axis=(-2,-1),keepdims=True)
+    norm = np.linalg.norm(candidates,axis=(-2,-1))*np.linalg.norm(tpl)
+    score = (candidates*tpl).sum(axis=(-2,-1))/np.maximum(norm,1e-8)
+    score[~good] = -2
+    j,i = np.unravel_index(score.argmax(),score.shape)
+    best = float(score[j,i])
+    yy,xx = np.indices(score.shape)
+    other = score[(xx-i)**2+(yy-j)**2>=9]
+    result = dict(correlation=best,center=float(score[search,search]))
+    if best<.65 or not len(other) or best-other.max()<.05:
+        return dict(result,status="ambiguous")
+    if max(abs(i-search),abs(j-search))==search:
+        return dict(result,status="search boundary")
+    return dict(result,status="matched",offset_px=[int(i-search),int(j-search)])
+
+
+def paint_crop(model, view, bounds):
+    """Rasterize original albedo with perspective-correct UVs and camera-space depth."""
+    pixels,uv = texture(model)
+    p = np.asarray(view["projection"],float)
+    require(p.shape==(3,4) and np.isfinite(p).all(),"Invalid projection")
+    hp = model.xyz@p[:,:3].T+p[:,3]
+    require((hp[:,2]>0).all(),"Camera intersects subject")
+    left,top,right,bottom = bounds
+    w,h = right-left,bottom-top
+    xy = hp[:,:2]/hp[:,2:]-[left+.5,top+.5]
+    # The homogeneous denominator is constant for an orthographic view.
+    depth = hp[:,2]
+    if np.linalg.norm(p[2,:3])<1e-10:
+        angle = np.deg2rad(view["azimuth_deg"])
+        depth = -(model.xyz[:,0]*np.sin(angle)+model.xyz[:,2]*np.cos(angle))
+    triangles = xy[model.faces]
+    near = np.full((h,w),np.inf)
+    rgb = np.zeros((h,w,3),np.uint8)
+    lo = np.ceil(triangles.min(1)).clip([0,0],[w,h]).astype(int)
+    hi = np.floor(triangles.max(1)).clip([-1,-1],[w-1,h-1]).astype(int)
+    for k in np.flatnonzero((hi>=lo).all(1)):
+        a,b,c = triangles[k]
+        matrix = np.stack((b-a,c-a),axis=1)
+        if abs(np.linalg.det(matrix))<1e-9:
+            continue
+        x0,y0 = lo[k]
+        x1,y1 = hi[k]
+        y,x = np.mgrid[y0:y1+1,x0:x1+1].reshape(2,-1)
+        st = (np.column_stack((x,y))-a)@np.linalg.inv(matrix).T
+        bary = np.column_stack((1-st.sum(1),st))
+        idx = model.faces[k]
+        weights = bary/hp[idx,2]
+        weights /= weights.sum(1,keepdims=True).clip(1e-15)
+        z = weights@depth[idx]
+        ok = (bary>=-1e-8).all(1)&(z<near[y,x])
+        x,y = x[ok],y[ok]
+        u,v = (weights[ok]@uv[idx]%1).T
+        rgba = pixels[(v*len(pixels)).astype(int),(u*pixels.shape[1]).astype(int)]
+        visible = rgba[:,3]>127
+        near[y[visible],x[visible]] = z[ok][visible]
+        rgb[y[visible],x[visible]] = rgba[visible,:3]
+    return rgb,np.isfinite(near)
+
+
+def face_review(model,args):
+    import io
+    from PIL import Image
+    require(set(model.doc["nodes"][model.node])<={"name","mesh"} and len(model.doc["nodes"])==1,
+            "Use a baked static mesh")
+    cal = json.loads(args.camera.read_bytes())
+    view = cal["views"][args.view]
+    source = args.reference.read_bytes()
+    require(cal["mesh_sha256"]==model.digest and view["sha256"]==hashlib.sha256(source).hexdigest(),
+            "Camera, model and reference must match")
+    marks = json.loads(args.marks.read_bytes())
+    require(isinstance(marks,dict) and marks and all(isinstance(pt,list) and len(pt)==2 and
+            all(type(v) is int for v in pt) for pt in marks.values()),"Expected named pixel pairs")
+    x,y = np.asarray(list(marks.values())).T
+    with Image.open(io.BytesIO(source)) as im:
+        w,h = im.size
+        require([w,h]==view["pixels"] and x.min()>=0 and x.max()<w and y.min()>=0 and y.max()<h,
+                "Invalid resolution or landmark")
+        box = (max(0,int(x.min())-40),max(0,int(y.min())-40),
+               min(w,int(x.max())+41),min(h,int(y.max())+41))
+        ref = im.crop(box).convert("RGBA")
+    image,valid = paint_crop(model,view,box)
+    render = Image.fromarray(image)
+    valid &= np.asarray(ref)[:,:,3]>127
+    grey = np.asarray(ref.convert("L"))
+    paint = np.asarray(render.convert("L"))
+    features = {}
+    for name,(i,j) in marks.items():
+        result = feature_offset(grey,paint,valid,i-box[0],j-box[1],args.radius,args.search)
+        if view["flags"] and result["status"]=="matched":
+            result.pop("offset_px")
+            result["status"] = "review camera"
+        features[name] = result
+    offsets = [r["offset_px"] for r in features.values() if "offset_px" in r]
+    common = None
+    if len(offsets)>=3:
+        delta = np.median(offsets,axis=0)
+        if (np.linalg.norm(offsets-delta,axis=1)<=4).mean()>=.75:
+            common = delta.tolist()
+            for r in features.values():
+                if "offset_px" in r:
+                    r["residual_px"] = (r["offset_px"]-delta).tolist()
+    sheet = Image.new("RGB",(ref.width*(3 if common else 2),ref.height))
+    sheet.paste(ref,(0,0))
+    sheet.paste(render,(ref.width,0))
+    if common:
+        shifted = render.transform(ref.size,Image.Transform.AFFINE,(1,0,common[0],0,1,common[1]),
+                                   resample=Image.Resampling.BILINEAR)
+        sheet.paste(shifted,(ref.width*2,0))
+    sheet.save(args.output/"alignment.png")
+    return dict(changed=False,reference_sha256=view["sha256"],camera_flags=view["flags"],
+                view=args.view,common_offset_px=common,features=features,marks=marks,radius=args.radius,search=args.search,
+                camera_sha256=hashlib.sha256(args.camera.read_bytes()).hexdigest())
+
+
+def hair_proposal(model, palette, tolerance, bounds):
+    """Classify triangle interiors by base colour within an explicit Y-up box."""
+    pixels,uv = texture(model)
     lo,hi = np.asarray(bounds,dtype=float).reshape(2,3)
     require(np.isfinite(bounds).all() and (lo<hi).all() and 0<tolerance<=255,"Invalid selection")
     vertices = model.xyz[model.faces]
@@ -364,7 +502,7 @@ def separate(model, plan):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode",choices=["rig","hair"])
+    parser.add_argument("mode",choices=["rig","hair","face"])
     parser.add_argument("source",type=Path)
     parser.add_argument("output",type=Path,help="Fresh private directory")
     parser.add_argument("--repair",action="store_true",help="Try a local skin-weight correction on a copy")
@@ -373,10 +511,29 @@ def main():
     parser.add_argument("--colours",nargs="+",help="Hair samples in RGB hex")
     parser.add_argument("--bounds",nargs=6,type=float,help="Minimum XYZ then maximum XYZ")
     parser.add_argument("--tolerance",type=float,default=40)
+    parser.add_argument("--camera",type=Path)
+    parser.add_argument("--reference",type=Path)
+    parser.add_argument("--view",choices=["front","left","right"],default="front")
+    parser.add_argument("--marks",type=Path,help="JSON of named [x,y] pixel centres")
+    parser.add_argument("--radius",type=int,default=10)
+    parser.add_argument("--search",type=int,default=8)
     args = parser.parse_args()
+    if args.mode=="face" and not (args.camera and args.reference and args.marks and
+                                  3<=args.radius<=24 and 3<=args.search<=16):
+        parser.error("face needs --camera, --reference, --marks, radius 3–24 and search 3–16")
+    if args.mode!="hair" and (args.parts or args.bounds or args.colours or args.island_limit):
+        parser.error("Hair selection options require hair mode")
+    if args.parts and (args.colours or args.bounds or args.island_limit):
+        parser.error("Pass either a reviewed parts file or a colour proposal")
+    if args.mode!="face" and (args.reference or args.camera or args.marks):
+        parser.error("Camera and reference options require face mode")
+    if args.repair and args.mode!="rig":
+        parser.error("--repair is rig-only")
     model = Model(args.source.read_bytes())
     args.output.mkdir(mode=0o700)
-    if args.mode=="hair":
+    if args.mode=="face":
+        report = face_review(model,args)
+    elif args.mode=="hair":
         require(not args.repair,"Repair the rig separately before splitting")
         if args.parts:
             report = separate(model,json.loads(args.parts.read_text()))
@@ -410,4 +567,7 @@ def main():
 
 
 if __name__=="__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError, KeyError, IndexError, TypeError, struct.error, ImportError) as exc:
+        raise SystemExit(f"Refinement stopped: {exc}") from exc

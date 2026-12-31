@@ -99,3 +99,35 @@ class Hair(unittest.TestCase):
         self.assertEqual(len(ids),12)
         self.assertEqual(clean_selection(m,[0],box,1),[])
         self.assertEqual(len(clean_selection(m,ids[1:],box,1)),12)
+
+
+class Face(unittest.TestCase):
+    def test_matching(self):
+        from tools.refine import feature_offset
+        image = np.random.default_rng(44).integers(0,255,(64,64),dtype=np.uint8)
+        ok = np.ones(image.shape,bool)
+        for dx,dy in ((-4,2),(3,-2),(0,0)):
+            paint = np.roll(image,(dy,dx),(0,1))
+            row = feature_offset(image,paint,ok,30,30,8,6)
+            self.assertEqual(row["offset_px"],[dx,dy])
+        ok[30,30] = False
+        self.assertNotIn("offset_px",feature_offset(image,image,ok,30,30,8,6))
+
+    def test_no_forced_match(self):
+        from tools.refine import feature_offset
+        flat = np.zeros((64,64))
+        ok = np.ones(flat.shape,bool)
+        for data in (flat,np.indices(flat.shape)[0]%2*255):
+            self.assertNotIn("offset_px",feature_offset(data,data,ok,30,30,8,6))
+        image = np.random.default_rng(1).integers(0,255,(64,64))
+        self.assertEqual(feature_offset(image,np.roll(image,6,1),ok,30,30,8,6)["status"],
+                         "search boundary")
+
+    def test_orthographic_depth(self):
+        from tools.refine import paint_crop
+        m = Model(make_glb())
+        view = dict(projection=[[20,0,0,20],[0,-20,0,30],[0,0,0,1]],azimuth_deg=0)
+        paint,valid = paint_crop(m,view,(0,0,40,40))
+        self.assertTrue(valid[20,20])
+        self.assertFalse(valid[0,0])
+        self.assertTrue(paint[20,20].any())

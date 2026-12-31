@@ -27,3 +27,16 @@ HairDeck motivates keeping authored shapes and future chain dynamics separate. T
 Review selection.png before the second command. Purple marks proposed triangles in four approximate projections. The depth sort is approximate and cannot prove attachment. Check brows, eyes, neck, back and similarly coloured clothes. The proposal uses a two-of-three interior vote in RGB space. Optional topology cleanup drops small islands and fills small enclosed holes within the box. The limit is measured in triangles.
 
 Edit the parts object to assign disjoint zero-based triangle IDs to names like Fringe and Ponytail. Use the same input bytes for both commands. Each mesh has its own compact attributes. Rigged parts retain identical joint weights and share the same skeleton. All parts share the original material. No holes are capped, so hiding or swapping parts may expose open surfaces. No spring motion is generated. Run weight repair before partitioning. Do not feed these multi-object candidates back to single-object tools.
+
+## Facial alignment
+
+Measure a baked static export using the same PNG and calibration that produced its view. Mark reference features in a JSON object, for example {"left pupil":[120,90],"right pupil":[182,90],"mouth":[151,143]}. Use zero-based pixel indices from the upper left of the original PNG. Mark visible features only.
+
+```bash
+python tools/calibrate_views.py /private/body.glb /private/kit /private/cameras
+./misa.sh --refine face /private/body.glb /private/face --camera /private/cameras/calibration.json --view front --reference /private/kit/hero_front.png --marks /private/marks.json --search 16
+```
+
+Inspired by AssetFurnace's local alignment approach, this diagnostic rasterizes the model's base colour and compares contrast-normalized reference patches against nearby painted features. The sheet shows reference, projected albedo and, when supported, a translated preview. Offsets are painted position minus reference position. A positive vertical offset points down. Matches at the search limit, flat patches, missing coverage and ambiguous peaks yield no displacement. A flagged camera suppresses matched offsets. A common offset requires three or more matches with 75% within four pixels of the median vector. Residuals subtract that vector.
+
+A coherent shift can come from framing, pose, projection, geometry or paint. The translated preview changes no asset. A z-buffer resolves the nearest surface but cannot verify that a visible patch belongs to a particular anatomical feature. Inspect the comparison and keep independent holdouts separate. These comparisons on input images are exploratory.
