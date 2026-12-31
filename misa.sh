@@ -23,6 +23,10 @@ if ! "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2>/
     pause
     exit 1
 fi
+if [ "$1" = "--face-detail" ]; then
+    shift
+    exec "$PY" "$DIR/tools/face_detail.py" "$@"
+fi
 if [ "$1" = "--refine" ]; then
     shift
     exec "$PY" "$DIR/tools/refine.py" "$@"

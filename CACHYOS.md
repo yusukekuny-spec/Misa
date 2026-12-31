@@ -1,6 +1,17 @@
-# Misa 0.2.0-alpha.5 for CachyOS
+# Misa 0.2.0-alpha.6 for CachyOS
 
-Fixes Alpha 4 self-update failures. Failed first-run downloads prompt for a retry on restart. The installer collects choices before executing the queue. Menu 1 accepts either a folder or a ZIP and passes each selected seed to reconstruction. Use menu 7 → 4 directly from Alpha 3 or Alpha 4.
+## Optional face detail preview
+
+After menu 1 finishes, run the following from the Misa folder, replacing the example asset ID and choosing a new output folder.
+
+```fish
+./misa.sh --face-detail assets/character_001 face_trial_001
+```
+
+Requires NumPy, Pillow and SciPy in the launcher Python. Works offline on a verified rig with a matching static export, front reference, camera and four estimated feature anchors from the review folder. Retain the whole asset directory. If a front pose lands at the yaw limit the tool retries a wider search and requires the same projection. It refuses weak, inconsistent or missing feature matches.
+
+Inspect face-preview.glb under different lighting and from both sides. The experimental tool transfers visible reference colour around the eyes, brows, nose and lips. It can bake lighting or expression into the texture. Dark fringes, glasses and stylized skin can confuse masking. The base colour map may increase from 2K to 4K. Mesh, height, rig, animation and original asset remain unchanged. This does not create movable eyes or rebuild facial geometry. The preview uses the original rig, independently of the hair preview. No automatic promotion.
+
 ## Update or install
 
 * On a Git installation, choose 7 → 4 and restart. Check with `./misa.sh --version`.
@@ -19,9 +30,9 @@ After the helper succeeds, run Misa and use 7 → 4 if still on Alpha 3. The hel
 * For a fresh installation, download the tar.gz and corresponding .sha256 into the same folder. In Fish run
 
 ```fish
-sha256sum -c Misa-0.2.0-alpha.5-CachyOS.tar.gz.sha256
-and tar -xzf Misa-0.2.0-alpha.5-CachyOS.tar.gz
-and cd Misa-0.2.0-alpha.5-CachyOS
+sha256sum -c Misa-0.2.0-alpha.6-CachyOS.tar.gz.sha256
+and tar -xzf Misa-0.2.0-alpha.6-CachyOS.tar.gz
+and cd Misa-0.2.0-alpha.6-CachyOS
 and ./misa.sh
 ```
 

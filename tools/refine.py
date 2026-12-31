@@ -267,7 +267,7 @@ def feature_offset(reference, rendered, valid, x, y, radius, search):
     return dict(result,status="matched",offset_px=[int(i-search),int(j-search)])
 
 
-def paint_crop(model, view, bounds):
+def paint_crop(model, view, bounds, *, uv_map=None, facing=None):
     """Rasterize original albedo with perspective-correct UVs and camera-space depth."""
     pixels,uv = texture(model)
     p = np.asarray(view["projection"],float)
@@ -283,6 +283,10 @@ def paint_crop(model, view, bounds):
         angle = np.deg2rad(view["azimuth_deg"])
         depth = -(model.xyz[:,0]*np.sin(angle)+model.xyz[:,2]*np.cos(angle))
     triangles = xy[model.faces]
+    if facing is not None:
+        normals = model.read(model.attrs["NORMAL"],"VEC3")
+        angle = np.deg2rad(view["azimuth_deg"])
+        facing_score = normals @ np.array([np.sin(angle),0,np.cos(angle)])
     near = np.full((h,w),np.inf)
     rgb = np.zeros((h,w,3),np.uint8)
     lo = np.ceil(triangles.min(1)).clip([0,0],[w,h]).astype(int)
@@ -306,6 +310,10 @@ def paint_crop(model, view, bounds):
         u,v = (weights[ok]@uv[idx]%1).T
         rgba = pixels[(v*len(pixels)).astype(int),(u*pixels.shape[1]).astype(int)]
         visible = rgba[:,3]>127
+        if facing is not None:
+            facing[y[visible],x[visible]] = weights[ok][visible] @ facing_score[idx]
+        if uv_map is not None:
+            uv_map[y[visible],x[visible]] = np.column_stack((u,v))[visible]
         near[y[visible],x[visible]] = z[ok][visible]
         rgb[y[visible],x[visible]] = rgba[visible,:3]
     return rgb,np.isfinite(near)

@@ -126,7 +126,7 @@ def iou(a, b):
     return float(np.count_nonzero(a & b) / max(1, np.count_nonzero(a | b)))
 
 
-def fit(points, triangles, target, view, original):
+def fit(points, triangles, target, view, original, *, wide=False):
     y, x = np.nonzero(target)
     height = y.max()-y.min()+1
     center = np.array([np.median(x)+.5, (y.min()+y.max()+1)*.5])
@@ -149,7 +149,9 @@ def fit(points, triangles, target, view, original):
         return iou(rendered, target), (yaw, fov, scale, dx, dy), p, rendered
 
     base = best = evaluate(az, 20)
-    for index, choices in [(1, (0, 10, 30, 40)), (0, (az-6, az-3, az+3, az+6)),
+    limit = 12 if wide else 6
+    angles = tuple(az+i for i in range(-limit,limit+1,3) if i)
+    for index, choices in [(1, (0, 10, 30, 40)), (0, angles),
                            (2, (.98, .99, 1.01, 1.02)), (3, (-4, -2, -1, 1, 2, 4)), (4, (-3, -1, 1, 3))]:
         for choice in choices:
             args = list(best[1])
@@ -165,7 +167,7 @@ def fit(points, triangles, target, view, original):
         flags.append("low silhouette overlap")
     if min(x.min(), y.min(), target.shape[1]-1-x.max(), target.shape[0]-1-y.max()) < 2:
         flags.append("possible crop")
-    if abs(yaw-az) == 6 or abs(dx) == 4 or abs(dy) == 3 or scale in (.98,1.02) or fov == 40:
+    if abs(yaw-az) == limit or abs(dx) == 4 or abs(dy) == 3 or scale in (.98,1.02) or fov == 40:
         flags.append("search boundary reached")
     return dict(pixels=list(original), grid=list(target.shape[::-1]), nominal_iou=base[0], fitted_iou=score,
                 upper_23pct_iou=iou(target[:split], rendered[:split]), azimuth_deg=yaw,
