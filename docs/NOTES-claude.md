@@ -209,3 +209,11 @@ Result: a 450 MB file that loads like an SD 1.5 checkpoint and makes flat-noise 
 - Pictures in the terminal: progress comes from ComfyUI's log; a websocket client would give exact node progress.
 - img2img / inpainting / upscaling recipes in menu 1 (today: through the GUI or a saved workflow).
 - GGUF diffusion models are refused with a pointer to ComfyUI's native formats (ComfyUI's own recommendation).
+
+## Normal maps from the reconstruction run the other way up (2026-12-31)
+The raw GLB's normal map is only right together with the TANGENT data in the same file: its bitangent runs down the
+picture (w is the opposite of the glTF standard on over 99 % of vertices, on four of four raw models looked at). Blender's importer drops
+TANGENT, so up to 0.2.0-alpha.6 every cleaned and rigged character had its small relief lit from the wrong side.
+`reversed_relief` in `BLENDER_SCRIPT` compares the file's tangents with the texture layout and turns the green channel when
+more than nine in ten triangles disagree. It judges the file, not the engine, so a fixed ComfyUI node is left alone.
+Characters made earlier keep the fault until they are checked again (menu 6, or `--recheck`) and rigged again; the raw model has all that is needed.

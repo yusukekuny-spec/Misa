@@ -341,3 +341,9 @@ reproduced byte for byte first, then both were captured in displayed Godot 4.8 w
 a graphics card). Full suite, `tests/capture_plan.py`.
 Dropped: overriding every rim texel by the raw label (made shards at the outer eye worse).
 Still open: small shards behind the outer eye corner from 45 degrees, painted eyes, no independent side picture.
+
+## Round 24 (2026-12-31, 0.2.0-alpha.7, milestone 2: relief the right way up, at its source)
+1. `BLENDER_SCRIPT` turns a reversed normal map at import (`reversed_relief`, `stand_relief_up`), before pictures, scaling,
+   export and the rig's bake. Mixed or unreadable files are left alone and reported.
+Proof: `tests/real/run_relief.py` with real Blender 4.5.18 on a real raw character: relief agreement with the raw model 0.013
+with the code before this round, 0.998 with it. `test_relief.py` (4): standard, reversed, mixed and no tangents.

@@ -126,6 +126,9 @@ Unit tests and fakes hide real bugs. After a change to the engine, server, API o
 7. After changes to `do_pictures` (colours and detail from the pictures, in `BLENDER_SCRIPT`): `BLENDER=<blender>
    GODOT=<godot> python3 tests/real/run_pictures.py misa.py <scratch dir> <a raw .glb from assets/<id>/raw>`; must end with
    `PICTURES CHECK PASS` (about a minute). It needs numpy in the Python that runs it.
+   Also after changes to how the clean-up imports or repaints textures: `BLENDER=<blender> GODOT=<godot> python3
+   tests/real/run_relief.py misa.py <scratch dir> <the same raw .glb>` compares the relief before and after the clean-up;
+   must end with `RELIEF CHECK PASS` (15 seconds; needs numpy, scipy and Pillow).
 8. After changes to `--jsonl`, `--cancel` or how programs are started: `python3 tests/real/run_addon.py misa.py
    <that folder> <scratch dir>` lets the real Godot run Misa like an add-on (whole run, two cancels, a hard kill); about
    6 minutes; must end with `ADDON CHECK PASS`.

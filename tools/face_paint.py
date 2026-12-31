@@ -167,7 +167,7 @@ def shifts(points, marks, delta, distance, reach=.45):
 def on_surface(crop, ref, big, own, marks, s):
     """Match the picture's features to the shape itself: nose base, mouth line and the dark eye patches.
 
-    The first detail pass measured where the old paint lay. That inherits any slip of the paint: on Sana 003 nose and
+    The first detail pass measured where the old paint lay. That inherits any slip of the paint: on one character nose and
     mouth were painted 12 pixels below the modelled ones. Returns (picture point, offset) pairs in picture pixels.
     """
     from scipy import ndimage as nd

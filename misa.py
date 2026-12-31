@@ -5457,7 +5457,78 @@ def do_import():
     meshes = [o for o in bpy.context.scene.objects if o.type == "MESH"]
     if not meshes:
         raise RuntimeError("the GLB has no mesh")
+    stand_relief_up()
     return meshes
+
+
+def reversed_relief(path):
+    """(reversed, standard) normal pictures by image index: do their own tangents run down the picture instead of up?
+    ComfyUI's baked normal maps do, and say so in TANGENT. Blender drops TANGENT on import and assumes the standard,
+    so without this every bump would be lit from the wrong side."""
+    with open(path, "rb") as f:
+        data = f.read()
+    n = int.from_bytes(data[12:16], "little")
+    doc = json.loads(data[20:20 + n])
+    base = 28 + n
+
+    def read(i, width):
+        a = doc["accessors"][i]
+        v = doc["bufferViews"][a["bufferView"]]
+        kind = {5121: "u1", 5123: "<u2", 5125: "<u4", 5126: "<f4"}[a["componentType"]]
+        if v.get("byteStride", 0) not in (0, width * np.dtype(kind).itemsize) or "sparse" in a or a.get("normalized"):
+            raise ValueError("an accessor layout this check does not read")
+        return np.frombuffer(data, kind, a["count"] * width, base + v.get("byteOffset", 0) + a.get("byteOffset", 0)).reshape(-1, width)
+
+    votes = {}
+    for mesh in doc.get("meshes", []):
+        for prim in mesh["primitives"]:
+            at = prim["attributes"]
+            slot = doc["materials"][prim["material"]].get("normalTexture") if "material" in prim else None
+            if slot is None or slot.get("texCoord", 0) or prim.get("mode", 4) != 4 or not {"TANGENT", "TEXCOORD_0", "NORMAL"} <= set(at):
+                continue
+            xyz, nrm, uv, tan = (read(at[k], w).astype(float) for k, w in (("POSITION", 3), ("NORMAL", 3), ("TEXCOORD_0", 2), ("TANGENT", 4)))
+            tri = (read(prim["indices"], 1)[:, 0] if "indices" in prim else np.arange(len(xyz))).reshape(-1, 3)
+            p, t = xyz[tri], uv[tri]
+            d1, d2 = t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]
+            facing = np.sign((np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]) * nrm[tri].sum(1)).sum(1))
+            # glTF counts v downwards: an upright triangle has a negative area here and needs w = +1.
+            want = -np.sign(d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]) * facing
+            got = np.sign(tan[tri, 3].sum(1))
+            image = doc["textures"][slot["index"]].get("source")
+            good, bad = votes.get(image, (0, 0))
+            votes[image] = good + int((want * got > 0).sum()), bad + int((want * got < 0).sum())
+    wrong = [i for i, (good, bad) in votes.items() if bad > 9 * good]
+    return wrong, [i for i in votes if i not in wrong]
+
+
+def stand_relief_up():
+    try:
+        wrong, right = reversed_relief(job["input"])
+    except (KeyError, IndexError, ValueError) as e:
+        rep["warnings"].append(f"could not check which way the normal map runs ({type(e).__name__}: {e})")
+        return
+    rep["relief_turned"] = 0
+    if wrong and right:
+        rep["warnings"].append("only some normal maps run the other way up; they were left as they are")
+    if not wrong or right:
+        return
+    done = set()
+    for mat in bpy.data.materials:
+        for node in (mat.node_tree.nodes if mat.node_tree else []):
+            if node.type != "NORMAL_MAP" or not node.inputs["Color"].links:
+                continue
+            source = node.inputs["Color"].links[0].from_node
+            img = getattr(source, "image", None)
+            if img is None or img.name in done:
+                continue
+            px = np.empty(img.size[0] * img.size[1] * 4, np.float32)
+            img.pixels.foreach_get(px)
+            px[1::4] = 1 - px[1::4]
+            img.pixels.foreach_set(px)
+            img.update()
+            img.pack()
+            done.add(img.name)
+    rep["relief_turned"] = len(done)
 
 
 @step("join")
