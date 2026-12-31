@@ -1,0 +1,36 @@
+name: Publish CachyOS Alpha 6
+on:
+  push:
+    branches: [release/cachyos-0.2.0-alpha.6]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      REVISION: d8dd1118269eb07451d8ffbf3d650188d000d7b7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Package exact tracked release
+        run: |
+          git checkout --detach "$REVISION"
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          bash package-cachyos.sh
+          name=Misa-0.2.0-alpha.6-CachyOS
+          sha256sum -c "$name.tar.gz.sha256"
+          tar -xzf "$name.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/$name"
+          python3 -m venv "$RUNNER_TEMP/testpy"
+          source "$RUNNER_TEMP/testpy/bin/activate"
+          python3 -m pip install --only-binary=:all: numpy pillow scipy
+          ./misa.sh --face-detail --help
+          python3 -I tests/run_tests.py misa.py test_firstrun.py test_menus.py test_review011.py test_alpha4.py test_face_detail.py test_calibrate_views.py test_refine.py
+      - name: Publish verified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.2.0-alpha.6-cachyos --target "$REVISION" --prerelease --title 'Misa 0.2.0-alpha.6 for CachyOS' --notes-file CACHYOS.md Misa-0.2.0-alpha.6-CachyOS.tar.gz{,.sha256}
