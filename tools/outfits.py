@@ -13,6 +13,7 @@ Pieces say what they are in their mesh's extras: {"misa": {"role": "garment"}}; 
 import argparse
 import hashlib
 import json
+import multiprocessing
 from pathlib import Path
 
 import numpy as np
@@ -273,27 +274,27 @@ def untouched(before, after, take=("garment","body")):
     return bad
 
 
-def hair_check(blob, clips, limit, step=.004, fps=15):
-    """Hair through clothes, each garment against each hair piece, also between frames."""
+def one_check(job):
+    blob,h,g,clip,step,fps = job
+    try:
+        r = clipping.check(blob,h,g,clip,fps=fps,step=step)
+    except ValueError as exc:
+        if "Everything already" in str(exc):
+            return dict(hair=h,garment=g,clip=clip,deepest_mm=None,note=str(exc))
+        raise
+    return dict(hair=h,garment=g,clip=clip,deepest_mm=round(r["worst_mm"],2),crossing_pairs=r["crossing_pairs"],
+                only_between_frames=r["only_between_frames"],designed_pairs=r["designed_pairs"])
+
+
+def hair_check(blob, clips, limit, step=.004, fps=15, run=map):
+    """Hair through clothes, each garment against each hair piece, also between frames. `run` may be a pool's map."""
     roles = pieces(blob)
-    rows = []
-    for g in (n for n,r in roles.items() if r=="garment"):
-        for h in (n for n,r in roles.items() if r=="hair"):
-            for clip in clips:
-                try:
-                    r = clipping.check(blob,h,g,clip,fps=fps,step=step)
-                except ValueError as exc:
-                    if "Everything already" in str(exc):
-                        rows.append(dict(hair=h,garment=g,clip=clip,deepest_mm=None,note=str(exc)))
-                        continue
-                    raise
-                rows.append(dict(hair=h,garment=g,clip=clip,deepest_mm=round(r["worst_mm"],2),crossing_pairs=r["crossing_pairs"],
-                                 only_between_frames=r["only_between_frames"],designed_pairs=r["designed_pairs"]))
+    rows = list(run(one_check,[(blob,h,g,c,step,fps) for g,r in roles.items() if r=="garment" for h,q in roles.items() if q=="hair" for c in clips]))
     worst = max((r["deepest_mm"] or 0 for r in rows),default=0)
     return dict(compatible=worst<=limit,worst_mm=worst,limit_mm=limit,checks=rows)
 
 
-def table(outfits, hair, clips=None, limit=6., step=.004, fps=15):
+def table(outfits, hair, clips=None, limit=6., step=.004, fps=15, run=map):
     """Every outfit with every hairstyle. `outfits` and `hair` are {label: file bytes}."""
     rows = []
     for a,x in outfits.items():
@@ -306,7 +307,7 @@ def table(outfits, hair, clips=None, limit=6., step=.004, fps=15):
             back = wear(both,y)
             changed = untouched(y,both)+[n for n,v in fingerprint(y).items() if fingerprint(back).get(n)!=v]
             names = clips or [c["name"] for c in Rig(both).d["animations"] if not c["name"].startswith("face-")]
-            row = hair_check(both,names,limit,step,fps)
+            row = hair_check(both,names,limit,step,fps,run)
             if changed:
                 row.update(compatible=False,reason="the swap changed "+", ".join(sorted(set(changed))))
             elif not row["compatible"]:
@@ -466,7 +467,8 @@ def main():
             args.output.write_bytes(after)
             print("Unchanged: "+", ".join(n for n,r in pieces(before).items() if r not in take))
         elif args.mode=="table":
-            rows = table({p.stem:p.read_bytes() for p in args.outfits},{p.stem:p.read_bytes() for p in args.hair},args.clips,args.limit_mm,args.step_mm/1000)
+            with multiprocessing.Pool() as pool:
+                rows = table({p.stem:p.read_bytes() for p in args.outfits},{p.stem:p.read_bytes() for p in args.hair},args.clips,args.limit_mm,args.step_mm/1000,run=pool.map)
             args.output.write_text(json.dumps(rows,indent=2))
             for r in rows:
                 print(f"{'yes' if r['compatible'] else 'NO ':3} {r['outfit']} with {r['hair']}"+(": "+r["reason"] if "reason" in r else f": deepest {r['worst_mm']} mm"))

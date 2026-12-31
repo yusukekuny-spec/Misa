@@ -1,6 +1,6 @@
 """Lighter copies of a combined character for the distance, in the same file and on the same skeleton.
 
-python3 tools/lod.py COMBINED.glb NEW_DIRECTORY
+python3 tools/lod.py COMBINED.glb NEW_DIRECTORY [--levels-mm 2.5 8]
 
 Points are only ever left out, never moved: every corner that stays keeps its place, picture coordinate, bone weights and
 blend shapes exactly. Lids, lips and the edge between hair and head are protected. Each level is measured against the full
@@ -255,9 +255,14 @@ def build(blob, levels=((.0025,"LOD1"),(.008,"LOD2"))):
             if "targets" in m.prim:
                 prim["targets"] = [{k:out.append_array(m.read(r,"VEC3")[ids],"VEC3",5126,34962) for k,r in t.items()} for t in m.prim["targets"]]
             doc["meshes"].append(dict({k:v for k,v in old.items() if k in ("weights","extras")},name=n+"_"+suffix,primitives=[prim]))
-            node = next(x for x in doc["nodes"] if x.get("name")==n)
+            home = next(i for i,x in enumerate(doc["nodes"]) if x.get("name")==n)
+            node = doc["nodes"][home]
             doc["nodes"].append(dict({k:v for k,v in node.items() if k in ("skin","translation","rotation","scale")},name=n+"_"+suffix,mesh=len(doc["meshes"])-1))
-            here = doc["nodes"].index(node)
+            here = home
+            # A blink or an open mouth goes on in the distance.
+            for clip in doc.get("animations",[]):
+                clip["channels"] += [dict(c,target=dict(c["target"],node=len(doc["nodes"])-1)) for c in clip["channels"]
+                                     if c["target"].get("node")==home and c["target"]["path"]=="weights"]
             parent, = [x["children"] for x in doc["nodes"] if here in x.get("children",[])] or [s["nodes"] for s in doc["scenes"] if here in s["nodes"]]
             parent.append(len(doc["nodes"])-1)
             f = weld[m.faces]                    # a triangle that is only a line shows nothing
@@ -295,11 +300,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("source",type=Path)
     parser.add_argument("output",type=Path)
+    parser.add_argument("--levels-mm",type=float,nargs="+",default=[2.5,8],help="Allowed average error of each level; smooth characters made of separate pieces want about 0.5 1.5 5")
     args = parser.parse_args()
     try:
         require(not args.output.exists(),"Use a new output folder")
         blob = args.source.read_bytes()
-        out,report = build(blob)
+        require(args.levels_mm==sorted(set(args.levels_mm)) and args.levels_mm[0]>0,"Give the levels from fine to coarse")
+        out,report = build(blob,tuple((mm/1000,f"LOD{i}") for i,mm in enumerate(args.levels_mm,1)))
         report.update(source=hashlib.sha256(blob).hexdigest(),candidate=hashlib.sha256(out).hexdigest())
         args.output.mkdir(mode=0o700)
         (args.output/"lod-preview.glb").write_bytes(out)

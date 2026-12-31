@@ -99,5 +99,20 @@ class Lod(unittest.TestCase):
             lod.build(out)
 
 
+class Blinks(unittest.TestCase):
+    def test_shapes_keep_moving_in_the_distance(self):
+        from tests.test_outfits import character as pieces
+        from tools import assemble
+        m = refine.Model(pieces(), "Face")
+        assemble.face_clip(m)
+        out, report = lod.build(m.encode(), ((.0004, "LOD1"), (.002, "LOD2"), (.02, "LOD3"))[:2])
+        self.assertEqual(list(report["levels"]), ["LOD1", "LOD2"])
+        doc = refine.Model(out, "Face").doc
+        clip = next(a for a in doc["animations"] if a["name"] == "face-check")
+        moved = {doc["nodes"][c["target"]["node"]]["name"]: c["sampler"] for c in clip["channels"] if c["target"]["path"] == "weights"}
+        self.assertEqual(set(moved), {"Face", "Face_LOD1", "Face_LOD2"})
+        self.assertEqual(len(set(moved.values())), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

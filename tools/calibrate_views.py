@@ -1,6 +1,6 @@
 """Fit cameras to a saved Misa static GLB and named PNG views. Requires NumPy and Pillow.
 
-python3 tools/calibrate_views.py STATIC.glb VIEWS.zip NEW_DIRECTORY
+python3 tools/calibrate_views.py STATIC.glb VIEWS.zip NEW_DIRECTORY [--fine]
 This is offline silhouette registration. The camera is an estimate conditioned on the mesh.
 The report's 3x4 matrices map glTF world [x,y,z,1] to [u*w,v*w,w] in source pixels.
 """
@@ -126,8 +126,8 @@ def iou(a, b):
     return float(np.count_nonzero(a & b) / max(1, np.count_nonzero(a | b)))
 
 
-def fit(points, triangles, target, view, original, *, wide=False, flat=False):
-    """`flat` keeps the camera orthographic."""
+def fit(points, triangles, target, view, original, *, wide=False, flat=False, fine=False):
+    """`flat` keeps the camera orthographic. `fine` goes on between the steps of the search."""
     y, x = np.nonzero(target)
     height = y.max()-y.min()+1
     center = np.array([np.median(x)+.5, (y.min()+y.max()+1)*.5])
@@ -160,6 +160,27 @@ def fit(points, triangles, target, view, original, *, wide=False, flat=False):
             trial = evaluate(*args)
             if trial[0] > best[0]+1e-6:
                 best = trial
+    if fine:
+        # Turn, distance and size pull on each other: try them together, in ever smaller steps, from more than one start.
+        from scipy.optimize import minimize
+        unit = np.array([2., 8., .01, 1., 1.])
+        low, high = (np.array(v, float) for v in ((az-limit, 0, .9, -8, -8), (az+limit, 0 if flat else 50, 1.1, 8, 8)))
+        starts = [best]
+        if not flat:
+            starts += [evaluate(best[1][0], f, *best[1][2:]) for f in (8., 35.) if abs(f-best[1][1]) > 6]
+        for start in starts:
+            if best[0] > .9975 and start is not starts[0]:
+                break
+            seen = [start]
+
+            def cost(x):
+                one = evaluate(*np.clip(x*unit, low, high))
+                seen[0] = max(seen[0], one, key=lambda r: r[0])
+                return 1-one[0]
+            x = np.array(start[1])/unit
+            simplex = np.vstack([x]+[x+d for d in np.eye(5)])
+            minimize(cost, x, method="Nelder-Mead", options=dict(initial_simplex=simplex, maxfev=160, xatol=.01, fatol=2e-5))
+            best = max(best, seen[0], key=lambda r: r[0])
     score, (yaw, fov, scale, dx, dy), p, rendered = best
     p[:2] *= (np.asarray(original)/target.shape[::-1])[:, None]
     split = int(y.min()+.23*height)
@@ -168,14 +189,18 @@ def fit(points, triangles, target, view, original, *, wide=False, flat=False):
         flags.append("low silhouette overlap")
     if min(x.min(), y.min(), target.shape[1]-1-x.max(), target.shape[0]-1-y.max()) < 2:
         flags.append("possible crop")
-    if abs(yaw-az) == limit or abs(dx) == 4 or abs(dy) == 3 or scale in (.98,1.02) or fov == 40:
+    if fine:
+        edge = abs(yaw-az) > limit-.05 or max(abs(dx), abs(dy)) > 7.9 or abs(scale-1) > .099 or fov > 49.5
+    else:
+        edge = abs(yaw-az) == limit or abs(dx) == 4 or abs(dy) == 3 or scale in (.98,1.02) or fov == 40
+    if edge:
         flags.append("search boundary reached")
     return dict(pixels=list(original), grid=list(target.shape[::-1]), nominal_iou=base[0], fitted_iou=score,
                 upper_23pct_iou=iou(target[:split], rendered[:split]), azimuth_deg=yaw,
                 equivalent_fov_deg=fov, projection=p.tolist(), flags=flags), rendered
 
 
-def run(model, source, output):
+def run(model, source, output, fine=False):
     if model.stat().st_size > 512 << 20:
         raise ValueError("Expected a static GLB under 512 MiB")
     data = model.read_bytes()
@@ -190,7 +215,7 @@ def run(model, source, output):
         if any(d["sha256"] == sha for d in report["views"].values()):
             raise ValueError("Duplicate reference view")
         target, original = foreground(data)
-        result, rendered = fit(points, triangles, target, view, original)
+        result, rendered = fit(points, triangles, target, view, original, fine=fine)
         report["views"][view] = dict(result, sha256=sha)
         colors = np.array([[24,30,42], [255,173,85], [81,187,239], [218,227,230]], np.uint8)
         previews[view] = Image.fromarray(colors[target.astype(int) + 2*rendered])
@@ -206,5 +231,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("model", "source", "output"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--fine", action="store_true", help="About a minute for each view; tools/camera_proof.py says how exact")
     for view, row in run(**vars(parser.parse_args()))["views"].items():
         print(view, "%.4f -> %.4f" % (row["nominal_iou"], row["fitted_iou"]), *row["flags"])

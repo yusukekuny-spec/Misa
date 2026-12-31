@@ -52,7 +52,9 @@ func run():
             levels[level]["from"] = float(mesh.get_meta("extras",{}).get("from_metres",0.0))
     var out = {"levels":{},"lines":root.size.y}
     var before = "full"
-    for level in ["LOD1","LOD2"]:
+    var lighter = levels.keys().filter(func(k): return k != "full")
+    lighter.sort()
+    for level in lighter:
         var d = levels[level]["from"]
         if d <= 0:
             problems.append(level + " has no distance")

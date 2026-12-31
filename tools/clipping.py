@@ -53,6 +53,12 @@ def crossing(s, t, slack=1e-5):
 def pairs(lo, hi, low, high):
     """Overlapping boxes, by a sweep over a grid of cells."""
     from scipy.spatial import cKDTree
+    # Most of two parts is nowhere near the other: keep only what reaches into the other's box.
+    near_a = np.flatnonzero(((lo<=high.max(0))&(hi>=low.min(0))).all(1))
+    near_b = np.flatnonzero(((low<=hi.max(0))&(high>=lo.min(0))).all(1))
+    if not len(near_a) or not len(near_b):
+        return np.zeros((0,2),int)
+    lo,hi,low,high = lo[near_a],hi[near_a],low[near_b],high[near_b]
     a,b = (lo+hi)/2,(low+high)/2
     ra,rb = np.linalg.norm(hi-lo,axis=1)/2,np.linalg.norm(high-low,axis=1)/2
     out = []
@@ -69,7 +75,10 @@ def pairs(lo, hi, low, high):
             j = ids[np.concatenate([f for f in found if len(f)]).astype(int)]
             ok = ((lo[i]<=high[j])&(hi[i]>=low[j])).all(1)
             out.append(np.column_stack((i[ok],j[ok])))
-    return np.concatenate(out) if out else np.zeros((0,2),int)
+    if not out:
+        return np.zeros((0,2),int)
+    out = np.concatenate(out)
+    return np.column_stack((near_a[out[:,0]],near_b[out[:,1]]))
 
 
 def sweep(first, second, faces, others, times, *, step=.002, allowed=(), slack=1e-5):

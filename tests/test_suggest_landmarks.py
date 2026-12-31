@@ -200,5 +200,63 @@ class OtherPoints(unittest.TestCase):
                 self.tool.score(json.loads(plan), dict(profile, identity="other"))
 
 
+def profile_picture(size=600, chin=True, lips=True, strand=False, flat=False):
+    """A face from her left, looking to the left, and where its points are."""
+    from PIL import Image, ImageDraw
+    from scipy.interpolate import PchipInterpolator
+    #  forehead, bridge, nose, under the nose, upper lip, mouth, lower lip, dent, chin, under it
+    y = [150, 240, 300, 318, 340, 352, 364, 380, 405, 430]
+    x = [205, 210, 160 if not flat else 206, 200, 184, 196, 190, 203, 200, 222]
+    if not lips:
+        x[4:7] = [201, 202, 203]
+    r = np.arange(150, 431)
+    edge = PchipInterpolator(y, x)(r)
+    k = 3
+    img = Image.new("RGB", (size*k, size*k), "#d0d0d0")
+    d = ImageDraw.Draw(img)
+    scale = lambda pts: [(a*k*size/600, b*k*size/600) for a, b in pts]
+    d.ellipse([v*k*size/600 for v in (190, 50, 480, 330)], fill="#3a2838")
+    d.polygon(scale([*zip(edge, r), (250, 442), (330, 420), (330, 150)]), fill="#d9b085")
+    d.polygon(scale([(315, 300), (420, 300), (420, 600), (315, 600)] if chin else [(150, 390), (420, 390), (420, 600), (150, 600)]), fill="#d9b085" if chin else "#203040")
+    if strand:
+        d.polygon(scale([(150, 100), (215, 100), (190, 420), (140, 420)]), fill="#3a2838")
+    return img.resize((size, size), Image.Resampling.LANCZOS), {"Nose tip": (160, 300), "Upper lip": (184, 340), "Lower lip": (190, 364), "Chin": (250, 442)}
+
+
+class FromTheSide(OtherPoints):
+    def look(self, turned=False, **kinds):
+        image, truth = profile_picture(**kinds)
+        tone = self.tool.lab(__import__("PIL.Image").Image.new("RGB", (1, 1), "#d9b085"))[0, 0]
+        if turned:
+            image, truth = image.transpose(0), {k: (600-x, y) for k, (x, y) in truth.items()}
+        found, missing = self.tool.side_features(image, "right" if turned else "left", tone)
+        self.assertEqual(set(found) | set(missing), set(self.tool.SIDE))
+        return {k: np.hypot(p[0]*600-truth[k][0], p[1]*600-truth[k][1]) for k, (p, _) in found.items()}, missing
+
+    def test_faces(self):
+        for turned in (False, True):
+            off, missing = self.look(turned)
+            self.assertFalse(missing)
+            self.assertLess(max(off.values()), 6, off)
+
+    def test_a_covered_eye_gives_no_points_at_all(self):
+        """Here: a strand over the whole outline."""
+        self.assertEqual(self.look(strand=True)[0], {})
+        self.assertEqual(self.look(flat=True)[0].keys()-{"Chin"}, set())
+
+    def test_missing_points_say_why(self):
+        off, missing = self.look(lips=False)
+        self.assertEqual(set(missing), {"Upper lip", "Lower lip"})
+        off, missing = self.look(chin=False)
+        self.assertIn("Chin", missing)
+        self.assertEqual(self.tool.side_features(profile_picture()[0], "left", None)[0], {})
+
+    def test_proposals_stay_apart_from_corrections(self):
+        plan = dict(schema=1, identity="a", view="left", proposed={"Nose tip": dict(point=[.27, .5], confidence=.7)}, missing={})
+        row = dict(landmarks={"Right pupil": [.4, .4], "Left pupil": [.6, .4]}, pixels=[100, 100])
+        profile = dict(identity="a", views=dict(front=row, left=dict(landmarks={"Nose tip": [.26, .5]}, pixels=[100, 100])))
+        self.assertAlmostEqual(self.tool.score(plan, profile)["worst"], .05)
+
+
 if __name__ == "__main__":
     unittest.main()

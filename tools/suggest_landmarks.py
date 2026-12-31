@@ -1,11 +1,11 @@
-"""Propose face points on a near-frontal head. Review the output with Load edits.
+"""Propose face points on a near-frontal head, and on her outline from the left and right. Review the output with Load edits.
 
 python3 tools/suggest_landmarks.py HEAD_DIRECTORY PROFILE_JSON NEW_JSON [--all]
 python3 tools/suggest_landmarks.py --score NEW.suggestions.json REVIEWED_PROFILE_JSON
 
-Only the front view is considered. Bright eye whites and a dark iris are required.
+The front view comes first. Bright eye whites and a dark iris are required.
 Pupil proposals are image landmarks, not a gaze or pose estimate. NEW_JSON gets the pupils; with --all also eye corners,
-nose, mouth and chin. NEW.suggestions.json keeps what was proposed, how sure it is, and why a point is missing. It is
+nose, mouth and chin, and from the sides nose tip, lips and chin (NEW.left.suggestions.json, NEW.right.suggestions.json). NEW.suggestions.json keeps what was proposed, how sure it is, and why a point is missing. It is
 never changed afterwards: --score compares it with the reviewed profile and writes the corrections beside it.
 """
 import argparse
@@ -225,7 +225,149 @@ def features(image, pair):
     return found, missing
 
 
-def head_picture(directory, profile):
+SIDE = ("Nose tip", "Upper lip", "Lower lip", "Chin")
+
+
+def skin_tone(image, pair):
+    """Lab colour of the face below the eyes in the front picture."""
+    import numpy as np
+    a, b = (np.array(pair[k]) for k in ("Right pupil", "Left pupil"))
+    d, size = np.linalg.norm(a-b), image.width
+    if d*size < 8:
+        return None
+    out = []
+    for middle in (a, b):
+        x, y = (middle+[0, .42*d])*size
+        r = max(1, int(.08*d*size))
+        out.append(np.asarray(lab(image))[int(y)-r:int(y)+r+1, int(x)-r:int(x)+r+1].reshape(-1, 3))
+    out = np.concatenate(out)
+    return np.median(out, axis=0) if len(out) else None
+
+
+def lab(image):
+    """CIE Lab of an sRGB picture."""
+    import numpy as np
+    c = np.asarray(image.convert("RGB"), float)/255
+    c = np.where(c <= .04045, c/12.92, ((c+.055)/1.055)**2.4)
+    xyz = c@np.array([[.4124, .2126, .0193], [.3576, .7152, .1192], [.1805, .0722, .9505]])/[.9505, 1, 1.089]
+    f = np.where(xyz > .008856, np.cbrt(xyz), 7.787*xyz+16/116)
+    return np.stack((116*f[..., 1]-16, 500*(f[..., 0]-f[..., 1]), 200*(f[..., 1]-f[..., 2])), -1)
+
+
+def side_features(image, view, tone):
+    """Points on the outline of a face seen exactly from her left or right: ({name: (normalized point, confidence)}, {name: why not}).
+
+    Nose tip and lips are where the outline stands out furthest. That spot belongs to this direction of view: turned a
+    little, another place of the skin takes its part, so do not treat it as one fixed point of the mesh. The chin is
+    where the outline turns under the jaw, as in the front view."""
+    import numpy as np
+    from scipy.ndimage import gaussian_filter1d, label
+    lost = lambda why, names=SIDE: ({}, {k: why for k in names})
+    size = image.width
+    if size < 256 or image.height != size:
+        return lost("the head is too small in the picture")
+    if tone is None:
+        return lost("the skin colour is not known; the front view needs both pupils")
+    pic = image.convert("RGBA")
+    if view == "right":                                          # she looks to the left from here on
+        pic = pic.transpose(0)
+    alpha, colour = np.asarray(pic)[..., 3], lab(pic)
+    if alpha.min() > 250:                                        # a flat background
+        edge = np.concatenate((colour[0], colour[-1], colour[:, 0]))
+        back = np.median(edge, axis=0)
+        solid = np.linalg.norm(colour-back, axis=2) > 9
+    else:
+        solid = alpha > 127
+    parts, count = label(solid)
+    if not count:
+        return lost("nothing in the picture")
+    solid = parts == np.bincount(parts[parts > 0]).argmax()
+    rows = np.flatnonzero(solid.any(1))
+    edge = np.full(size, np.nan)
+    edge[rows] = solid[rows].argmax(1)
+    # Which rows have skin just behind the outline? Light changes how bright it is, less its hue.
+    skin = np.zeros(size, bool)
+    turn = np.arctan2(tone[2], tone[1])
+    for r in rows:
+        x = int(edge[r])
+        c = np.median(colour[r, x+max(2, size//170):x+max(5, size//60)], axis=0)
+        far = abs(np.angle(np.exp(1j*(np.arctan2(c[2], c[1])-turn))))
+        skin[r] = np.hypot(*c[1:]) > .45*np.hypot(*tone[1:]) and far < .75 and c[0] > .4*tone[0]
+    runs, count = label(np.convolve(skin, np.ones(1+2*(size//80)), "same") > 0)
+    if not count:
+        return lost("no bare skin along the outline")
+    # The run with the nose: the one that stands out furthest and then goes back on both sides.
+    x = gaussian_filter1d(np.interp(np.arange(size), rows, edge[rows]), size/250)
+    best = None
+    for i in range(1, count+1):
+        r = np.flatnonzero((runs == i) & np.isfinite(edge))
+        if len(r) < .18*size:
+            continue
+        # A hanging strand is a jump of the outline, not a slope: stay between jumps.
+        cuts = np.flatnonzero(np.abs(np.diff(edge[r])) > .05*size)
+        for piece in np.split(r, cuts+1):
+            if len(piece) < .15*size:
+                continue
+            tip = [k for k in range(piece[0]+int(.03*size), piece[-1]-int(.08*size)) if x[k] <= x[max(0, k-size//20):k+size//20+1].min()+1e-9]
+            for k in tip:
+                up, down = x[max(piece[0], k-size//7):k].max()-x[k], x[k:k+size//9].max()-x[k]
+                if min(up, down) > .025*size and (best is None or up+down > best[0]):
+                    best = (up+down, k, piece)
+    if best is None:
+        return lost("no nose stands out from the outline: covered, or not seen from the side")
+    _, nose, piece = best
+    size_of = lambda k: [float((size-1-x[k] if view == "right" else x[k])+.5)/size, float(k+.5)/size]
+    found, missing = {"Nose tip": (size_of(nose), .7)}, {}
+    # Below it the outline goes back under the nose, then lips and chin stand out one after the other.
+    line = x[nose:piece[-1]+1]
+    # Under the jaw it goes back for good; the notches at the lips come forward again.
+    reach, after = int(.03*size), int(.12*size)
+    under = next((k for k in range(int(.08*size), len(line)-reach) if line[k+reach]-line[k] > .035*size
+                  and line[k+reach:k+after].min() > line[k]+.03*size), None)
+    # Take away the slope of the face, so that a receding chin still counts.
+    end = under or len(line)-1
+    fall = (line[end]-line[0])/end
+    line = line[:end+1]
+    limit = .0016*size
+    level = line-fall*np.arange(len(line))
+    bumps, low, high, going = [], 0, 0, "back"
+    for k in range(1, len(level)):
+        if going == "back":
+            if level[k] > level[high]:
+                high = k
+            elif level[high]-level[k] > limit:
+                going, low = "out", k
+        else:
+            if level[k] < level[low]:
+                low = k
+            elif level[k]-level[low] > limit:
+                bumps.append(low)
+                going, high = "back", k
+    if under is None:
+        missing["Chin"] = "the outline does not turn under the jaw"
+    else:
+        # Its lowest place: follow the underside away from the outline until it rises again or meets the neck.
+        r = nose+under
+        lowest = (r, x[r])
+        for c in range(int(x[r])+1, min(size, int(x[r]+.12*size))):
+            column = solid[r-size//50:, c]
+            end = r-size//50+(int(np.argmin(column)) if not column.all() else size)
+            if end > lowest[0]+.03*size or end < lowest[0]-.004*size:
+                break
+            if end >= lowest[0]:
+                lowest = (end, c)
+        found["Chin"] = [((size-1-lowest[1] if view == "right" else lowest[1])+.5)/size, lowest[0]/size], .5
+    bumps = [b for b in bumps if .035*size < b < end-.01*size]
+    if len(bumps) in (2, 3) and under is not None and not (.27 < bumps[0]/(lowest[0]-nose) < .52 and .42 < bumps[1]/(lowest[0]-nose) < .75):
+        return lost("what stands out along the outline does not sit like nose, lips and chin")
+    if len(bumps) in (2, 3):
+        found["Upper lip"], found["Lower lip"] = (size_of(nose+bumps[0]), .6), (size_of(nose+bumps[1]), .6)
+    else:
+        missing.update({k: "the outline does not show two separate lips" for k in ("Upper lip", "Lower lip")})
+    return found, missing
+
+
+def head_picture(directory, profile, view="front"):
     """The front crop of a checked head pack: (picture, source_box_xywh, source_pixels, sha256 of the crop)."""
     from PIL import Image
     directory = Path(directory)
@@ -236,21 +378,23 @@ def head_picture(directory, profile):
             or profile.get("coordinates") != "normalized image xy, origin top left"
             or set(manifest["views"]) != set(profile["views"]) or "front" not in profile["views"]):
         raise ValueError("The head pack does not match this reference profile")
-    for name, view in manifest["views"].items():
+    for name, one in manifest["views"].items():
         ref = profile["views"][name]
-        if view["source_sha256"] != ref["sha256"] or view["source_pixels"] != ref["pixels"]:
+        if one["source_sha256"] != ref["sha256"] or one["source_pixels"] != ref["pixels"]:
             raise ValueError("Source changed for " + name)
-    row = manifest["views"]["front"]
-    # Only read a sibling front PNG. A manifest cannot supply an arbitrary path.
+    if view not in manifest["views"]:
+        raise ValueError("The head pack has no view from the "+view)
+    row = manifest["views"][view]
+    # Only read a sibling PNG. A manifest cannot supply an arbitrary path.
     file = row["file"]
-    if Path(file).name != file or not file.endswith("_front.png"):
-        raise ValueError("Invalid front image name")
+    if Path(file).name != file or not file.endswith("_"+view+".png"):
+        raise ValueError("Invalid image name")
     path = directory / file
     if path.is_symlink() or path.stat().st_size > 80 << 20:
         raise ValueError("Expected a local head image under 80 MiB")
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != row["sha256"]:
-        raise ValueError("The front head crop changed")
+        raise ValueError("The head crop changed")
     x, y, side, sy = row["source_box_xywh"]
     w, h = row["source_pixels"]
     if (not all(type(z) is int for z in (x,y,side,sy,w,h)) or not 64 <= min(w,h) <= max(w,h) <= 8192
@@ -288,6 +432,23 @@ def propose(directory, profile):
     added = [k for k in names if k not in points]
     points.update({k:source[k] for k in added})
     return result, added
+
+
+def from_the_side(directory, profile, view):
+    """Like suggest() for the pictures of her left and right. The skin colour comes from the front view."""
+    front, (x, y, side, _), (w, h), _ = head_picture(directory, profile)
+    marks = profile["views"]["front"]["landmarks"]
+    names = ("Right pupil", "Left pupil")
+    pair = {k: [(marks[k][0]*w-x)/side, (marks[k][1]*h-y)/side] for k in names if k in marks}
+    if len(pair) < 2:
+        pair = pupil_pair(front) if front is not None else {}
+    tone = skin_tone(front, pair) if pair and front is not None else None
+    pic, (x, y, side, _), (w, h), digest = head_picture(directory, profile, view)
+    found, missing = side_features(pic, view, tone) if pic is not None else ({}, {k: "the head is too small in the picture" for k in SIDE})
+    out = dict(schema=1, identity=profile["identity"], view=view, picture_sha256=digest, proposed={}, missing=missing)
+    for k, (p, sure) in found.items():
+        out["proposed"][k] = dict(point=[(x+p[0]*side)/w, (y+p[1]*side)/h], confidence=sure)
+    return out
 
 
 def suggest(directory, profile):
@@ -329,10 +490,12 @@ def score(plan, profile):
         raise ValueError("These suggestions belong to another character")
     view = profile["views"][plan["view"]]
     marks, (w, h) = view["landmarks"], view["pixels"]
-    if not all(k in marks for k in ("Right pupil", "Left pupil")):
+    # From the side the eye distance cannot be seen; the pictures show her equally large.
+    front = profile["views"]["front"]
+    if not all(k in front["landmarks"] for k in ("Right pupil", "Left pupil")):
         raise ValueError("Mark both pupils first")
-    far = lambda a, b: math.hypot((a[0]-b[0])*w, (a[1]-b[1])*h)
-    d = far(marks["Right pupil"], marks["Left pupil"])
+    far = lambda a, b, w=w, h=h: math.hypot((a[0]-b[0])*w, (a[1]-b[1])*h)
+    d = far(front["landmarks"]["Right pupil"], front["landmarks"]["Left pupil"], *front["pixels"])*h/front["pixels"][1]
     if d <= 0:
         raise ValueError("Both pupils are at the same place")
     rows = {k: dict(proposed=v["point"], confidence=v["confidence"], reviewed=marks[k], off=round(far(v["point"], marks[k])/d, 4), reason="")
@@ -374,9 +537,19 @@ def main():
             if k not in points and ("pupil" not in k or k in added):
                 points[k] = v["point"]
                 added.append(k)
-    if plan:
-        for k, why in plan["missing"].items():
-            print(f"{k}: {why}")
+    sides = {}
+    if plan and args.all:
+        for view in ("left", "right"):
+            if view in result["views"]:
+                sides[view] = from_the_side(args.directory, profile, view)
+                points = result["views"][view].setdefault("landmarks", {})
+                for k, v in sides[view]["proposed"].items():
+                    if k not in points and all(0 <= t <= 1 for t in v["point"]):
+                        points[k] = v["point"]
+                        added.append(k+" from her "+view)
+    for name, one in {"": plan or {"missing": {}}, **sides}.items():
+        for k, why in one["missing"].items():
+            print(f"{k}{' from her '+name if name else ''}: {why}")
     if not added:
         print("No reliable additional pair. Original profile unchanged. No file written.")
         return
@@ -385,6 +558,9 @@ def main():
     if plan:
         with args.output.with_suffix(".suggestions.json").open("x", encoding="utf-8") as f:
             json.dump(plan, f, indent=2, allow_nan=False)
+    for view, one in sides.items():
+        with args.output.with_suffix("."+view+".suggestions.json").open("x", encoding="utf-8") as f:
+            json.dump(one, f, indent=2, allow_nan=False)
     print("Review in the reference editor with Load edits — " + ", ".join(added))
 
 
