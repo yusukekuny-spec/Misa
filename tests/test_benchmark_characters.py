@@ -178,6 +178,32 @@ class Campaign(unittest.TestCase):
         self.mode = ""
         self.assertEqual(main(self.args+["--execute"]), 0)
 
+    def test_two_people_with_the_same_seed_stay_apart(self):
+        args = self.args[:]+["--execute", "--variants", "pixal3d:int8", "--seeds", "42"]
+        self.assertEqual(main(args), 0)
+        first = self.report()
+        # Another person, in a kit of the same name, with the same seed.
+        for p in self.source.iterdir():
+            p.write_bytes(p.read_bytes()+b" someone else")
+        with self.assertRaises(SystemExit):
+            main(args)                                    # the old campaign does not take the new pictures
+        self.output = self.root/"second"
+        args[1] = str(self.output)
+        self.assertEqual(main(args), 0)
+        second = self.report()
+        (a,), (b,) = first["results"].values(), second["results"].values()
+        self.assertNotEqual(a["asset"], b["asset"])
+        # Point the second campaign at the first person's model: it is not accepted, and is made again.
+        before = {p: p.read_bytes() for p in (self.root/"assets"/a["asset"]).rglob("*") if p.is_file()}
+        b.update(asset=a["asset"], master_sha256=a["master_sha256"])
+        (self.output/"benchmark.json").write_text(json.dumps(second))
+        calls = self.calls
+        self.assertEqual(main(args), 0)
+        self.assertEqual(self.calls, calls+1)
+        done, = self.report()["results"].values()
+        self.assertNotIn(done["asset"], (a["asset"], None))
+        self.assertEqual({p: p.read_bytes() for p in before}, before)
+
     def test_rejects_missing_view_and_duplicates(self):
         with self.assertRaises(SystemExit):
             main(self.args + ["--seeds", "1", "1"])

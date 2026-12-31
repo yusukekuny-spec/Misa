@@ -4227,6 +4227,54 @@ def build_graph3d(models, p3, image, seed, prefix="misa-3d/asset", views=None):
     return n
 
 
+def graph_views3d(graph):
+    """{view: picture} that a 3D graph really gives the shape model, read back from its links. {"front": picture} for a
+    model that takes one picture."""
+    def picture(link):
+        """The LoadImage behind a link. More than one, or none, is an error."""
+        found, todo, seen = set(), [link], set()
+        while todo:
+            node = str(todo.pop()[0])
+            if node in seen:
+                continue
+            seen.add(node)
+            item = graph[node]
+            if item["class_type"] == "LoadImage":
+                found.add(item["inputs"]["image"])
+            todo += [v for v in item["inputs"].values() if isinstance(v, list) and len(v) == 2 and str(v[0]) in graph]
+        if len(found) != 1:
+            raise ValueError(f"a view of the 3D job comes from {len(found)} pictures")
+        return found.pop()
+    cond = [x for x in graph.values() if x["class_type"] in
+            ("Pixal3DMultiViewConditioning", "Pixal3DConditioning", "Trellis2Conditioning")]
+    if len(cond) != 1:
+        raise ValueError("the 3D job has no single place where the pictures enter")
+    inputs = cond[0]["inputs"]
+    if cond[0]["class_type"] == "Pixal3DMultiViewConditioning":
+        return {v: picture(inputs[v]) for v in MV_VIEWS if v in inputs}
+    return {"front": picture(inputs["image"])}
+
+
+def check_views3d(views):
+    """Refuse a set of named views that cannot be what it says: {view: file}. Returns pairs that are one picture: fine
+    for a crate, a mistake for a person. Names alone cannot show that left and right are exchanged; feet can (see
+    sheet_views)."""
+    unknown = sorted(set(views) - set(MV_VIEWS))
+    if unknown:
+        raise ValueError("unknown view: " + ", ".join(unknown) + " (use front, left, back, right)")
+    if "front" not in views:
+        raise ValueError("the front view is missing")
+    if len(views) < 2:
+        raise ValueError("several views need the front and at least one more")
+    seen, same = {}, []
+    for v, path in views.items():
+        sha = file_sha256(path)
+        if sha in seen:
+            same.append((seen[sha], v))
+        seen.setdefault(sha, v)
+    return same
+
+
 def saved_files(entry, kind="images"):
     """Paths of the files a finished prompt saved under Misa's outputs/ ('images' or '3d')."""
     out = []
@@ -4251,8 +4299,12 @@ def reconstruction_outputs(entry, master):
             raise RuntimeError(f"Expected one GLB from output node {node}")
         return files[0]
     game, dense = output("40"), output("100")
-    if os.path.samefile(game, dense):
-        raise RuntimeError("The master and game outputs share a file")
+    if os.path.samefile(game, dense) or file_sha256(game) == file_sha256(dense):
+        raise RuntimeError("The master and game outputs are the same model")
+    # Each save node writes under its own name (build_graph3d), so exchanged results show.
+    stem = lambda p: re.sub(r"_\d+_?\.glb$", "", os.path.basename(p), flags=re.I)
+    if stem(dense) != stem(game) + "_master":
+        raise RuntimeError(f"The master and game outputs are exchanged ({os.path.basename(dense)} came from the master node)")
     report = glb_info(dense)
     if not report["ok"] or not report.get("triangles"):
         raise RuntimeError("Invalid dense GLB from the shape decoder")
@@ -4722,6 +4774,10 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
     elif os.path.isfile(original):
         picture, views = one_figure(settings, original, multiview=multiview)
     try:
+        if views:
+            for a, b in check_views3d(views):
+                warn(f"The {a} and {b} views are the same picture. The model will be the same on both sides; if that is "
+                     "a mistake, leave one of them out.")
         image = stage_init_image(picture)
         staged_views = {v: stage_init_image(p) for v, p in (views or {}).items()}
     except (ValueError, OSError) as e:
@@ -4800,6 +4856,10 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
         if not port:
             return None
         g = build_graph3d(models, p3, image, seed, prefix=f"misa-3d/{aid}", views=staged_views)
+        reaches, wanted = graph_views3d(g), staged_views or {"front": image}
+        if reaches != wanted:
+            err("The 3D job would not get every picture in its place. Nothing was started.", code="bad_picture")
+            return None
         for nt in p3["notes"]:
             info(nt)
         label = {"pixal3d_mv": "Pixal3D multi-view", "pixal3d": "Pixal3D"}.get(unet_role, "TRELLIS.2")

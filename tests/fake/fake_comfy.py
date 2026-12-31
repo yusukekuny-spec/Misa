@@ -102,7 +102,7 @@ def run_job_3d(pid, graph):
         json.dump(graph, f)
     outputs = {}
     if "100" in graph and not mode.get("missing_master"):
-        master = "master_" + name
+        master = f"{os.path.basename(prefix)}_master_{COUNTER[0]:05d}_.glb"        # named by its own save node
         glb_tools.make_glb(os.path.join(OUT, sub, master), size=(.5, .8, .3), textured=False)
         outputs["100"] = {"3d": [{"filename": master, "subfolder": sub, "type": "output"}]}
     outputs["40"] = {"3d": [{"filename": name, "subfolder": sub, "type": "output"}]}
