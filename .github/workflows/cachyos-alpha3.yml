@@ -1,0 +1,46 @@
+name: Publish CachyOS Alpha 3
+on:
+  push:
+    branches: [release/cachyos-0.2.0-alpha.3]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      REVISION: eed504cdcf6ebac5544708f004668e8f14c6c386
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Package exact tracked release
+        run: |
+          cp upgrade-cachyos.py "$RUNNER_TEMP/"
+          git checkout --detach "$REVISION"
+          cp "$RUNNER_TEMP/upgrade-cachyos.py" .
+          bash package-cachyos.sh
+          sha256sum upgrade-cachyos.py > upgrade-cachyos.py.sha256
+      - name: Verify migration from both published archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for version in 1 2; do
+            name=Misa-0.2.0-alpha.$version-CachyOS
+            gh release download "v0.2.0-alpha.$version-cachyos" -p "$name.tar.gz*" -D "$RUNNER_TEMP"
+            (cd "$RUNNER_TEMP" && sha256sum -c "$name.tar.gz.sha256" && tar xzf "$name.tar.gz")
+            dest="$RUNNER_TEMP/$name"
+            mkdir -p "$dest/config" "$dest/assets"
+            echo keep > "$dest/assets/sentinel"
+            python3 -I upgrade-cachyos.py "$dest"
+            test "$(git -C "$dest" rev-parse HEAD)" = "$REVISION"
+            git -C "$dest" diff --exit-code HEAD
+            grep -Fx keep "$dest/assets/sentinel"
+            "$dest/misa.sh" --version | grep -Fx 'Misa 0.2.0-alpha.3'
+          done
+      - name: Publish verified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.2.0-alpha.3-cachyos --target "$REVISION" --prerelease --title 'Misa 0.2.0-alpha.3 for CachyOS' --notes-file CACHYOS.md Misa-0.2.0-alpha.3-CachyOS.tar.gz{,.sha256} upgrade-cachyos.py{,.sha256}
