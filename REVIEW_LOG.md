@@ -531,3 +531,54 @@ step of another character was refused.
 Not run: the ComfyUI and Blender checks, because `misa.py` changed in its version number only; anything on a graphics card.
 Still visible: thin flaps at the outer eye corners from the side, jagged hair at the cheek of 003, and jagged skin around the ears under
 the swapped hairstyle. All three come from the generated shape.
+
+## Round 40 (2026-12-31, 0.2.0-alpha.9, milestone 1: characters from separate pieces)
+1. New `tools/assemble.py` and `tools/outfits.py`: a character of pieces with roles on one skeleton; swap clothes or hair, fit clothes to another
+   body, compatibility table with every clip and moments between frames.
+2. `tools/clipping.py` also reads bone poses recorded in Godot (`tools/record_motion.gd`), so clothes are checked against the movement of the game.
+Proof: `test_outfits.py`: untouched pieces stay the same to the byte, putting the old piece back gives the old file. Private character: three
+outfits by two hairstyles, 0 mm crossing in every pair; run and walk recorded in Godot against vest, cape and shirt: 0 mm.
+Limit: a garment fitted to a broader body keeps the small overlaps it had and is a start for an artist, not a finished garment.
+
+## Round 41 (2026-12-31, 0.2.0-alpha.9, milestone 2: movement and speed)
+1. `hair_sway.gd` and `check_sway.gd` take several strands. New `tools/deformation.py` measures large turns; `tools/lod.py --levels-mm`, any
+   number of levels, face shapes on lighter copies too. New `tools/measure_speed.gd`.
+Proof: `test_deformation.py`, `test_lod.py`. Private character: three chains pass at 30, 60, 144 frames a second and with a stall. Wider
+shoulder, elbow and knee weights: folded area of a raised arm 8.0 to 0.8 square cm, of the run 8.7 to 3.6; the shoulder joint keeps 74 instead
+of 80 percent of its width.
+Limit: frame times were taken with a software renderer and say nothing about a graphics card.
+
+## Round 42 (2026-12-31, 0.2.0-alpha.9, milestone 3: cameras, side points, shape)
+1. `tools/calibrate_views.py --fine`, `tools/camera_proof.py`, side pictures in `tools/suggest_landmarks.py`, `tools/fit_views.py`.
+Proof: 64 known cameras: worst turn error 3 to 0.26 degrees, head in a view never searched 6.4 to 0.63 thousandths of the height. Nose, lips and
+chin right in 8 of 8 private side pictures. A head bent by 4 mm on purpose comes back to under 1 mm, also on the side kept back; the right
+head is left alone.
+Found on the way: the neck pulled the chin along, and a flat face got a nose. Both have tests.
+Limit: side points were tried on one person.
+
+## Round 43 (2026-12-31, 0.2.0-alpha.9, milestone 4: PC kit)
+1. `tests/pc/`: are all four pictures used (marker test), both 3D models with three seeds, weight formats, AMD stages, frame times in Godot.
+   `make_kit.py --private` adds the owner's pictures and character to a kit that never enters the repository.
+Proof: `test_pc.py`; a whole run with stand-ins for ComfyUI and the model. Not proven: anything on a real graphics card.
+
+## Round 44 (2026-12-31, 0.2.0-alpha.9, milestone 5: rights and training rehearsal)
+1. `tools/pools.py`: a private list of permitted uses. `tools/hair_pilot.py`: plan, drawing, training, judging, cost. Rules in `docs/training.md`.
+Proof: `test_pools.py`, `test_hair_pilot.py`. 200 drawn people, 1,400 pictures. People never seen: 0.944 against 0.920 for the fixed rule. Finished
+private character: 0.78 to 0.84 against 0.93 to 0.97. Decision: keep the fixed rule.
+Found on the way: seven views of one character were counted as seven people.
+
+## Round 45 (2026-12-31, 0.2.0-alpha.9, compared with the owner's pictures again)
+1. From the side the iris of the private character could not be seen, unlike in the pictures. The front of the eye is now slightly raised. At first
+   the half closed lid cut through it; the lid now clears it on its whole way.
+2. The front strand left a gap to the forehead in the side view; its back now reaches the forehead.
+Proof: looked at from six sides beside the pictures, and in 15 combinations of five directions of gaze with open, half closed and closed lids.
+Limit: the profile iris is still narrower than drawn.
+
+## Round 46 (2026-12-31, 0.2.0-alpha.9, release checks)
+1. All 68 test files pass.
+2. Real Godot 4.8 with private characters: `LOD CHECK PASS` with three lighter levels, `SWAY CHECK PASS` for the tail and both side locks, clean
+   import of five characters.
+3. The import check called a body changed whose hidden half has no triangles: Godot drops unused points. It now compares used points only.
+4. Whole figures beside the pictures: the waistband of one outfit was too narrow and was cut again after the picture.
+Not run: the ComfyUI and Blender checks, because `misa.py` changed in its version number only; anything on a graphics card.
+Still visible: narrow iris in exact profile, stiff hands in the resting pose, cloth pulled a little under a fully raised arm.

@@ -33,7 +33,8 @@ def expected(blob):
             m = refine.Model(blob,x["name"])
             material = m.doc["materials"][m.prim["material"]]
             pbr = material.get("pbrMetallicRoughness",{})
-            out["meshes"][x["name"]] = dict(triangles=len(m.faces),shapes=len(m.prim.get("targets",[])),low=m.xyz.min(0).tolist(),high=m.xyz.max(0).tolist(),
+            used = m.xyz[np.unique(m.faces)]   # points no triangle uses do not arrive, and are not missed
+            out["meshes"][x["name"]] = dict(triangles=len(m.faces),shapes=len(m.prim.get("targets",[])),low=used.min(0).tolist(),high=used.max(0).tolist(),
                                             pictures=[k for k,v in (("albedo_texture",pbr.get("baseColorTexture")),("normal_texture",material.get("normalTexture"))) if v])
             if not out["bones"] and "skin" in x:
                 names,bind = binds(m)

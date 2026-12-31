@@ -47,6 +47,30 @@ if [ "$1" = "--hair-locks" ]; then
     shift
     exec "$PY" "$DIR/tools/hair_locks.py" "$@"
 fi
+if [ "$1" = "--outfits" ]; then
+    shift
+    exec "$PY" "$DIR/tools/outfits.py" "$@"
+fi
+if [ "$1" = "--deformation" ]; then
+    shift
+    exec "$PY" "$DIR/tools/deformation.py" "$@"
+fi
+if [ "$1" = "--camera-proof" ]; then
+    shift
+    exec "$PY" "$DIR/tools/camera_proof.py" "$@"
+fi
+if [ "$1" = "--fit-views" ]; then
+    shift
+    exec "$PY" "$DIR/tools/fit_views.py" "$@"
+fi
+if [ "$1" = "--pools" ]; then
+    shift
+    exec "$PY" "$DIR/tools/pools.py" "$@"
+fi
+if [ "$1" = "--hair-pilot" ]; then
+    shift
+    exec "$PY" "$DIR/tools/hair_pilot.py" "$@"
+fi
 if [ "$1" = "--lineage" ]; then
     shift
     exec "$PY" "$DIR/tools/lineage.py" "$@"

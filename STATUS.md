@@ -1,5 +1,22 @@
 # Misa 0.2 engineering status
 
+## 0.2.0-alpha.9 (2026-12-31)
+
+| Area | State |
+|---|---|
+| Characters from separate pieces: opening mouth with teeth, 13 face shapes, clothes, hair, two bodies | one private character, three outfits, two hairstyles; waits for the owner's eye |
+| Swapping and fitting clothes, compatibility table | works; six combinations, nothing crosses in idle, walk and run |
+| Hair physics for several strands | passes in Godot at 30, 60 and 144 frames a second |
+| Large movements | measured; raised arm and bent knee made rounder; a fully raised arm still pulls at the top |
+| Camera search | proven with 64 known cameras; `--fine` |
+| Face points from the side, shape fitting | eight side pictures of one person; a wrong head repaired, a good one left alone |
+| Frame times, both 3D models, seeds, AMD stages | prepared in `tests/pc/`; needs the owner's graphics card |
+| Hunyuan3D | not included: needs the owner's licence decision |
+| Pictures never used for making the character | none; needs the owner |
+| Training | rules, private list and a rehearsal (docs/training.md); no real training |
+
+The sections below are older.
+
 ## 0.2.0-alpha.8 (2026-12-31)
 
 | Area | State |

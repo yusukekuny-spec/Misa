@@ -48,6 +48,11 @@ Optional, started by `misa.sh --<name>`, need NumPy/SciPy/Pillow, work on a copy
 | `identity.py`, `motion.py`, `clipping.py` | same person, shared clips, crossings | `Rig` |
 | `fresh_import.py`, `inventory.gd` | import into an empty Godot project | |
 | `paired_views.py` | matching colour, depth, normals, masks | |
+| `assemble.py`, `outfits.py` | characters from pieces with roles; swap, fit, compatibility table | `Character`, `pieces` |
+| `deformation.py` | large turns and clips: folds, stretch, joints, seams | `turned`, `stress` |
+| `camera_proof.py`, `fit_views.py` | camera search against known answers; face outline fitted, judged on kept-back pictures | `surface`, `fields` |
+| `record_motion.gd`, `measure_speed.gd` | bones as Godot moved them; frame times | |
+| `pools.py`, `hair_pilot.py` | what a picture may be used for; rehearsal of training | |
 
 ## Rules that keep it maintainable
 - **Folders:** only through `PATHS`. Tests call `PATHS.reset(tmp)`.

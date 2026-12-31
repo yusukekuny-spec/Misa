@@ -236,3 +236,11 @@ Characters made earlier keep the fault until they are checked again (menu 6, or 
   a new one, and never imports the engine.
 - Done instead: the job record of that section, as a reader (`tools/lineage.py`). It needs no change to the engine or to old reports.
 - Worth another look when a second generation backend is added, or when two people work on the engine at once.
+
+## Characters from pieces instead of repairing one surface (2026-12-31)
+- The mouth, clean clothes and a large fringe could not be cut out of a reconstruction: the inside does not exist. Building from pieces with one
+  skeleton solved all three. The scripts that build the private character stay private; `assemble.py` holds what any character can use.
+- An eye is a ball with a slightly raised front. On a plain ball the iris vanishes from the side, unlike in drawings. The closing lid has to clear
+  that front half way down too, because a face shape moves in a straight line.
+- Always compare with the pictures from the side as well: the front looked right long before the profile did.
+- The training rehearsal lost to the fixed rule on a finished character. Kept as evidence, not used anywhere.

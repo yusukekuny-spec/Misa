@@ -89,3 +89,7 @@
   Checks: full suite; real ComfyUI 0.50.0, Blender 5.3.1 and Godot 4.8 (see REVIEW_LOG round 34).
 - 2026-12-31: 0.2.0-alpha.8, review rounds 35 to 39. The owner said the eyes had lost quality: they now come from the picture. Hair regions, single
   locks, face points on other characters, lineage record. `misa.py` changed in its version only. Checks: full suite; Godot 4.8 (REVIEW_LOG round 39).
+- 2026-12-31: 0.2.0-alpha.9, review rounds 40 to 46. The owner asked for every objective of the handover. Characters from separate pieces, garments and
+  hairstyles that swap, a second body, compatibility table, large movements, finer cameras with a proof, face points from the side, shape fitting,
+  frame times, a wider PC kit, a list of permitted uses and a rehearsal of training. `misa.py` changed in its version only. Checks: full suite;
+  Godot 4.8 (REVIEW_LOG round 46).

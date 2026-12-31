@@ -218,3 +218,48 @@ The record holds signatures of the neutral face, the resting skeleton, the eyes 
 ## Matching pictures with depth and masks
 
 `./misa.sh --paired-views CHARACTER.glb NEW_DIRECTORY --id LABEL --without Hair` renders colour, depth, normals and part masks from the same cameras, with and without one part. Every file is read back: depth has to land on the mesh, and leaving a part out may change only the pixels where it was seen. A set that is not finished has no `index.json`. The plan says `training_allowed: false`; rights and approval are decided by people.
+
+## Characters from separate pieces
+
+A reconstructed character is one melted surface: the mouth cannot open and clothes cannot come off. The other way is to build a character from pieces that share one skeleton. `tools/assemble.py` is the workshop for that: `Character(SOURCE)` takes bones and clips from a rigged file, `bones`, `bone` and `swing` add chains and baked movement, `piece` adds a mesh with its picture, weights, face shapes and a role (body, face, eye, mouth, hair, garment), `encode` gives the file. The shapes themselves have to come from somebody: an artist, a licensed model or your own script. Any file with those roles works with the rest:
+
+```bash
+./misa.sh --outfits list CHARACTER.glb
+./misa.sh --outfits wear CHARACTER.glb OTHER.glb NEW.glb                 # the other one's clothes, or --take hair
+./misa.sh --outfits fit BODY.glb CHARACTER.glb NEW.glb                   # clothes made for one body on another
+./misa.sh --outfits table NEW.json --outfits A.glb B.glb --hair C.glb D.glb --limit-mm 3
+```
+
+A swap needs the same skeleton. Everything not swapped stays the same to the byte, and putting the old piece back gives the old file. `fit` moves each garment point with the skin below it and reports ease, stretch and points inside the body. `table` puts every hairstyle on every outfit, plays every clip, looks between frames too and says which pairs clash.
+
+## Large movements
+
+`./misa.sh --deformation CHARACTER.glb REPORT.json --clip range.glb` turns the head, lifts arms and legs, bends elbows and knees, and plays every clip. For each it reports folded triangles, stretch, how thin the joints get and how far seams open, with the bone and triangle numbers. `range.glb` plays the same turns for looking at. `--compare OLD_REPORT.json` lists what a change made better and worse. Wider weights round off a fold but make the joint thinner: compare both.
+
+## Hair in a running game
+
+`tools/hair_sway.gd` swings the chains `Hair_`, `HairL_` and `HairR_`. `tools/check_sway.gd -- FILE REPORT.json HairL_` tests one chain at 30, 60 and 144 frames a second, with a stall, a jump and a dash. `tools/record_motion.gd` writes what the bones did in Godot, and `--clipping ... --poses POSES.json` checks clothes against exactly that.
+
+## How long does a frame take?
+
+`godot --path EMPTY_PROJECT --script tools/measure_speed.gd -- CHARACTER.glb REPORT.json` draws 1, 8 and 24 walking characters, full and with lighter copies. The report names the graphics card; numbers from a software renderer are marked and mean nothing for a game. Smooth characters made of pieces want finer levels: `./misa.sh --lod FILE NEW --levels-mm 0.4 1.2 4`.
+
+## How exact is a fitted camera?
+
+`python3 tools/calibrate_views.py ... --fine` goes on between the steps of the search. `./misa.sh --camera-proof CHARACTER.glb REPORT.json --fine` draws outlines with 64 known cameras and measures the answer. On one private character the worst error in the turn fell from 3 to 0.3 degrees, and a view the search never saw fell from 6 to under 1 thousandth of the figure's height. Without `--fine` a camera may be off by more than the change you want to judge. Use one camera for both sides of a comparison.
+
+## Face points from the side
+
+`./misa.sh --suggest-landmarks HEAD PROFILE NEW --all` now also looks at the left and right picture: nose tip, lips and chin, where bare skin makes the outline. These places belong to the direction of view and are not fixed points of the mesh. Covered or unclear outlines give a reason and no point.
+
+## Bringing a head closer to pictures
+
+`./misa.sh --fit-views CHARACTER.glb JOB.json NEW_DIRECTORY` changes eight smooth measures of a face until its outline agrees with the pictures marked `fit`. Pictures marked `judge` are kept back: unless the head gets better there too, and no part of the face gets worse anywhere, nothing is written. Cameras are given and never moved. Eyes, mouth line and neck are held. It needs a character made of pieces.
+
+## Which picture may be used for what?
+
+`./misa.sh --pools ledger.json add PICTURE --id NAME --family PERSON --pool development --creator WHO --uses fitting,evaluation` keeps a private list. One person is in one pool, copies and crops of a picture cannot slip into another, nothing made from a picture is allowed more than the picture, and the final pool judges one finished model once. The list holds what the owner says; it does not know the law.
+
+## A rehearsal of training
+
+`./misa.sh --hair-pilot plan | render | train | judge` runs a small training from start to end with people drawn from random numbers: a frozen plan, people kept apart between training and test, matching pictures with masks and depth, a fixed rule to beat, and a decision that also needs pictures made elsewhere. `cost RATES.json` turns your own prices into the cost of one accepted result. It is a rehearsal: real training needs pictures with training rights and approval. See `docs/training.md`.
