@@ -57,8 +57,8 @@ class Hairstyle(unittest.TestCase):
         s = refine.Model(self.blob, "Scalp")
         r = np.linalg.norm(s.xyz[s.xyz[:, 1] > 1.33]-MID, axis=1)          # away from the narrow neck
         self.assertLess(r.max(), .125)
-        self.assertGreater(r.min(), .07)
-        self.assertLess(np.abs(np.median(r)-.11), .015)
+        self.assertGreater(r.min(), .08)
+        self.assertLess(np.abs(np.median(r)-.11), .012)
         self.assertGreater(s.xyz[:, 1].max(), 1.43)
         self.assertLess(self.report["rim_gap_mm"]["median"], 6)
         # Outside faces out, and it follows the head bone at the top.

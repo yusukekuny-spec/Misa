@@ -437,4 +437,6 @@ Limit: capsules stand for the body, so a strand can still touch a shoulder in wi
    refused at 14.8 mm: its fringe and ribbon pieces lie in the face, so the two faces cannot be matched.
 Proof: `test_hairstyle.py` (5): under the hair, facing out, nothing else changed, swap to another place and back to the same surface,
 refusals. Renders from five sides, hair shown and hidden, looked at.
+4. The first commit of this round went out with one failing test: the check that guarded the push read the output wrongly. The test was
+   right. The scalp lay 2 cm too deep on the made-up head; it now follows close hair, and the skeleton of two bones is handled.
 Limit: the scalp is a guess and lumpy where hair is close. It is for hiding holes, not for showing a bald head.

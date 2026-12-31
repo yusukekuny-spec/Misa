@@ -147,7 +147,7 @@ def scalp(blob, hair="Hair"):
     fit = np.linalg.lstsq(np.concatenate((a,np.eye(3)*30)),np.concatenate((1/known[seen]**2,np.full(3,30/np.median(known[seen])**2))),rcond=None)[0]
     prior = 1/np.sqrt((v**2@fit).clip(1/(.75*tall)**2,1/(.3*tall)**2))
     lap = diags(1/np.asarray(links.sum(1)).ravel())@links-diags(np.ones(n))
-    deep = np.where(np.isfinite(lid),np.minimum(lid-.02,.34*tall),0)      # a skull does not lie far below close hair
+    deep = np.where(np.isfinite(lid),np.minimum(lid-.02,np.nanmedian(lid[~seen])-.01),0)      # a skull does not lie far below close hair
     limit = np.where(np.isfinite(lid),lid-.004,np.inf)
     hold,goal = np.where(seen,10.,1e-4),np.where(seen,known,prior)
     for _ in range(6):
@@ -173,7 +173,7 @@ def scalp(blob, hair="Hair"):
     j,w = skinning(body)
     gap,near = cKDTree(body.xyz.astype(float)).query(p)
     follow = np.exp(-(gap/.012)**2)
-    dense = np.zeros((len(p),len(names)))
+    dense = np.zeros((len(p),max(4,len(names))))
     for k in range(4):
         np.add.at(dense,(np.arange(len(p)),j[near,k]),w[near,k]*follow)
     dense[:,head] += 1-follow
