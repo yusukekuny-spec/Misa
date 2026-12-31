@@ -96,7 +96,8 @@ class Sway(unittest.TestCase):
         total = np.column_stack([self.share(n) for n in ("Hair_1", "Hair_2", "Hair_3", "Hair_4")])
         tail = len(self.old.xyz)-40*14
         rows = total[tail:].reshape(40, 14, 4)
-        self.assertLess(np.abs(np.diff(rows, axis=0)).max(), .35)
+        # One row is a fifth of a bone here. Where the root's ramp and a bone's ramp overlap, a share may change by two fifths.
+        self.assertLess(np.abs(np.diff(rows, axis=0)).max(), .42)
 
     def test_refusals(self):
         with self.assertRaisesRegex(ValueError, "No loose tail"):
