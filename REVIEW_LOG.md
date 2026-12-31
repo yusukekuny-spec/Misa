@@ -427,3 +427,14 @@ pixel, `COMBINED CHECK PASS`; no folded triangle on three private characters exc
 Proof: `test_hair_sway.py` (5). Godot 4.8 on three private characters: `SWAY CHECK PASS` at 30, 60 and 144 frames per second and with a
 stall; at rest and after a jump under 1 mm, root drift 0. Looked at in a displayed run.
 Limit: capsules stand for the body, so a strand can still touch a shoulder in wild motion.
+
+## Round 31 (2026-12-31, 0.2.0-alpha.7, milestone 9: scalp and hairstyle swap)
+1. `tools/hairstyle.py scalp` closes the head under split hair. First version covered an eye (the hole for the moving eye looked like
+   hair) and grew spikes from crumbs of skin between strands; both were seen in renders and fixed.
+2. `swap` puts one character's hair on another. First version cut the fringe off, left a hole in the ponytail and let the scalp come
+   through; all three were seen in renders and fixed.
+3. A swap between two private characters worked (faces 4.5 mm apart), and the ponytail then swings (`SWAY CHECK PASS`). A third is
+   refused at 14.8 mm: its fringe and ribbon pieces lie in the face, so the two faces cannot be matched.
+Proof: `test_hairstyle.py` (5): under the hair, facing out, nothing else changed, swap to another place and back to the same surface,
+refusals. Renders from five sides, hair shown and hidden, looked at.
+Limit: the scalp is a guess and lumpy where hair is close. It is for hiding holes, not for showing a bald head.

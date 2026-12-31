@@ -43,6 +43,10 @@ if [ "$1" = "--hair-sway" ]; then
     shift
     exec "$PY" "$DIR/tools/hair_sway.py" "$@"
 fi
+if [ "$1" = "--hairstyle" ]; then
+    shift
+    exec "$PY" "$DIR/tools/hairstyle.py" "$@"
+fi
 if [ "$1" = "--refine" ]; then
     shift
     exec "$PY" "$DIR/tools/refine.py" "$@"

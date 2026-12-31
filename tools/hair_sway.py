@@ -103,6 +103,13 @@ def weights(dist, over, chosen, marks):
     return out
 
 
+def skull(points, joint):
+    """Middle and size of the head from the hair around it and the head joint: (centre, height of the head)."""
+    tall = float(points[:,1].max())-joint[1]
+    # Half way between the head joint and the crown.
+    return np.array([joint[0],joint[1]+.52*tall,np.median(points[points[:,1]>joint[1]+.4*tall,2])]),tall
+
+
 def build(model, part, bones):
     """Change the GLB in `model` (a view of one mesh of it). Returns a report."""
     d = model.doc
@@ -113,13 +120,10 @@ def build(model, part, bones):
     head = names.index("Head")
     inverse = model.read(skin["inverseBindMatrices"],"MAT4").reshape(-1,4,4).transpose(0,2,1).astype(float)
     bind = np.linalg.inv(inverse[head])
-    top = float(model.xyz[:,1].max())
     points,weld = np.unique(model.xyz,axis=0,return_inverse=True)
     weld = weld.ravel()
     points = points.astype(float)
-    # Skull: half way between the head joint and the crown, a little back from the joint's own depth.
-    tall = top-bind[1,3]
-    centre = np.array([bind[0,3],bind[1,3]+.52*tall,np.median(points[points[:,1]>bind[1,3]+.4*tall,2])])
+    centre,tall = skull(points,bind[:3,3])
     radius = .47*tall
     chosen,dist,over = tail(points,weld[model.faces],centre,radius,bind[1,3])
     joints,marks = chain(points,dist,chosen,bones)

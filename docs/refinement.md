@@ -103,7 +103,7 @@ Every layer is optional (eyes need their paint). To take one back, run it again 
 - *neck*: the most stretched edge;
 - *lids*: whether they stay on the skin and off the ball while the head turns, at three steps of a blink;
 - *carried_over*: every surviving triangle corner compared with the original (`changed` must be 0; `other_weights` counts the corners near the eyes that were given to the head bone);
-- *under_the_hair*: open edges once the hair is hidden. A generated character has no scalp under its hair, so this split is for moving or colouring the hair, not yet for swapping it.
+- *under_the_hair*: open edges once the hair is hidden. A generated character has no scalp under its hair until you add one (see *Another hairstyle*).
 
 `tools/check_combined.gd` plays all clips together with `face-check` in a displayed Godot and compares every bone with the original at the same moment.
 
@@ -125,3 +125,14 @@ The face repaint also takes characters from before Alpha 4, whose records hold n
 Needs a combined model with the hair split off. The longest piece of hair that leaves the back of the skull gets a chain of bones `Hair_1`, `Hair_2` and so on under `Head`. At rest nothing changes. Copy `tools/hair_sway.gd` into the Godot project (4.4 or later) and put it on a node in the character's scene: it sets up Godot's own `SpringBoneSimulator3D`, with neck, chest and spine as obstacles. Its settings are stiffness, drag, gravity and thickness. Call `reset()` after moving the character to another place in one go.
 
 `tools/check_sway.gd` turns the head and dashes sideways at 30, 60 and 144 frames per second and once with a stall of half a second, and checks shape at rest, swing, settling, jump with reset and the root staying on the head.
+
+## Another hairstyle
+
+```bash
+./misa.sh --hairstyle scalp /private/combined_001/combined-preview.glb /private/scalp_001
+./misa.sh --hairstyle swap /private/scalp_001/scalp-preview.glb /private/combined_002/combined-preview.glb /private/swap_001
+```
+
+`scalp` closes the head under the hair. It continues the visible head smoothly, stays under the hair, and is one plain colour near the hair's. It is a guess, because no picture shows the scalp.
+
+`swap` takes the hair of another combined character of the same person. It lays one face on the other, moves the hair along, copies its own texture, and draws the scalp in where the new hair lies closer. The rest of the character is compared corner by corner and must be unchanged. Dark clothes that a colour selection took for hair stay behind. It refuses heads that differ by more than 6 mm after fitting, and skeletons that lack a bone the hair hangs on. Going back means using the file you started from. Run `--hair-sway` after the swap, not before.
