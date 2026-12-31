@@ -164,3 +164,11 @@ The record holds signatures of the neutral face, the resting skeleton, the eyes 
 ## Import into an empty project
 
 `./misa.sh --fresh-import CHARACTER.glb NEW_DIRECTORY --godot /path/to/godot` imports the file into a new Godot project without any cache and compares meshes, pictures, bones, clips and blend shapes with what the file holds.
+
+## Parts that go through each other
+
+`./misa.sh --clipping CHARACTER.glb Hair BODY_NAME REPORT.json --clip run-loop` finds where one part goes through another while a clip plays, also between two frames. It reports the first moment, the deepest crossing, the longest unbroken time and whether it happens only between frames. What already crosses at rest is taken as the design. It reads the clips in the file, so a ponytail moved by Godot's simulator is judged in its resting shape.
+
+## Matching pictures with depth and masks
+
+`./misa.sh --paired-views CHARACTER.glb NEW_DIRECTORY --id LABEL --without Hair` renders colour, depth, normals and part masks from the same cameras, with and without one part. Every file is read back: depth has to land on the mesh, and leaving a part out may change only the pixels where it was seen. A set that is not finished has no `index.json`. The plan says `training_allowed: false`; rights and approval are decided by people.

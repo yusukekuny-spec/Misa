@@ -453,3 +453,17 @@ Limit: the scalp is a guess and lumpy where hair is close. It is for hiding hole
 Proof: `test_lod.py` (6), `test_identity.py` (4), `test_motion.py` (3), `test_fresh_import.py` (2, one with real Godot). `LOD CHECK PASS` in a
 displayed Godot 4.8 (software Vulkan); full and light looked at side by side.
 Limit: speed was not measured, because there is no graphics card here.
+
+## Round 33 (2026-12-31, 0.2.0-alpha.7, milestone 11: places, roles, clipping, paired pictures)
+1. `misa.py` reads each 3D job back before it starts (`graph_views3d`) and refuses it when a picture would not reach its place. Unknown
+   view names, a missing front and a single view in a set are refused. Two equal views were refused at first; existing tests
+   showed that this breaks symmetric objects, so it is now a clear warning.
+2. `reconstruction_outputs` also notices exchanged results and the game model saved under the master's name.
+3. Two people with the same seed and kit name stay apart in the benchmark; a model of the other person is not accepted.
+4. `tools/clipping.py` finds crossings with all corners clear and crossings between two frames. On a private character it found the
+   ponytail 2 to 7 mm in the back and right shoulder during the run clip, with the tail in its resting shape.
+5. `tools/paired_views.py` writes matching colour, depth, normals and masks; read back, depth is at most 0.02 mm off the mesh.
+Proof: `test_adapters.py` (6; all 24 orders of four views), `test_benchmark_characters.py` (10), `test_clipping.py` (5), `test_paired_views.py` (5),
+`test_3d.py` (54). One private set of pictures looked at.
+Limit: names cannot show that left and right pictures were exchanged. No model was run here, so whether Pixal3D really uses each view
+is not proven by this.

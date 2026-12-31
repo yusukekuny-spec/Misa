@@ -51,6 +51,14 @@ if [ "$1" = "--lod" ]; then
     shift
     exec "$PY" "$DIR/tools/lod.py" "$@"
 fi
+if [ "$1" = "--clipping" ]; then
+    shift
+    exec "$PY" "$DIR/tools/clipping.py" "$@"
+fi
+if [ "$1" = "--paired-views" ]; then
+    shift
+    exec "$PY" "$DIR/tools/paired_views.py" "$@"
+fi
 if [ "$1" = "--identity" ]; then
     shift
     exec "$PY" "$DIR/tools/identity.py" "$@"
