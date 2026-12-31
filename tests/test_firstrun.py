@@ -1,6 +1,6 @@
-"""The first start on a fresh PC: every question comes first, then install + model download run together without
-further answers, and Misa ends at the first prompt."""
+"""The first start on a fresh PC: every question comes first, then the confirmed queue runs without further input."""
 import builtins, io, os, tempfile, threading, time, unittest, contextlib
+from unittest.mock import patch
 import _load as L
 
 A = L.load_misa()
@@ -36,7 +36,7 @@ class FirstRunTest(unittest.TestCase):
         A.download_model_file = dl
         A.engine_installed = lambda: self.installed
         A.install_tool = lambda settings, tool, **k: self.events.append(("tool", tool, time.time())) or True
-        A.act_gpu_check = lambda *a, **k: self.events.append(("gpu-check", time.time()))
+        A.act_gpu_check = lambda *a, **k: self.events.append(("gpu-check", time.time())) or True
         A.clear = lambda: None
         self.hw = {"fingerprint": "abc", "cpu": {"name": "x"}, "ram": {"total_mb": 65536},
                    "gpus": [{"name": "Radeon RX 7900 XTX", "vendor": "amd", "vram_mb": 24576, "gfx": "gfx1100"}]}
@@ -50,6 +50,7 @@ class FirstRunTest(unittest.TestCase):
         asked = []
 
         def fake_input(prompt=""):
+            self.assertFalse(self.events, "prompt after setup started")
             asked.append(prompt)
             return next(feed)
         old = builtins.input
@@ -62,38 +63,46 @@ class FirstRunTest(unittest.TestCase):
             builtins.input = old
         return r, s, asked, out.getvalue()
 
-    def test_four_questions_then_unattended_to_first_prompt(self):
-        r, s, asked, out = self.run_first(["", "", "", ""])       # Enter x4
-        self.assertEqual(len(asked), 4, asked)                      # install? 3D set? tools? GPU check? - nothing after
-        self.assertIn("TRELLIS.2", out)
-        self.assertEqual(r, "1")                                    # straight into Picture to 3D
-        self.assertEqual(s["model"], "")                            # the 3D set is not a picture model
-        self.assertEqual(A.models_3d(s)[1], [])                     # all five 3D roles found
+    def test_confirmed_queue_runs_without_more_questions(self):
+        # Engine, TRELLIS, three optional variants, picture model, two tools, GPU, confirm.
+        with patch.object(A.shutil, "disk_usage") as disk:
+            disk.return_value.free = 100 * 2**30
+            r, s, asked, out = self.run_first(["y","y","n","n","n","n","y","y","y","y"])
+        self.assertEqual(len(asked), 10, asked)
+        self.assertIn("Confirm this queue", asked[-1])
+        self.assertIn("TRELLIS.2", asked[1])
+        self.assertIsNone(r)
+        self.assertTrue(A.RT.setup_finished)
+        self.assertEqual(s["wizard_fp"], "abc")
+        self.assertEqual(s["model"], "")
+        self.assertEqual(A.models_3d(s)[1], [])
         names = [e[0] for e in self.events]
         self.assertEqual([e[1] for e in self.events if e[0] == "tool"], ["blender", "godot"])
-        self.assertLess(names.index("install-end"), names.index("tool"))  # tools after the engine
+        self.assertLess(names.index("install-end"), names.index("tool"))
         self.assertEqual(names[-1], "gpu-check")
-        dl = [e for e in self.events if e[0] == "download"]
-        self.assertTrue(all(e[2] and e[3] for e in dl))             # quiet, in the background thread
-        start = next(e[1] for e in self.events if e[0] == "install-start")
-        end = next(e[1] for e in self.events if e[0] == "install-end")
-        self.assertLess(dl[0][1], end)                              # downloading while the engine installs
-        self.assertGreaterEqual(dl[0][1], start - 0.5)
+        self.assertTrue(all(e[2] for e in self.events if e[0] == "download"))
+        plan = A.load_json(A.setup_queue_path(), {})
+        self.assertEqual(plan["results"], dict.fromkeys(["engine","trellis2","blender","godot","check"],"done"))
 
     def test_small_card_gets_a_small_model_and_no_means_no(self):
         self.hw["gpus"] = [{"name": "GTX 1650", "vendor": "nvidia", "vram_mb": 4096, "compute_cap": "7.5"}]
         self.assertEqual(A.recommended_starter(self.hw)["id"], "sd15")
         self.hw["gpus"] = [{"name": "RTX 4060", "vendor": "nvidia", "vram_mb": 8188, "compute_cap": "8.9"}]
         self.assertEqual(A.recommended_starter(self.hw)["id"], "flux2_klein")
-        r, s, asked, out = self.run_first(["n", "n", "n", ""])      # no install, no 3D set, no tools, Enter to leave
+        r, s, asked, out = self.run_first(["n"] * 8)
         self.assertIsNone(r)
         self.assertEqual([e for e in self.events], [])
 
     def test_failed_install_asks_again_next_start(self):
         A.install_engine = lambda settings, hw: False             # e.g. the internet went away
-        r, s, asked, out = self.run_first(["", "n", "n", "n", ""])  # install yes, no 3D set, no tools, no check, Enter
+        r, s, asked, out = self.run_first(["y"] + ["n"] * 8 + ["y"])
         self.assertIsNone(r)
-        self.assertNotEqual(s.get("wizard_fp"), "abc")            # so the next start offers the install again
+        self.assertNotEqual(s.get("wizard_fp"), "abc")
+        A.install_engine = lambda settings, hw: True
+        _, resumed, prompts, _ = self.run_first(["y"])
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("Resume unfinished setup", prompts[0])
+        self.assertEqual(resumed["wizard_fp"], "abc")
 
 
 if __name__ == "__main__":

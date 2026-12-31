@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.2.0-alpha.4"
+MISA_VERSION = "0.2.0-alpha.5"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -11079,7 +11079,7 @@ def gate_candidate(path, tests_dir=None):
     r = subprocess.run([sys.executable, "-I", runner, path], capture_output=True, text=True, timeout=1800,
                        errors="replace", env=dict(os.environ, MISA_NO_DEBUG_LOG="1"))
     if r.returncode != 0:
-        return False, "its tests fail:\n" + (r.stdout + r.stderr)[-800:]
+        return False, "failed its tests:\n" + (r.stdout + r.stderr)[-800:]
     return True, out.strip()
 
 
@@ -12865,7 +12865,7 @@ def setup_execute(settings, hw, plan):
         warn("Setup incomplete: "+", ".join(failed)+". Resume with menu 12. See logs/setup-report.json")
     else:
         ok("Setup complete. See logs/setup-report.json")
-    settings["wizard_fp"] = hw["fingerprint"]
+    settings["wizard_fp"] = "" if failed else hw["fingerprint"]
     save_settings(settings)
     RT.setup_finished = True
 
@@ -12885,6 +12885,7 @@ def setup_wizard(settings, hw):
             return setup_execute(settings,hw,old)
     tasks = []
     backend = effective_backend(settings,hw)
+    info("Welcome to Misa")
     info("Choose everything first. Nothing downloads until final confirmation.")
     info(f"Installation folder: {PATHS.root}. Models: {PATHS.models}. Backend: {backend}.")
     installed = engine_installed()

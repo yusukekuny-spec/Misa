@@ -335,11 +335,11 @@ class MenuTakesAFolder(Base):
         for given in (d + "/", z, os.path.join(self.tmp, "nothing")):
             with mock.patch.multiple(A, ensure_engine=lambda *a: True, models_3d=lambda s: ({}, []), ready_3d=lambda s: True,
                                      offer_pixal3d=lambda s: None, ask_picture=lambda *a: given, pause=lambda *a: None,
-                                     ask=lambda q, default="": default,
-                                     make_3d=lambda s, h, pic, name=None: made.append((pic, name))), \
+                                     ask=lambda q, default="": "41,42" if q.startswith("Seeds") else default,
+                                     make_3d=lambda s, h, pic, name=None, seed=None: made.append((pic, name, seed))), \
                     contextlib.redirect_stdout(io.StringIO()) as out:
                 A.act_make3d(A.Settings(), {})
-        self.assertEqual(made, [(d + "/", "sana_rill"), (z, "sana_rill")])
+        self.assertEqual(made, [(pic, "sana_rill", seed) for pic in (d + "/", z) for seed in (41, 42)])
         self.assertIn("Not found", out.getvalue())
 
 

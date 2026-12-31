@@ -1,5 +1,6 @@
-# Misa 0.2.0-alpha.4 for CachyOS
+# Misa 0.2.0-alpha.5 for CachyOS
 
+Fixes Alpha 4 self-update failures. Failed first-run downloads prompt for a retry on restart. The installer collects choices before executing the queue. Menu 1 accepts either a folder or a ZIP and passes each selected seed to reconstruction. Use menu 7 → 4 directly from Alpha 3 or Alpha 4.
 ## Update or install
 
 * On a Git installation, choose 7 → 4 and restart. Check with `./misa.sh --version`.
@@ -18,9 +19,9 @@ After the helper succeeds, run Misa and use 7 → 4 if still on Alpha 3. The hel
 * For a fresh installation, download the tar.gz and corresponding .sha256 into the same folder. In Fish run
 
 ```fish
-sha256sum -c Misa-0.2.0-alpha.4-CachyOS.tar.gz.sha256
-and tar -xzf Misa-0.2.0-alpha.4-CachyOS.tar.gz
-and cd Misa-0.2.0-alpha.4-CachyOS
+sha256sum -c Misa-0.2.0-alpha.5-CachyOS.tar.gz.sha256
+and tar -xzf Misa-0.2.0-alpha.5-CachyOS.tar.gz
+and cd Misa-0.2.0-alpha.5-CachyOS
 and ./misa.sh
 ```
 

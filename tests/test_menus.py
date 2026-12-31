@@ -33,7 +33,7 @@ class Menus(unittest.TestCase):
         return out
 
     def test_a_first_run_then_rows(self):
-        out = self.run_menu("\n0\n")                     # first start: welcome screen, Enter, Exit
+        out = self.run_menu("n\n" * 8)  # decline optional downloads and GPU check
         self.assertIn("Welcome to Misa", out)
         rows = {
             "help": "9\n\n0\n",
