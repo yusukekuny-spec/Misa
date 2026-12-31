@@ -115,3 +115,13 @@ The face repaint also takes characters from before Alpha 4, whose records hold n
 - If the outline of the head agrees less (0.8 to 0.9, usually loose hair), nose, mouth and eyes must be found on the shape itself.
 - Ribbons, clips and glasses, pieces whose colour is neither skin nor hair, are left as they are (`accessory_left_alone`).
 - Very coarse meshes around the eyes are refused by `--live-eyes`. The repaint still works there.
+
+## A ponytail that swings
+
+```bash
+./misa.sh --hair-sway /private/combined_001/combined-preview.glb /private/sway_001
+```
+
+Needs a combined model with the hair split off. The longest piece of hair that leaves the back of the skull gets a chain of bones `Hair_1`, `Hair_2` and so on under `Head`. At rest nothing changes. Copy `tools/hair_sway.gd` into the Godot project (4.4 or later) and put it on a node in the character's scene: it sets up Godot's own `SpringBoneSimulator3D`, with neck, chest and spine as obstacles. Its settings are stiffness, drag, gravity and thickness. Call `reset()` after moving the character to another place in one go.
+
+`tools/check_sway.gd` turns the head and dashes sideways at 30, 60 and 144 frames per second and once with a stall of half a second, and checks shape at rest, swing, settling, jump with reset and the root staying on the head.

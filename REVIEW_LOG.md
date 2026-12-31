@@ -416,3 +416,14 @@ rendered in Godot from the front and the side and looked at. `COMBINED CHECK PAS
 4. Not done: opening the mouth. It needs lips cut apart, an inside and teeth, made by an artist or a head generator.
 Proof: `test_live_eyes.py` (10), `test_compose.py` (7). Godot 4.8: each shape alone changes the picture, neutral comes back pixel for
 pixel, `COMBINED CHECK PASS`; no folded triangle on three private characters except two at one brow edge.
+
+## Round 30 (2026-12-31, 0.2.0-alpha.7, milestone 8a: swinging ponytail)
+1. `tools/hair_sway.py` finds the loose tail and gives it bones; `tools/hair_sway.gd` swings it with the engine's own simulator.
+2. First version measured length over the surface. The tail hangs on the skull by one side, so its slices came out slanted. Now they
+   are cut straight across its long axis. Dark clothes that a colour selection took for hair were chosen as the tail on one
+   character; a tail now has to leave the head above the neck.
+3. The first check moved nothing and said so: in manual mode the simulator did not run. It now runs in real frames with a changed
+   time scale.
+Proof: `test_hair_sway.py` (5). Godot 4.8 on three private characters: `SWAY CHECK PASS` at 30, 60 and 144 frames per second and with a
+stall; at rest and after a jump under 1 mm, root drift 0. Looked at in a displayed run.
+Limit: capsules stand for the body, so a strand can still touch a shoulder in wild motion.
