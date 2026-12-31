@@ -217,3 +217,12 @@ TANGENT, so up to 0.2.0-alpha.6 every cleaned and rigged character had its small
 `reversed_relief` in `BLENDER_SCRIPT` compares the file's tangents with the texture layout and turns the green channel when
 more than nine in ten triangles disagree. It judges the file, not the engine, so a fixed ComfyUI node is left alone.
 Characters made earlier keep the fault until they are checked again (menu 6, or `--recheck`) and rigged again; the raw model has all that is needed.
+
+## Optional character tools of 0.2.0-alpha.7 (2026-12-31)
+- They read and write GLB bytes themselves (`tools/refine.py`, `Model`), so an untouched part stays identical to the byte of its data.
+  Blender would split, renumber and re-bake on every pass.
+- The order matters: `face_paint`, `live_eyes`, `compose`, then `hairstyle`, then `hair_sway`, then `lod` or `motion`.
+- Nothing sets `visual_approval` to true. Only the owner approves how something looks.
+- The scalp is a guess, a mouth cannot open (the reconstruction has no inside, lips are one surface), and characters made
+  separately are not the same face or skeleton even when they show one person.
+- Set `OPENBLAS_NUM_THREADS=1` when running several of them at once; otherwise the threads fight and seconds become minutes.

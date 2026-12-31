@@ -8,6 +8,12 @@
 
 - [Offline character replay and migration guide](docs/replay.md)
 
+## Alpha 7 of version 0.2
+
+Faces can be repainted cleanly, eyes move and close, brows and mouth corners lift, hair comes off, swings and changes between
+outfits, and characters get lighter copies for the distance and can share clips. All of it is optional and works on a copy. See
+[what is new and how to update](CACHYOS.md) and [the instructions](docs/refinement.md).
+
 ## Character tools in 0.1.15
 
 Run `./misa.sh --resume ASSET_ID` to rebuild from saved raw geometry with fresh Godot checks. See the [resume and reference editor guide](docs/replay.md#production-resume) for recovery, height overrides and offline annotation.

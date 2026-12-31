@@ -83,3 +83,7 @@
   menu 5 crash fixed. 0.1.9 was never published. Checks: full suite.
 - 2026-12-26: 0.1.13, review round 21. Pictures are painted into small creases; checked on three characters. Checks: full suite,
   `run_pictures.py`, the owner's courier and teal models.
+- 2026-12-31: 0.2.0-alpha.7, review rounds 23 to 34. Work through the Alpha 6 handover. In the engine: reversed relief turned upright in the
+  clean-up, views and results of a 3D job checked for their place. Optional tools on a copy: face repaint, moving eyes and shapes, composing,
+  swinging ponytail, scalp and hairstyle swap, levels, identity records, shared clips, fresh import, clipping, paired pictures.
+  Checks: full suite; real ComfyUI 0.50.0, Blender 5.3.1 and Godot 4.8 (see REVIEW_LOG round 34).

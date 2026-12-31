@@ -1,5 +1,21 @@
 # Misa 0.2 engineering status
 
+## 0.2.0-alpha.7 (2026-12-31)
+
+| Area | State |
+|---|---|
+| Face colour, relief, moving eyes, lids, brows, smile | works on four characters of one person (eyes on three); waits for the owner's eye |
+| Hair apart, scalp, swap, swinging ponytail | works; the scalp is a guess; one of two swaps refused for a real reason |
+| Levels for the distance, shared clips, identity, fresh import | works on real characters |
+| Views and results in their place, benchmark, clipping, paired pictures | works in tests; no reconstruction model was run |
+| Opening mouth, replacement head | not made: needs an artist's or a licensed head |
+| Bodies and garments as separate parts, garment fitting | not started: needs approved bodies and garments |
+| Comparing reconstruction models, AMD stage tests | needs the graphics card |
+| Second real person, independent side pictures | none available; made-up heads only |
+| Training data and training | not started: rights, approval and hardware are missing |
+
+The sections below are older.
+
 M0 remains blocked in this workspace. No /dev/kfd or /dev/dri, PyTorch or verified local reconstruction runtime. A saved trial is historical evidence only. No new native Sana render, independent visual approval or model comparison. Keep the direct mesh and opt-in fitting.
 
 ## A and B · attachment

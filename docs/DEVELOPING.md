@@ -28,6 +28,23 @@ It is Airi's design with ComfyUI as the engine; where the two match, the same ru
 | Tune | `tune_candidates`, `tune_measure`, `act_tune` |
 | Self-test, status, report, settings, main | `act_selftest`, `health_findings`, `build_report`/`redact_report`, `SETTING_ROWS`, `MENU`, `parse_cli`, `main` |
 
+### Tools beside `misa.py`
+Optional, started by `misa.sh --<name>`, need NumPy/SciPy/Pillow, work on a copy into a new folder. Instructions: `docs/refinement.md`.
+
+| File | Task | Shares |
+|---|---|---|
+| `refine.py` | GLB reader and writer (`Model`), splitting parts, weight correction | used by all |
+| `face_probe.py`, `calibrate_views.py` | software rasterizer, cameras | `face_paint`, `paired_views` |
+| `face_paint.py`, `normal_rebuild.py` | face colour from the front picture; relief from the raw model | |
+| `live_eyes.py`, `expressions.py` | eyeballs, lids, brows, smile, clip `face-check` | `add_mesh` |
+| `compose.py`, `check_combined.gd` | all layers in one file; check in a displayed Godot | |
+| `hair_sway.py`, `hair_sway.gd`, `check_sway.gd` | ponytail bones, Godot script, check | `skull`, `tail` |
+| `hairstyle.py` | scalp and hairstyle swap | `binds`, `skinning`, `middle` |
+| `lod.py`, `lod.gd`, `check_lod.gd` | lighter levels, switching, check | `distance` |
+| `identity.py`, `motion.py`, `clipping.py` | same person, shared clips, crossings | `Rig` |
+| `fresh_import.py`, `inventory.gd` | import into an empty Godot project | |
+| `paired_views.py` | matching colour, depth, normals, masks | |
+
 ## Rules that keep it maintainable
 - **Folders:** only through `PATHS`. Tests call `PATHS.reset(tmp)`.
 - **Settings:** a new option needs an entry in `DEFAULT_SETTINGS` (and `SETTING_CHOICES` / `SETTING_AUTO_OR_NUMBER` if it

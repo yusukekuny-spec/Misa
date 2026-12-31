@@ -1,16 +1,26 @@
-# Misa 0.2.0-alpha.6 for CachyOS
+# Misa 0.2.0-alpha.7 for CachyOS
 
-## Optional face detail preview
+## New in Alpha 7
 
-After menu 1 finishes, run the following from the Misa folder, replacing the example asset ID and choosing a new output folder.
+Two repairs reach every new character by themselves:
 
-```fish
-./misa.sh --face-detail assets/character_001 face_trial_001
-```
+* The small relief (normal map) of reconstructed characters was lit from the wrong side. New characters are right; for one you already have, choose menu 6 to check and rig it again, or `./misa.sh --recheck ASSET`.
+* Misa checks that every picture reaches its own place in the 3D model's job before it starts, and that the detailed master and the game model did not change places.
 
-Requires NumPy, Pillow and SciPy in the launcher Python. Works offline on a verified rig with a matching static export, front reference, camera and four estimated feature anchors from the review folder. Retain the whole asset directory. If a front pose lands at the yaw limit the tool retries a wider search and requires the same projection. It refuses weak, inconsistent or missing feature matches.
+The rest is optional, works on a copy and never replaces your character. Each command needs a new output folder.
 
-Inspect face-preview.glb under different lighting and from both sides. The experimental tool transfers visible reference colour around the eyes, brows, nose and lips. It can bake lighting or expression into the texture. Dark fringes, glasses and stylized skin can confuse masking. The base colour map may increase from 2K to 4K. Mesh, height, rig, animation and original asset remain unchanged. This does not create movable eyes or rebuild facial geometry. The preview uses the original rig, independently of the hair preview. No automatic promotion.
+| Command | What you get |
+|---|---|
+| `--face-paint ASSET OUT` | face repainted from the front picture, without hair or brow colour on the skin |
+| `--live-eyes ASSET PAINT OUT` | eyeballs that move, lids that close, raised brows, smile |
+| `--compose ASSET OUT --paint ... --eyes ... --hair ...` | the above and separate hair in one file |
+| `--hair-sway GLB OUT` | a ponytail that swings in Godot |
+| `--hairstyle scalp` / `swap` | a closed head under the hair, and another outfit's hairstyle |
+| `--lod GLB OUT` | lighter copies for the distance |
+| `--motion share FROM TO OUT` | one character's clips on another |
+| `--identity`, `--fresh-import`, `--clipping`, `--paired-views` | checks: same person, clean Godot import, parts going through each other, matching pictures |
+
+They need NumPy, SciPy and Pillow in the Python that starts Misa. Start with [the instructions](docs/refinement.md). A mouth that opens is not included. All previews still need your eye: nothing here judges beauty.
 
 ## Update or install
 
@@ -30,9 +40,9 @@ After the helper succeeds, run Misa and use 7 → 4 if still on Alpha 3. The hel
 * For a fresh installation, download the tar.gz and corresponding .sha256 into the same folder. In Fish run
 
 ```fish
-sha256sum -c Misa-0.2.0-alpha.6-CachyOS.tar.gz.sha256
-and tar -xzf Misa-0.2.0-alpha.6-CachyOS.tar.gz
-and cd Misa-0.2.0-alpha.6-CachyOS
+sha256sum -c Misa-0.2.0-alpha.7-CachyOS.tar.gz.sha256
+and tar -xzf Misa-0.2.0-alpha.7-CachyOS.tar.gz
+and cd Misa-0.2.0-alpha.7-CachyOS
 and ./misa.sh
 ```
 
@@ -50,4 +60,4 @@ Choose engine, reconstruction weights, optional picture model, portable tools an
 
 ## Validation scope
 
-Two existing animated exports were replayed in Blender and imported in Godot 4.8 with intact idle, walk and run tracks. Peak running edge ratios fell from 2.24 to 1.98 and from 3.42 to 2.55. The heavier export went from 82,986 to 59,997 triangles. These are replay results. Fresh GPU reconstruction, heat retry on a new character, independent side views, neck attachment under wider motion and hair selection quality still require validation.
+Checked on a computer without a graphics card: the full test suite; ComfyUI 0.50.0 accepting every 3D job; mesh clean-up, rigging and picture transfer with real Blender 5.3.1 and Godot 4.8; the optional tools on four existing characters of one person, looked at in Godot with a software renderer. Not checked: a new reconstruction on a real card, speed in a game, and a second real person.

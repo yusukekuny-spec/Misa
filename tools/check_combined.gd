@@ -154,8 +154,9 @@ func run():
                     problems.append("the lids do not close during " + clip)
                 if step[1] == 2.6 and skeleton.get_bone_pose_rotation(skeleton.find_bone("LeftEye")).is_equal_approx(skeleton.get_bone_rest(skeleton.find_bone("LeftEye")).basis.get_rotation_quaternion()):
                     problems.append("the eyes do not turn during " + clip)
-            var now = pose(skeleton,["LeftEye","RightEye"])
-            if not wanted.has(clip + str(step[0])) or not same(now,wanted[clip + str(step[0])]):
+            # Every bone of the original, one by one. Eyes and swinging hair are additions.
+            var now = pose(skeleton)
+            if not wanted.has(clip + str(step[0])) or not same(wanted[clip + str(step[0])],now):
                 problems.append("the body moves differently in %s at %s" % [clip,step[0]])
             var head = skeleton.global_transform * skeleton.get_bone_global_pose(skeleton.find_bone("Head"))
             var still = skeleton.global_transform * skeleton.get_bone_global_rest(skeleton.find_bone("Head"))

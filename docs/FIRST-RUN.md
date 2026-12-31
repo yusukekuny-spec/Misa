@@ -126,6 +126,12 @@ PC, Misa offers to tune again.
 
 # Changelog
 
+## New in 0.2.0-alpha.7
+- Fixed: the small relief of reconstructed characters was lit from the wrong side. For a model you already have: menu 6,
+  check it again, then rig it again.
+- Misa checks that each picture reaches its place before a 3D job starts, and says when two views are the same picture.
+- New optional tools for faces, eyes, hair, distance models and shared clips, all on a copy: see `docs/refinement.md`.
+
 ## New in 0.1.14
 - Rigged characters get a clean quad mesh where they fell back to triangles before (all three of your Sana Rill
   characters did). The head and the hands get smaller quads, and thin parts the remesher loses, such as the tips of hair

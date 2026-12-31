@@ -467,3 +467,11 @@ Proof: `test_adapters.py` (6; all 24 orders of four views), `test_benchmark_char
 `test_3d.py` (54). One private set of pictures looked at.
 Limit: names cannot show that left and right pictures were exchanged. No model was run here, so whether Pixal3D really uses each view
 is not proven by this.
+
+## Round 34 (2026-12-31, 0.2.0-alpha.7, release checks)
+1. `tools/check_combined.gd` failed on a character with ponytail bones: it took the added bones for changed ones. It now compares every
+   bone of the original by name; another character's body is still reported (tried).
+2. The scalp and the swapped hairstyle pass the combined check and `SWAY CHECK`, and a fresh import into Godot 4.8 loses nothing.
+Proof: all 59 test files pass. Real programs: ComfyUI 0.50.0 accepts every graph (`bad 0`), its mesh chain ends with `QA PASS`; Blender 5.3.1 and
+Godot 4.8: `PICTURES CHECK PASS`, `RELIEF CHECK PASS`, `RIG CHECK PASS` (six figures).
+Not run: the add-on check, because nothing it covers changed; anything on a graphics card.
