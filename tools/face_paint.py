@@ -361,6 +361,24 @@ def alone(doc, prim):
     return mine
 
 
+def strands(model, landmarks, view):
+    """Triangles well inside the hair or a ribbon in it, by the shape as well as the colour. None if that is unclear."""
+    if __package__:
+        from . import hair_regions
+    else:
+        import hair_regions
+    try:
+        found,_ = hair_regions.regions(model,(probe.camera(view)[0],landmarks["Right pupil"],landmarks["Left pupil"]))
+    except (ValueError,KeyError):
+        return None
+    s = hair_regions.Surface(model)
+    inside = found["hair"]|found["accessory"]
+    edge = inside[s.a]!=inside[s.b]
+    rim = np.zeros(len(inside),bool)
+    rim[s.a[edge]] = rim[s.b[edge]] = True
+    return inside&~rim
+
+
 def paint(model, raw, view, raw_view, source, landmarks, *, strict=False, reviewed=None, size=4096, offset=(0,0,0)):
     from scipy import ndimage as nd
     from scipy.spatial import cKDTree
@@ -576,6 +594,14 @@ def paint(model, raw, view, raw_view, source, landmarks, *, strict=False, review
             colour[rows] = values
             strength[rows] = np.maximum(off[rows],eye[rows]*~visible[rows])*edge[rows]
             patched += len(rows)
+    # What hangs together with the hair and has its colour already is not touched: loose strands before the cheek and
+    # their backs look like skin gaps from the front.
+    locked = strands(model,landmarks,view)
+    kept_hair = 0
+    if locked is not None:
+        mine = locked[chosen][tri[ty,tx]]&(n_hair<n_skin)&(mix<.5)
+        kept_hair = int((mine&(strength>.002)).sum())
+        strength[mine] = 0
     if odd:
         ties = [np.min([np.linalg.norm((about-c)*ODD,axis=1) for c in cs],axis=0) for cs in (odd[1],[k_skin],[k_hair])]
         near_it = pick(nd.binary_dilation(odd[0],iterations=round(.1*d*s)).astype(float),at*s-.5)>.5
@@ -614,7 +640,7 @@ def paint(model, raw, view, raw_view, source, landmarks, *, strict=False, review
     zones = [((c+box[:2]+[0,.02*d]),np.array([.75,.5])*d) for c in pupils]
     align = dict(box=[int(v) for v in box],points=points.tolist(),delta=delta.tolist(),pupil_px=d,reach=reach)
     return dict(eyes=zones,align=align,placed_on="shape" if anchors else "old paint",accessory_left_alone=bool(odd),anchors=placed,
-                old_paint=dict(zip(detail.KEYS,matches)),labels=info,texels=int(use.sum()),filled_hidden=patched,
+                old_paint=dict(zip(detail.KEYS,matches)),labels=info,texels=int(use.sum()),hair_left_alone=kept_hair,filled_hidden=patched,
                 gutter=int(ok.sum()),size=[size,size],bias={k:v.tolist() for k,v in bias.items()},
                 shared_texels=dict(share=share,skipped=int((clash).sum()))),review
 

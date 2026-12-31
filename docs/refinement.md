@@ -81,11 +81,23 @@ In Godot turn the bones `LeftEye` and `RightEye` (children of `Head`; local Y lo
 
 `report.json` gives, per eye, the smallest distance between lids and ball over the whole movement, how far the eye corners travel, and how many pixels of the ball stay visible at five steps of a blink. `tools/capture_eyes.gd` poses the model in a displayed Godot and checks that it returns to neutral.
 
+The ball carries the eye exactly as the picture has it, with its iris, highlight, shadow and white. Only what the lids hide is made up, from the colours next to it, so an eye that looks far down or aside shows invented parts. If hair covers an outer corner in the picture, that corner is taken from the other eye, mirrored (`partly_hidden_in_the_picture`), and drawn in if the head has no skin there (`outer_corner_drawn_in`).
+
 Limits: one front picture decides both eyes, a very large eye makes a thick lid (up to a millimetre of air so that a straight-line blink clears a round ball), there is no wet line, no lashes as geometry and no mouth. Lids carry the painted lashes with them.
 
 The body and the lids also share three shapes that push the existing skin: `brows_up`, `smile_L` and `smile_R`. Set a shape on both meshes at once. If one would fold the skin over, none is made and `report.json` says why. The mouth cannot open: a generated face has nothing behind the lips.
 
 The file also carries a clip, `face-check`: left blink, right blink, both, gaze, back to neutral, then each other shape and all of them together. Play it in a second `AnimationPlayer` beside idle, walk or run.
+
+## Which part is hair?
+
+```bash
+./misa.sh --hair-regions character_rigged.glb /private/regions_001 --review assets/character_001/review
+```
+
+Colour alone takes a dark cape for hair. This also looks at how things hang together and where they are: hair has to be joined to the top of the head, a thin or folded join is where one thing merely touches another, and below the neck the colours of the hair are compared with those of the clothes. Eyes, brows and lashes lie flat on the face, strands stand off it. A ribbon in the hair moves with it and is listed on its own (`accessory`), and what looks like a mixture of hair and skin is listed as `unsure` and stays on the body. Look at `regions.png`: blue hair, orange accessory, green unsure. `proposal.json` goes to `--compose --hair`. The character review uses the same method and falls back to colour alone if it finds no head bone or no clear hair colour.
+
+Limits: hair of nearly the colour of the skin is refused. A cape of exactly the hair's colour that is welded to it over a wide area can still be taken along. The border follows triangles, so on a coarse mesh it is jagged.
 
 ## Face, eyes and hair on one character
 

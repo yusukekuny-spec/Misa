@@ -30,6 +30,8 @@ else:
 require = refine.require
 SIDES = (("R","Right pupil","RightEye"),("L","Left pupil","LeftEye"))
 RINGS = np.array([0,.10,.24,.42,.62,.82,1.])     # share of the way from the lid's edge to the old skin
+BENDS = 5                                      # terms of a lid's curve
+OVER = .0003                                   # metres the new skin lies above the old one
 UPPER = 24                                     # edge points per lid, corners included
 
 
@@ -59,6 +61,10 @@ def measure(rgb, pupil, d):
     # The white of the eye: paler than the skin and clearly less colourful than it.
     white = near&(tone[...,0]>.62*skin[0])&(chroma<.62*np.hypot(*skin[1:]))
     white = nd.binary_opening(white,iterations=k//2)
+    # Towards the corners the white lies in shade. It may continue there, but not through the lashes.
+    pale = near&(tone[...,0]>.5*skin[0])&(chroma<.8*np.hypot(*skin[1:]))
+    pale = nd.binary_opening(pale,iterations=k//4)&nd.binary_dilation(white,iterations=round(.09*d*k))&(np.abs(xx-cx)>.15*d*k)
+    white = nd.binary_propagation(white,mask=pale|white)
     part,n = nd.label(white)
     keep = [i for i in range(1,n+1) if (part==i).sum()>.0035*(d*k)**2]
     centre = {i:nd.center_of_mass(part==i) for i in keep}
@@ -91,20 +97,20 @@ def measure(rgb, pupil, d):
     ca,cb = ca-.03*d*k,cb+.03*d*k                         # corners are in shadow and look like skin
     t = (np.array(columns)-ca)/(cb-ca)
     # Both lids meet in the corners, so all of it is fitted together: corner heights, height and lean of each lid.
-    q = 4*t*(1-t)
-    o = 0*t
-    rows = np.concatenate((np.column_stack((1-t,t,q,q*(t-.5),o,o)),np.column_stack((1-t,t,o,o,q,q*(t-.5)))))
+    bend = 4*(t*(1-t))[:,None]*(2*t-1)[:,None]**np.arange(BENDS)
+    rows = np.concatenate((np.column_stack((1-t,t,bend,0*bend)),np.column_stack((1-t,t,0*bend,bend))))
     goal = np.concatenate((top-.5,low+.5))
-    lean = np.array([[0,0,0,1.,0,0],[0,0,0,0,0,1.]])*.45*np.sqrt(len(t))     # without evidence lids are even arcs
+    # Without evidence lids are even arcs.
+    lean = np.eye(2+2*BENDS)*np.r_[0,0,np.tile([0,.12,.12,.16,.16][:BENDS],2)]*np.sqrt(len(t))
     trust = np.concatenate((np.where(inner_,.2,1),np.ones(len(low))))
     weight = trust.copy()
     for _ in range(12):                                   # stray pixels must not bend a lid
-        fit = np.linalg.lstsq(np.concatenate((rows*weight[:,None],lean)),np.append(goal*weight,[0,0]),rcond=None)[0]
+        fit = np.linalg.lstsq(np.concatenate((rows*weight[:,None],lean)),np.append(goal*weight,np.zeros(len(lean))),rcond=None)[0]
         off = rows@fit-goal
         weight = trust/np.sqrt(1+(off/(.05*d*k))**2)
         # Eye pixels above the upper lid are proof against it; dark ones below it may be pupil or shadow.
         weight[:len(top)] *= np.where(off[:len(top)]>0,4,.5)
-    ya,yb,up,down = fit[0],fit[1],fit[2:4],fit[4:6]
+    ya,yb,up,down = fit[0],fit[1],fit[2:2+BENDS],fit[2+BENDS:]
     back = lambda x,y: [float((x+.5)/k-.5+x0),float((y+.5)/k-.5+y0)]
     size = lambda v: float(v/k)
     shape = dict(corner_a=back(ca,ya),corner_b=back(cb,yb),upper=[size(v) for v in up],lower=[size(v) for v in down],
@@ -117,7 +123,7 @@ def check_shape(s, d):
     a,b = np.array(s["corner_a"],float),np.array(s["corner_b"],float)
     x,y,r = map(float,s["iris"])
     values = np.concatenate((a,b,s["upper"],s["lower"],[x,y,r])).astype(float)
-    require(np.isfinite(values).all() and len(s["upper"])==len(s["lower"])==2,"Invalid eye shape")
+    require(np.isfinite(values).all() and all(1<=len(s[k])<=8 for k in ("upper","lower")),"Invalid eye shape")
     require(.25*d<b[0]-a[0]<.95*d and a[0]<x<b[0] and s["upper"][0]<s["lower"][0]-.05*d and 0<r<.3*d,
             "Implausible eye opening. Pass reviewed --shapes")
     t = np.linspace(.02,.98,40)
@@ -129,9 +135,66 @@ def edge(s, t, which):
     t = np.asarray(t,float)
     a,b = np.array(s["corner_a"],float),np.array(s["corner_b"],float)
     p = a+(b-a)*t[:,None]
-    q,skew = s[which]
-    p[:,1] += 4*t*(1-t)*(q+skew*(t-.5))
+    p[:,1] += 4*t*(1-t)*sum(v*(2*t-1)**i for i,v in enumerate(s[which]))
     return p
+
+
+def lashes(rgb, s, d):
+    """Along the upper lid from corner a to b: is there a dark line right above the opening?"""
+    from scipy import ndimage as nd
+    tone = fp.lab(rgb)[...,0]
+    line = edge(s,np.linspace(.04,.96,47),"upper")
+    x,y = line.T
+    dark = np.min([nd.map_coordinates(tone,[y-k*d,x],order=1,mode="nearest") for k in np.linspace(0,.07,6)],axis=0)
+    box = tone[max(0,int(y.min()-.6*d)):int(y.max()+.6*d)]
+    return dark<.45*np.median(box)
+
+
+def whole(rgb, shapes, d, squeeze=1.):
+    """Hair may hide an outer corner in the picture. The other eye, mirrored, says what is under it.
+
+    squeeze below 1 draws that corner in, for heads with too little skin under the hair."""
+    from scipy import ndimage as nd
+    seen = {k:lashes(rgb,s,d) for k,s in shapes.items()}
+    good,bad = sorted(seen,key=lambda k:-seen[k].mean())
+    if seen[good].mean()<.9 or seen[bad].mean()>.85:
+        return rgb,shapes,None
+    g,b = shapes[good],shapes[bad]
+    (gx,gy,gr),(bx,by,_) = g["iris"],b["iris"]
+    turn = lambda p: [bx-(p[0]-gx),by+(p[1]-gy)]
+    flip = lambda v: [x*(-1)**i for i,x in enumerate(v)]
+    new = dict(corner_a=turn(g["corner_b"]),corner_b=turn(g["corner_a"]),upper=flip(g["upper"]),lower=flip(g["lower"]),iris=[bx,by,gr])
+    side = 1 if bx>gx else -1
+    far = abs(new["corner_b" if side>0 else "corner_a"][0]-bx)
+    def draw_in(u):
+        return u*(1-(1-squeeze)*np.clip(u/far,0,1.5))
+    if squeeze<1:
+        t = np.linspace(0,1,200)
+        lines = {w:edge(new,t,w) for w in ("upper","lower")}
+        for line in lines.values():
+            line[:,0] = bx+side*draw_in((line[:,0]-bx)*side)
+        a,b_ = lines["upper"][0],lines["upper"][-1]
+        new.update(corner_a=a.tolist(),corner_b=b_.tolist())
+        for w,line in lines.items():
+            t_ = (line[:,0]-a[0])/(b_[0]-a[0])
+            bend = 4*(t_*(1-t_))[:,None]*(2*t_-1)[:,None]**np.arange(BENDS)
+            new[w] = np.linalg.lstsq(bend,line[:,1]-a[1]-(b_[1]-a[1])*t_,rcond=None)[0].tolist()
+    # Only the hidden side of the picture is taken over, from where the lashes stop.
+    x = edge(new,np.linspace(.04,.96,47),"upper")[:,0]
+    here = lashes(rgb,new,d)
+    order = np.argsort(x*side)
+    k = 0
+    while k<47 and (here[order[k:k+3]].all() or (x[order[k]]-bx)*side<-.5*gr):
+        k += 1
+    start = x[order[min(k,46)]]*side-.03*d
+    yy,xx = np.indices(rgb.shape[:2])
+    u = np.linspace(-2*far,1.5*far,700)
+    column = np.interp((xx-bx)*side,draw_in(u),u)*side
+    other = np.stack([nd.map_coordinates(rgb[...,c].astype(float),[yy-by+gy,gx-column],order=3,mode="nearest") for c in range(3)],-1)
+    r = np.hypot((xx-bx)/(.62*d),(yy-by-.02*d)/(.27*d))
+    share = (fp.ramp(xx*side,start-.05*d,start+.03*d)*(1-fp.ramp(r,.8,1.)))[...,None]
+    out = np.rint(np.clip(rgb*(1-share)+other*share,0,255)).astype(np.uint8)
+    return out,dict(shapes,**{bad:new}),bad
 
 
 def iris_colours(rgb, s):
@@ -170,7 +233,32 @@ def iris_colours(rgb, s):
                 white=np.quantile(white,.65,axis=0))
 
 
-def eye_picture(c, iris_angle, size=512):
+def own_picture(rgb, s, skin):
+    """The eye as the picture shows it, eight times finer: (pixels, inside the opening 0..1, function from picture to
+    these pixels). Colours of the eye are continued under the lids, those of the lashes are left out."""
+    from scipy import ndimage as nd
+    k = 8
+    a,b = np.array(s["corner_a"]),np.array(s["corner_b"])
+    pad = 4
+    t = np.linspace(0,1,80)
+    line = np.concatenate((edge(s,t,"upper"),edge(s,t[::-1],"lower")))
+    x0,y0 = np.floor(line.min(0)).astype(int)-pad
+    x1,y1 = np.ceil(line.max(0)).astype(int)+pad+1
+    big = np.asarray(Image.fromarray(rgb[y0:y1,x0:x1]).resize(((x1-x0)*k,(y1-y0)*k),Image.Resampling.LANCZOS)).astype(float)
+    mask = Image.new("L",big.shape[1::-1])
+    place = lambda p: (np.asarray(p,float)-[x0,y0]+.5)*k-.5
+    ImageDraw.Draw(mask).polygon([tuple(v) for v in place(line)],fill=255)
+    # Where hair hid the eye the picture has been filled with skin. That is not the eye either.
+    tone = fp.lab(np.clip(big,0,255).astype(np.uint8))
+    iy,ix = place(s["iris"][:2])[::-1]
+    yy,xx = np.indices(big.shape[:2])
+    cover = (tone[...,0]>.6*skin[0])&(np.hypot(tone[...,1],tone[...,2])>.75*np.hypot(*skin[1:]))&(np.hypot(xx-ix,yy-iy)>1.2*k*s["iris"][2])
+    cover = nd.binary_opening(cover,iterations=k//2)
+    deep = nd.distance_transform_edt((np.asarray(mask)>0)&~nd.binary_dilation(cover,iterations=k))/k
+    return big,deep,place
+
+
+def eye_picture(c, iris_angle, size=512, own=None, s=None, back=None):
     """The ball's skin. Distance from the middle is the angle from the gaze direction, 90 degrees at the rim."""
     y,x = np.mgrid[-1:1:size*1j,-1:1:size*1j]
     angle = np.hypot(x,y)*np.pi/2
@@ -185,7 +273,30 @@ def eye_picture(c, iris_angle, size=512):
     white = np.array(c["white"])*(1-.25*np.clip((angle-.9)/.6,0,1))[...,None]
     rim = fp.ramp(rho,1-2*soft-.03,1+.05)[...,None]
     white = white*(1-.3*np.clip((-y-.05)/.35,0,1))[...,None]      # the upper lid's shadow
-    return np.clip(iris*(1-rim)+white*rim,0,255).astype(np.uint8)
+    out = iris*(1-rim)+white*rim
+    if own:
+        from scipy import ndimage as nd
+        big,deep,place = own
+        at = place(back(x,y,angle)).reshape(-1,2).T[::-1]
+        look = lambda a: nd.map_coordinates(a,at,order=1,mode="constant",cval=0).reshape(size,size)
+        share = fp.ramp(look(deep),0,.35)*(angle<1.3)
+        shown = np.stack([look(big[:,:,i]) for i in range(3)],-1)
+        # Under the lids the picture's last row is continued, fading into the plain model of the eye.
+        solid = (look(deep)>1.1)&(angle<1.3)
+        # Iris continues as iris, up to its dark outline, and white as white.
+        carry = out.copy()
+        for mine,known,far in ((rho<1.08,solid&(rho<.9),.6),(rho>=1.08,solid&(rho>1.25),.5)):
+            if not known.any():
+                continue
+            gap,near = nd.distance_transform_edt(~known,return_indices=True)
+            tone = shown[tuple(near)]
+            tone = nd.gaussian_filter(tone,(8,8,0))
+            keep = np.exp(-(gap*np.pi/size/iris_angle/far)**2)
+            keep = np.where(rho<1.08,keep*(1-fp.ramp(rho,.8,1.)),keep)
+            carry = np.where(mine[...,None],out*(1-keep[...,None])+tone*keep[...,None],carry)
+        carry = np.clip(carry,0,255)
+        out = shown*share[...,None]+carry*(1-share[...,None])
+    return np.clip(out,0,255).astype(np.uint8)
 
 
 # ---------------------------------------------------------------- the frame all geometry is built in
@@ -300,6 +411,15 @@ def eye(model, frame, q, normals, shape, move, d, labels, lid_gap=None):
     within = rim+.8*(where-rim)
     corners = q[model.faces][:,:,:2]
     chosen = skin&np.all([inside_polygon(corners[:,i],within) for i in range(3)],axis=0)
+    # A strand or shard that stands off the face beyond the lashes is no lid. Without it there would be a hole from the side.
+    # The white of the painted eye always goes, or it would stay open beside a closed lid.
+    pixels,uv = refine.texture(model)
+    about = np.flatnonzero((off>-.03)&(off<.02)&np.all([inside_polygon(corners[:,i],where) for i in range(3)],axis=0))
+    tone = np.stack([fp.lab(probe.sample(pixels,np.array(m)@uv[model.faces[about]].astype(float))[None,:,:3].copy())[0] for m in ((1/3,1/3,1/3),(.7,.15,.15),(.15,.7,.15),(.15,.15,.7))])
+    pale = np.zeros(len(chosen),bool)
+    pale[about] = ((tone[...,0]>.55*labels["skin"][0])&(np.hypot(tone[...,1],tone[...,2])<.62*np.hypot(*labels["skin"][1:]))).any(0)
+    chosen &= (np.abs(off)<.006)|inside_polygon(corners.mean(1),rim+.35*(where-rim))
+    chosen |= pale
     require(chosen.sum()>10,"Nothing to cut open: the mesh around the eye is too coarse")
     rest = skin&~chosen
     points = np.unique(model.faces[rest])
@@ -353,7 +473,7 @@ def eye(model, frame, q, normals, shape, move, d, labels, lid_gap=None):
             z = w*on+(1-w)*skin
             z = np.maximum(z,on)
             if s==1:
-                xy,z = where,edge_z+.00015                # lies on the old skin, by the thickness of a hair
+                xy,z = where,edge_z+OVER               # lies on the old skin, by the thickness of a hair
             rows.append(np.column_stack((xy,z)))
         return np.concatenate(rows)
     def clear(opened,closed):
@@ -380,6 +500,28 @@ def eye(model, frame, q, normals, shape, move, d, labels, lid_gap=None):
             break
         gap += .0001
     require(least>0,"The lids would cut into the ball")
+    # Where old skin is left under the new, the new one lies on top of it. Otherwise the two flicker through each other.
+    from scipy.interpolate import LinearNDInterpolator
+    from scipy.spatial import cKDTree
+    left = q[model.faces[rest]]
+    left = left[(np.cross(left[:,1]-left[:,0],left[:,2]-left[:,0])[:,2]>0)&(np.abs(off[rest])<.006)]
+    ridge = (np.array([(i,j,6-i-j) for i in range(7) for j in range(7-i)])/6@left).reshape(-1,3)
+    for v in (opened,closed):
+        outer = np.arange(n,len(v))
+        z = drop(q,model.faces[rest],normals,v[outer,:2])[0]+OVER
+        z = np.where(np.isfinite(z)&(z-v[outer,2]<.004),z,-np.inf)
+        v[outer,2] = np.maximum(v[outer,2],z)
+        # The same for ridges of the old skin between the new points.
+        for _ in range(4):
+            flat = LinearNDInterpolator(v[outer,:2],v[outer,2])
+            low = ridge[:,2]+OVER-flat(ridge[:,:2])
+            sunk = np.flatnonzero((low>2e-5)&(low<.004))
+            if not len(sunk):
+                break
+            near = cKDTree(v[outer,:2]).query(ridge[sunk,:2],k=3)[1]
+            lift = np.zeros(len(outer))
+            np.maximum.at(lift,near.ravel(),np.repeat(low[sunk],3))
+            v[outer,2] += lift
     verts,faces = opened,quads
     away = np.cross(verts[faces[:,1]]-verts[faces[:,0]],verts[faces[:,2]]-verts[faces[:,0]])[:,2]
     if away.sum()<0:
@@ -431,9 +573,21 @@ def lids_picture(rgb, shapes, k=4):
     for s in shapes:
         p = np.concatenate((edge(s,t,"lower"),edge(s,t[::-1],"upper")))
         draw.polygon([tuple((v+.5)*k-.5) for v in p],fill=255)
-    hole = nd.binary_dilation(np.asarray(mask)>0,iterations=round(.9*k))
+    hole = nd.binary_dilation(np.asarray(mask)>0,iterations=round(.7*k))
+    # A lid ends in its lashes: along the opening the darkest colour within a pixel counts, not a pale rest of the eye.
+    a = np.asarray(big).astype(float)
+    disk = np.argwhere(np.hypot(*np.mgrid[-k:k+1,-k:k+1])<=k)-k
     near = nd.distance_transform_edt(hole,return_distances=False,return_indices=True)
-    return np.asarray(big)[tuple(near)]
+    out = a.copy()
+    y,x = np.nonzero(hole)
+    at = np.stack((near[0][y,x],near[1][y,x]),1)[:,None]+disk
+    at = at.clip(0,np.array(hole.shape)-1)
+    tone = a[at[...,0],at[...,1]]@[.299,.587,.114]+1e3*hole[at[...,0],at[...,1]]
+    pick = at[np.arange(len(at)),tone.argmin(1)]
+    out[y,x] = a[pick[:,0],pick[:,1]]
+    soft = nd.gaussian_filter(out,(.4*k,.4*k,0))
+    out[hole] = soft[hole]
+    return np.clip(np.rint(out),0,255).astype(np.uint8)
 
 
 # ---------------------------------------------------------------- the file
@@ -480,7 +634,7 @@ def globals_of(doc):
     return [world(i) for i in range(len(doc["nodes"]))]
 
 
-def settle(model, points, centres, full=.034, none=.06):
+def settle(model, points, centres, full=.044, none=.07):
     """Skin close to an eye follows the head alone. Automatic weights leave a few percent of the neck there, which nobody
     sees on a painted eye but pushes the lids millimetres into a ball that turns with the skull."""
     d = model.doc
@@ -634,15 +788,33 @@ def build(model, view, align, rgb, marks, labels, shapes=None):
             q = p+slip(q)
         return q
     box = np.array(align["box"],float)
-    shapes = shapes or {k:measure(rgb,np.array(marks[mark],float)-box[:2],d) for k,mark,_ in SIDES}
-    for s in shapes.values():
-        check_shape(s,d)
+    completed = None
+    if not shapes:
+        plain,measured = rgb,{k:measure(rgb,np.array(marks[mark],float)-box[:2],d) for k,mark,_ in SIDES}
+        rgb,shapes,completed = whole(plain,measured,d)
     frame = Frame(view,align["box"])
     xyz = model.xyz.astype(float)
     q = frame.into(xyz)
     normal = model.read(model.attrs["NORMAL"],"VEC3").astype(float)
     normals = frame.into(normal)
-    eyes = {k:eye(model,frame,q,normals,shapes[k],move,d,labels) for k,_,_ in SIDES}
+    def both():
+        return {k:eye(model,frame,q,normals,shapes[k],move,d,labels) for k,_,_ in SIDES}
+    eyes = None
+    for squeeze in (1.,.85,.7,.55,None):
+        if squeeze and squeeze<1:
+            rgb,shapes,completed = whole(plain,measured,d,squeeze)
+        elif not squeeze:                        # there is no skin under that hair to put the rest of the eye in
+            rgb,shapes,completed = plain,measured,None
+        for s in shapes.values():
+            check_shape(s,d)
+        try:
+            eyes = both()
+        except ValueError:
+            if not completed:
+                raise
+            continue
+        if not completed or eyes[completed]["bare"]<.15 and eyes[completed]["radius"]<1.3*min(e["radius"] for e in eyes.values()):
+            break
     require(not (eyes["R"]["chosen"]&eyes["L"]["chosen"]).any(),"The two eyes overlap")
     keep = ~(eyes["R"]["chosen"]|eyes["L"]["chosen"])
     joints,weights,settled = settle(model,q,[e["verts"].mean(0) for e in eyes.values()])
@@ -685,11 +857,19 @@ def build(model, view, align, rgb, marks, labels, shapes=None):
             rows = slice(m+ring*k_,m+(ring+1)*k_)
             for a in (nn,ns):
                 a[rows] = unit(a[rows]*(1-share)+e["edge_normals"]*share)
-        at = frame.pixel(e["verts"])
+        # The lids' edge has a thickness: it reaches down to the ball, so that no pale gap shows along the lashes.
+        edge_in = [np.concatenate((a,e["ball"]+unit(a[:k_]-e["ball"])*(e["radius"]-.0003))) for a in (e["verts"],e["shut"])]
+        turn = np.roll(np.arange(k_),-1)
+        fold = np.concatenate((np.column_stack((np.arange(k_),turn,m+np.arange(k_))),np.column_stack((turn,m+turn,m+np.arange(k_)))))
+        way = np.cross(edge_in[0][fold[:,1]]-edge_in[0][fold[:,0]],edge_in[0][fold[:,2]]-edge_in[0][fold[:,0]])
+        if (way*(e["verts"][:k_].mean(0)-edge_in[0][fold].mean(1))).sum()<0:
+            fold = fold[:,::-1]
+        nn,ns,source = (np.concatenate((a,a[:k_])) for a in (nn,ns,source))
+        at = frame.pixel(np.concatenate((e["verts"],e["verts"][:k_])))
         uv.append((at-slip(at)+.5)/size)
-        blink[k] = (total,e["shut"]-e["verts"],ns-nn)
-        v.append(e["verts"]); n.append(nn); f.append(e["faces"]+total); js.append(joints[source]); ws.append(weights[source])
-        total += m
+        blink[k] = (total,edge_in[1]-edge_in[0],ns-nn)
+        v.append(edge_in[0]); n.append(nn); f.append(np.concatenate((e["faces"],fold))+total); js.append(joints[source]); ws.append(weights[source])
+        total += m+k_
     v,n,uv,f,js,ws = (np.concatenate(a) for a in (v,n,uv,f,js,ws))
     world = frame.back(v)
     targets = []
@@ -719,13 +899,23 @@ def build(model, view, align, rgb, marks, labels, shapes=None):
         except ValueError as exc:
             trouble[k] = str(exc)
     require(colours,"Neither iris can be seen")
+    def from_ball(e):
+        """From places on the ball's skin to pixels of the picture, eyes at rest."""
+        right = unit(np.cross([0,1.,0],e["forward"]))
+        up = np.cross(e["forward"],right)
+        def back(x,y,angle):
+            r = np.hypot(x,y).clip(1e-9)[...,None]
+            way = np.cos(angle)[...,None]*e["forward"]+np.sin(angle)[...,None]*(x[...,None]*right-y[...,None]*up)/r
+            at = frame.pixel((e["ball"]+way*e["radius"]).reshape(-1,3))
+            return at-slip(at)
+        return back
     balls = {}
     for k,_,bone in SIDES:
         e = eyes[k]
         c = colours.get(k) or next(iter(colours.values()))
         p,pn,puv,pf = ball_mesh(e)
         balls[k] = (p+e["ball"],pf)
-        material = add_material(model,bone+"ball",add_image(model,png(eye_picture(c,e["iris_angle"]))),.25)
+        material = add_material(model,bone+"ball",add_image(model,png(eye_picture(c,e["iris_angle"],1024,own_picture(rgb,shapes[k],labels["skin"]),shapes[k],from_ball(e)))),.4)
         j = np.zeros((len(p),4),int)
         j[:,0] = index[bone]
         w = np.zeros((len(p),4))
@@ -733,7 +923,7 @@ def build(model, view, align, rgb, marks, labels, shapes=None):
         add_mesh(model,bone+"ball",(frame.back(p+e["ball"]),frame.back(pn),puv,pf),material,j,w)
     add_face_clip(model)
     # What a camera sees of each ball, open to closed, from the front and from 35 degrees to each side.
-    report = dict(eyes={})
+    report = dict(eyes={},partly_hidden_in_the_picture=completed,outer_corner_drawn_in=squeeze if completed else None)
     body = (q,model.faces[keep])
     for k,_,bone in SIDES:
         e = eyes[k]
@@ -750,7 +940,7 @@ def build(model, view, align, rgb, marks, labels, shapes=None):
         ends = np.array([0,UPPER-1])
         report["eyes"][bone] = dict(radius_mm=1000*e["radius"],lid_gap_mm=1000*e["gap"],smallest_clearance_mm=1000*e["least"],
             corner_travel_mm=float(1000*np.linalg.norm((e["shut"]-e["verts"])[ends],axis=1).max()),fit_error_mm=1000*e["misfit"],
-            lids_moved_from_skin_mm=1000*e["moved"],ball_pixels=shown,triangles_cut=int(e["chosen"].sum()),triangles_added=int(len(e["faces"])+len(balls[k][1])),rim_without_skin=e["bare"],ball_above_skin_mm=1000*e["stands_out"],
+            lids_moved_from_skin_mm=1000*e["moved"],ball_pixels=shown,triangles_cut=int(e["chosen"].sum()),triangles_added=int(len(e["faces"])+2*len(e["edge_normals"])+len(balls[k][1])),rim_without_skin=e["bare"],ball_above_skin_mm=1000*e["stands_out"],
             iris_colours="measured" if k in colours else "taken from the other eye: "+trouble[k])
     report.update(blend_shapes=[t[0] for t in targets],expressions=face_report,bones=sorted(centres),triangles=int(keep.sum()+len(f)+sum(len(b[1]) for b in balls.values())),
                   triangles_before=int(len(keep)),points_given_to_the_head_bone=len(settled),visual_approval=False)

@@ -8,11 +8,12 @@ import numpy as np
 from PIL import Image
 
 if __package__:
-    from . import calibrate_views as cal, refine, suggest_landmarks
+    from . import calibrate_views as cal, refine, suggest_landmarks, hair_regions
 else:
     import calibrate_views as cal
     import refine
     import suggest_landmarks
+    import hair_regions
 
 
 def digest(path):
@@ -57,6 +58,26 @@ def front(model, image, dest):
 
 
 def hair(model, dest, split):
+    try:
+        plan,found = hair_regions.propose(model,hair_regions.from_review(dest))
+        hair_regions.picture(model,plan,dest/"selection.png")
+    except (KeyError,ValueError,IndexError,ImportError) as exc:
+        return dict(by_colour(model,dest,split),regions_refused=str(exc)[:200])
+    return finish(model,dest,split,plan,dict(found,status="proposal by colour, connection and place",
+                                             triangles=len(plan["parts"]["Hair"]),kinds=found["triangles"]))
+
+
+def finish(model, dest, split, plan, report):
+    (dest/"proposal.json").write_text(json.dumps(plan))
+    if split:
+        report["split"] = refine.separate(model,plan)
+        candidate = dest/"hair-preview.glb"
+        candidate.write_bytes(model.encode())
+        report["candidate_sha256"] = digest(candidate)
+    return report
+
+
+def by_colour(model, dest, split):
     pixels,uv = refine.texture(model)
     p = model.xyz
     h = float(np.ptp(p[:,1]))
@@ -74,15 +95,8 @@ def hair(model, dest, split):
     if not ids or len(ids)>.55*len(model.faces):
         return dict(status="unreliable selection",triangles=len(ids))
     plan = dict(source_sha256=model.digest,parts={"Hair":ids})
-    (dest/"proposal.json").write_text(json.dumps(plan))
     refine.preview_selection(model,ids,dest/"selection.png")
-    report = dict(status="colour proposal only",triangles=len(ids),colours=palette)
-    if split:
-        report["split"] = refine.separate(model,plan)
-        candidate = dest/"hair-preview.glb"
-        candidate.write_bytes(model.encode())
-        report["candidate_sha256"] = digest(candidate)
-    return report
+    return finish(model,dest,split,plan,dict(status="colour proposal only",triangles=len(ids),colours=palette))
 
 
 def run(folder,dest,split=False):

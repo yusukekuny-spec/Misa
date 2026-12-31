@@ -195,6 +195,9 @@ def motion(blob, hair, eyes, radius=None):
         balls = [Skinned(blob,b+"ball") for b in BALLS]
         centre = {b:bind[names.index(b)] for b in BALLS}
         side = {b:cKDTree(np.array([centre[c][:3,3] for c in BALLS])).query(lids.rest)[1]==i for i,b in enumerate(BALLS)}
+        # The inner edge of a lid is tucked under the ball's surface on purpose and never seen.
+        for b in BALLS:
+            side[b] &= np.linalg.norm(lids.rest-centre[b][:3,3],axis=1)>radius[b]-1e-4
     for clip,times,matrices in refine.frames(base):
         for time,bones in zip(times,matrices):
             poses += 1

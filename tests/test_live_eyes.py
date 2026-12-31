@@ -78,6 +78,47 @@ class LiveEyes(unittest.TestCase):
                 self.assertTrue(all(a > b for a, b in zip(shown, shown[1:])), shown)
                 self.assertEqual(e["ball_pixels"]["1"], dict(opening=0, minus_35=0, plus_35=0))
 
+    def test_the_ball_shows_the_picture_itself(self):
+        # Iris, pupil and white keep the place, size and colour they have in the picture, eyes at rest.
+        with Image.open(self.root/"paint"/"face-only.png") as im:
+            rgb = np.asarray(im.convert("RGB"))
+        shapes = json.loads((self.root/"eyes"/"eyes.json").read_text())
+        images = self.new.doc["images"]
+        import io
+        for name, side in (("RightEye", "R"), ("LeftEye", "L")):
+            material = next(m for m in self.new.doc["materials"] if m.get("name") == name+"ball")
+            view = self.new.doc["bufferViews"][images[self.new.doc["textures"][material["pbrMetallicRoughness"]["baseColorTexture"]["index"]]["source"]]["bufferView"]]
+            ball = np.asarray(Image.open(io.BytesIO(self.new.bin[view["byteOffset"]:view["byteOffset"]+view["byteLength"]]))).astype(float)
+            x, y, r = shapes[side]["iris"]
+            middle = ball[506:518, 506:518].mean((0, 1))
+            np.testing.assert_allclose(middle, rgb[round(y)-1:round(y)+2, round(x)-1:round(x)+2].mean((0, 1)), atol=22)
+            across = ball[505:519].mean(0)
+            gold = np.flatnonzero(across[:, 0]-across[:, 2] > 90)
+            angle = (gold.max()-gold.min())/1024*np.pi
+            radius = self.report["eyes"][name]["radius_mm"]/1000
+            self.assertAlmostEqual(angle*radius*fake.SCALE, 14, delta=4)
+            np.testing.assert_allclose(self.new.doc["materials"][-1]["pbrMetallicRoughness"]["metallicFactor"], 0)
+
+    def test_an_eye_half_under_hair_is_completed_from_the_other(self):
+        picture = fake.picture(fringe=False)
+        d = fake.D
+        shapes = {k: live_eyes.measure(picture, np.array(fake.MARKS[m], float), d) for k, m in (("R", "Right pupil"), ("L", "Left pupil"))}
+        self.assertIsNone(live_eyes.whole(picture, shapes, d)[2])
+        hidden = picture.copy()
+        x, y = fake.MARKS["Right pupil"]
+        hidden[y-22:y+16, x-26:x-6] = fake.SKIN
+        broken = dict(shapes, R=dict(shapes["R"], upper=[-15., 0], lower=[4., 0]))
+        out, done, which = live_eyes.whole(hidden, broken, d)
+        self.assertEqual(which, "R")
+        for key in ("corner_a", "corner_b"):
+            np.testing.assert_allclose(done["R"][key], shapes["R"][key], atol=2.5)
+        before, after = (np.abs(a[y-12:y+12, x-22:x+22].astype(float)-picture[y-12:y+12, x-22:x+22]).mean() for a in (hidden, out))
+        self.assertLess(after, .35*before)
+        self.assertTrue(np.array_equal(out[:, x+30:], hidden[:, x+30:]))
+        near = live_eyes.whole(hidden, broken, d, .7)[1]["R"]
+        self.assertGreater(near["corner_a"][0], done["R"]["corner_a"][0]+3)
+        live_eyes.check_shape(near, d)
+
     def test_sides_are_independent(self):
         prim = self.new.mesh("Lids")
         xyz = self.new.read(prim["attributes"]["POSITION"])
@@ -155,10 +196,10 @@ class LiveEyes(unittest.TestCase):
         far = np.linalg.norm(model.xyz-eye, axis=1)
         head = np.where(new_joints == 0, new, 0).sum(1)
         np.testing.assert_allclose(new.sum(1), 1, atol=1e-6)
-        np.testing.assert_allclose(head[far < .033], 1, atol=1e-6)
-        self.assertGreater((far < .033).sum(), 50)
-        np.testing.assert_array_equal(new[far > .061], weights[far > .061])
-        self.assertTrue((far[ids] < .061).all())
+        np.testing.assert_allclose(head[far < .043], 1, atol=1e-6)
+        self.assertGreater((far < .043).sum(), 50)
+        np.testing.assert_array_equal(new[far > .071], weights[far > .071])
+        self.assertTrue((far[ids] < .071).all())
 
     def test_eye_bones_follow_the_head(self):
         doc = self.new.doc

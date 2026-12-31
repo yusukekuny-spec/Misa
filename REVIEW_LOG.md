@@ -475,3 +475,21 @@ is not proven by this.
 Proof: all 59 test files pass. Real programs: ComfyUI 0.50.0 accepts every graph (`bad 0`), its mesh chain ends with `QA PASS`; Blender 5.3.1 and
 Godot 4.8: `PICTURES CHECK PASS`, `RELIEF CHECK PASS`, `RIG CHECK PASS` (six figures).
 Not run: the add-on check, because nothing it covers changed; anything on a graphics card.
+
+## Round 35 (2026-12-31, 0.2.0-alpha.8, milestone 1: the eyes look like the picture; hair told from dark clothes)
+The owner said that the eyes had lost quality and did not look like the pictures supplied. Looked at side by side at the same scale, that
+was right: the step that makes eyes movable replaced the painted eye with a made-up iris (small pupil, two rings) and an opening made of
+two plain arcs that cut into the lash line.
+1. `tools/live_eyes.py` now puts the picture's own eye on the ball: iris, pupil, highlight, lid shadow and white. Only what the lids hide
+   is continued from the colours beside it, iris as iris and white as white.
+2. The opening follows the measured edge with five terms per lid instead of two, and finds the white in the shade of the corners.
+3. A lid has a thickness now (an edge tucked under the ball), so no pale line shows along the lashes. New skin always lies on top of old
+   skin; it used to flicker through.
+4. If hair covers an outer corner in the picture, the other eye is mirrored into it, and drawn in where the head has no skin.
+5. `tools/hair_regions.py`: hair by colour, connection and place, with accessories and unsure triangles listed. On three outfits with dark
+   clothes the old colour rule took capes, vests and tops along; none are taken now, and a ribbon goes with the hair.
+6. `tools/face_paint.py` no longer paints skin on strands and ribbons that hang before the face.
+Proof: `test_live_eyes.py` (12), `test_hair_regions.py` (6), `test_face_paint.py` (18), `test_compose.py` (7). Private models of three
+outfits looked at from the front, 35 and 60 degrees, looking left, right and down, half closed and closed.
+Limits: the reconstruction models lashes as thin flaps at the outer corners. They are part of the mesh and still stand out from the side.
+Tried and dropped: widening the new skin past those flaps; it left more crumbs than it removed.

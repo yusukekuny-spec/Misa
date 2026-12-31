@@ -39,6 +39,10 @@ if [ "$1" = "--compose" ]; then
     shift
     exec "$PY" "$DIR/tools/compose.py" "$@"
 fi
+if [ "$1" = "--hair-regions" ]; then
+    shift
+    exec "$PY" "$DIR/tools/hair_regions.py" "$@"
+fi
 if [ "$1" = "--hair-sway" ]; then
     shift
     exec "$PY" "$DIR/tools/hair_sway.py" "$@"
