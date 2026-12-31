@@ -522,3 +522,12 @@ Limits: eye corners were compared by eye only. No time was measured for marking 
 Proof: `test_lineage.py` (6): chain in any order, new rig makes later steps stale, changed file, old reports without guesses, key changes
 with every dependency and only then, nothing written but the record. On a private asset with a chain of four steps all checksums fit, and a
 step of another character was refused.
+
+## Round 39 (2026-12-31, 0.2.0-alpha.8, release checks)
+1. All 62 test files pass.
+2. Real Godot 4.8 with private characters: `SWAY CHECK PASS` on three outfits, a swapped hairstyle and three files split into locks;
+   `COMBINED CHECK PASS` on three outfits and the swap; `LOD CHECK PASS`; a fresh import of four files loses nothing.
+3. Split into locks, 003 looks the same to the pixel as before from five sides.
+Not run: the ComfyUI and Blender checks, because `misa.py` changed in its version number only; anything on a graphics card.
+Still visible: thin flaps at the outer eye corners from the side, jagged hair at the cheek of 003, and jagged skin around the ears under
+the swapped hairstyle. All three come from the generated shape.

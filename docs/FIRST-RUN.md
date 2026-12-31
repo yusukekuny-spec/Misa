@@ -126,6 +126,12 @@ PC, Misa offers to tune again.
 
 # Changelog
 
+## New in 0.2.0-alpha.8
+- Fixed: the optional moving eyes looked worse than your pictures. They now use the picture's own eyes. Make such previews again.
+- Hair is no longer mixed up with dark clothes in the character review and the hair tools.
+- New optional tools: single strands, face points for you to correct, and a record of what a file was made from.
+  See `docs/refinement.md`.
+
 ## New in 0.2.0-alpha.7
 - Fixed: the small relief of reconstructed characters was lit from the wrong side. For a model you already have: menu 6,
   check it again, then rig it again.

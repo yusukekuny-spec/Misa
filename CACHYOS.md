@@ -1,4 +1,14 @@
-# Misa 0.2.0-alpha.7 for CachyOS
+# Misa 0.2.0-alpha.8 for CachyOS
+
+## New in Alpha 8
+
+* Moving eyes keep the look of your picture: its own iris, highlight, lash line and lid shape. In Alpha 7 they were drawn anew and looked worse.
+* Hair is told from dark clothes, and skin colour no longer lands on strands and ribbons.
+* `--hair-regions GLB OUT` shows which part is hair, `--hair-locks GLB OUT` makes the ponytail, side strands and fringe tips separate pieces.
+* `--suggest-landmarks` proposes the points of a face for you to correct; tried on other characters too.
+* `--lineage ASSET RECORD.json STEPS` tells whether a preview still belongs to the current character.
+
+Previews made with Alpha 7's `--live-eyes` should be made again: `--face-paint`, `--live-eyes`, `--compose`, in that order.
 
 ## New in Alpha 7
 
@@ -40,9 +50,9 @@ After the helper succeeds, run Misa and use 7 → 4 if still on Alpha 3. The hel
 * For a fresh installation, download the tar.gz and corresponding .sha256 into the same folder. In Fish run
 
 ```fish
-sha256sum -c Misa-0.2.0-alpha.7-CachyOS.tar.gz.sha256
-and tar -xzf Misa-0.2.0-alpha.7-CachyOS.tar.gz
-and cd Misa-0.2.0-alpha.7-CachyOS
+sha256sum -c Misa-0.2.0-alpha.8-CachyOS.tar.gz.sha256
+and tar -xzf Misa-0.2.0-alpha.8-CachyOS.tar.gz
+and cd Misa-0.2.0-alpha.8-CachyOS
 and ./misa.sh
 ```
 

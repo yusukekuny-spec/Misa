@@ -87,3 +87,5 @@
   clean-up, views and results of a 3D job checked for their place. Optional tools on a copy: face repaint, moving eyes and shapes, composing,
   swinging ponytail, scalp and hairstyle swap, levels, identity records, shared clips, fresh import, clipping, paired pictures.
   Checks: full suite; real ComfyUI 0.50.0, Blender 5.3.1 and Godot 4.8 (see REVIEW_LOG round 34).
+- 2026-12-31: 0.2.0-alpha.8, review rounds 35 to 39. The owner said the eyes had lost quality: they now come from the picture. Hair regions, single
+  locks, face points on other characters, lineage record. `misa.py` changed in its version only. Checks: full suite; Godot 4.8 (REVIEW_LOG round 39).

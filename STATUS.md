@@ -1,11 +1,14 @@
 # Misa 0.2 engineering status
 
-## 0.2.0-alpha.7 (2026-12-31)
+## 0.2.0-alpha.8 (2026-12-31)
 
 | Area | State |
 |---|---|
-| Face colour, relief, moving eyes, lids, brows, smile | works on four characters of one person (eyes on three); waits for the owner's eye |
+| Face colour, relief, moving eyes, lids, brows, smile | works on four characters of one person (eyes on three, from the picture itself since alpha 8); waits for the owner's eye |
 | Hair apart, scalp, swap, swinging ponytail | works; the scalp is a guess; one of two swaps refused for a real reason |
+| Which part is hair, single strands | three outfits with dark clothes; a fringe melted into the head stays one piece |
+| Face points | three anime sample characters, eight other figures; front and up to 20 degrees |
+| Record of files and steps | works; `misa.py` stays one file (docs/NOTES-claude.md) |
 | Levels for the distance, shared clips, identity, fresh import | works on real characters |
 | Views and results in their place, benchmark, clipping, paired pictures | works in tests; no reconstruction model was run |
 | Opening mouth, replacement head | not made: needs an artist's or a licensed head |
