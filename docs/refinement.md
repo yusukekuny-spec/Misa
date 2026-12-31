@@ -40,3 +40,20 @@ python tools/calibrate_views.py /private/body.glb /private/kit /private/cameras
 Inspired by AssetFurnace's local alignment approach, this diagnostic rasterizes the model's base colour and compares contrast-normalized reference patches against nearby painted features. The sheet shows reference, projected albedo and, when supported, a translated preview. Offsets are painted position minus reference position. A positive vertical offset points down. Matches at the search limit, flat patches, missing coverage and ambiguous peaks yield no displacement. A flagged camera suppresses matched offsets. A common offset requires three or more matches with 75% within four pixels of the median vector. Residuals subtract that vector.
 
 A coherent shift can come from framing, pose, projection, geometry or paint. The translated preview changes no asset. A z-buffer resolves the nearest surface but cannot verify that a visible patch belongs to a particular anatomical feature. Inspect the comparison and keep independent holdouts separate. These comparisons on input images are exploratory.
+
+## Repainting a face from its front picture
+
+```bash
+./misa.sh --face-paint assets/character_001 /private/face_paint_001
+```
+
+Works on a copy. It needs the asset folder with its raw model, static export, passing rig, front picture, camera and four estimated face marks, all from the same run, and NumPy, Pillow and SciPy. `--face-detail` is the earlier Alpha 6 pass and stays for comparison.
+
+1. The raw reconstruction names each surface as skin, feature or hair, because its own colours follow its own shape. The front picture is labelled the same way. Hair is painted only from hair and skin only from the face. If hair and skin colours are too close the tool stops and asks for `--labels MASK.png`, a reviewed picture the size of the front reference (red hair, green skin, blue eyes, brows and lips, black automatic).
+2. Features are placed on the shape, not on the old paint: nose base, mouth line, chin and the dark eye patches. `detail.json` lists each offset. When the shape gives no clear nose and mouth it uses the old paint's offsets and says so (`placed_on`).
+3. Texels are traced from the atlas to the camera. Texels claimed by two triangles are skipped, hidden texels are filled only from the same material, and a colour picture shared with another material channel is refused.
+4. The normal map is rebuilt from the raw model (`tools/normal_rebuild.py`, `--keep-normals` to skip). The reconstruction's own normal map runs the other way up; read without its tangents it lights the nose, lips and cheeks as if turned inside out.
+
+Mesh, weights, skeleton, clips and size never change. The picture is the paint source, so a close front match proves nothing about likeness. Look at `face-preview.glb` from the side and under moving light. Known limits: the outer two picture pixels of a fringe may still blend, surfaces no picture shows keep an estimated colour, painted eyes cannot move, and lighting painted into the front picture stays in the texture.
+
+`tools/face_probe.py ASSET NEW_DIR [--candidate PREVIEW.glb]` draws what each face pixel shows: colour, clay, normals, UV layout, UV islands and a second surface close behind. Its `probe.json` prints the numbers for `capture_character.gd -- MODEL NEW_DIR YAW --face X Y Z SIZE`, which takes matched close-ups from ten cameras under four lights.

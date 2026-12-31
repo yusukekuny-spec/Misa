@@ -319,3 +319,25 @@ Proof: `run_rig.py` with Blender 5.3.1 and Godot 4.8, RIG CHECK PASS: all six fi
 meshes (face, side, back, hand, running); new tests in `test_rig.QuadAttempts` (patches, borders, texture layers); full suite.
 Still open: mended tips have smaller quads than the rest; an arm under a cape pulls the cape along. No engine, API or
 graph change, so the real-ComfyUI check was not run. Not verified: the time on the owner's PC (two to four minutes on 4 cores here).
+
+## Round 23 (2026-12-31, 0.2.0-alpha.7, milestone 1: the broken outer brow and the face pass)
+Asked: where does the break between outer brow, eye and hair start, and does the Alpha 6 pass repair it?
+1. **It starts in the clean-up's picture painting**, not in the raw model and not in the rig. Where the brow shelf is steep
+   and its texture islands are tiny, picture outlines and shape outlines differ, so hair, skin and brow colours were mixed.
+   Alpha 6 blended the picture over that. New `tools/face_paint.py` labels surfaces from the raw model and paints each
+   material only from itself.
+2. **Alpha 6 kept a slip of the old paint.** It measured where the old paint lay, and nose and mouth had been painted well
+   below the modelled ones. The new pass measures nose base, mouth line and chin on the shape.
+3. **Normal maps were read upside down.** The reconstruction's bitangent runs down the picture (its tangents say so); the
+   clean-up drops the tangents, so Blender and Godot assume the standard and relief is lit from the wrong side.
+   Checked against the full-detail mesh: decoded relief correlates +0.18 with the real shape as shipped, -0.18 the other
+   way. `tools/normal_rebuild.py` rewrites the map in the standard convention and stores tangents. Fixing the clean-up
+   itself is milestone 2.
+4. Guards: overlapping texture islands, a shared colour picture, stale inputs, close hair and skin colours, an existing
+   output folder.
+Proof: `test_face_paint.py` (15) on a made-up head whose picture, shape and old paint disagree by known pixels: features
+land within 2 pixels of the shape, the planted hair patch goes, nothing but the pictures changes. Alpha 6's private result was
+reproduced byte for byte first, then both were captured in displayed Godot 4.8 with the same cameras (software Vulkan, not
+a graphics card). Full suite, `tests/capture_plan.py`.
+Dropped: overriding every rim texel by the raw label (made shards at the outer eye worse).
+Still open: small shards behind the outer eye corner from 45 degrees, painted eyes, no independent side picture.

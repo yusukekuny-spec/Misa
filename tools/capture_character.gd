@@ -1,9 +1,14 @@
 extends SceneTree
-## Godot 4.8. Run in a clean project. -- GLB NEW_DIRECTORY FRONT_YAW [--plan]
+## Godot 4.8. Run in a clean project. -- GLB NEW_DIRECTORY FRONT_YAW [--plan] [--face X Y Z SIZE]
+## --face frames a square of SIZE metres around a point in the model's own space (tools/face_probe.py prints it),
+## from nine directions, and adds the lit material under light from the left, the right and behind.
 ## FRONT_YAW is camera azimuth in degrees, measured from +Z towards +X.
 
 const VIEWS = {"front":0, "profile_minus":-90, "profile_plus":90,
     "oblique_minus":-45, "oblique_plus":45, "rear":180, "close":0, "gameplay_proxy":150}
+const FACE_VIEWS = {"front":0, "yaw_m15":-15, "yaw_p15":15, "yaw_m30":-30, "yaw_p30":30,
+    "yaw_m45":-45, "yaw_p45":45, "yaw_m90":-90, "yaw_p90":90, "front_far":0}
+const LIGHTS = {"lit":[-35,30], "lit_left":[-15,-70], "lit_right":[-15,70], "lit_behind":[-30,170]}
 
 func fail(message):
     printerr(message)
@@ -14,6 +19,16 @@ func _initialize():
 
 func run():
     var args = OS.get_cmdline_user_args()
+    var face = []
+    var at = args.find("--face")
+    if at >= 0:
+        for text in args.slice(at+1,at+5):
+            if text.is_valid_float() and is_finite(text.to_float()):
+                face.append(text.to_float())
+        args = args.slice(0,at) + args.slice(at+5)
+        if face.size() != 4 or face[3] <= 0:
+            fail("--face needs X Y Z and a size in metres")
+            return
     var plan = args.size() == 4 and args[3] == "--plan"
     if args.size() != (4 if plan else 3) or not args[2].is_valid_float() or not is_finite(args[2].to_float()):
         fail("Expected GLB, fresh directory, numeric front yaw and optional --plan")
@@ -90,7 +105,12 @@ func run():
         "version":Engine.get_version_info().string, "started_utc":Time.get_datetime_string_from_system(true),
         "renderer":RenderingServer.get_current_rendering_method(), "device":RenderingServer.get_video_adapter_name(),
         "light_degrees":[-35,30,0], "light_energy":1.2, "ambient_energy":0.45, "views":[]}
-    for label in VIEWS:
+    var views = VIEWS if face.is_empty() else FACE_VIEWS
+    var modes = ["clay","unlit","lit"] if face.is_empty() else ["clay","unlit"] + LIGHTS.keys()
+    if not face.is_empty():
+        record["face"] = face
+        record["lights"] = LIGHTS
+    for label in views:
         var target = bounds.get_center()
         var distance = height * 2
         camera.fov = 34
@@ -100,7 +120,10 @@ func run():
         elif label == "gameplay_proxy":
             distance = height * 3
             camera.fov = 50
-        var yaw = args[2].to_float() + VIEWS[label]
+        if not face.is_empty():
+            target = Vector3(face[0],face[1],face[2])
+            distance = face[3]/2/tan(deg_to_rad(17))*(4 if label == "front_far" else 1)
+        var yaw = args[2].to_float() + views[label]
         var direction = Vector3.BACK.rotated(Vector3.UP,deg_to_rad(yaw))
         if label == "gameplay_proxy":
             direction = (direction + Vector3.UP*0.2).normalized()
@@ -111,10 +134,13 @@ func run():
         record.views.append(view)
         if plan:
             continue
-        for mode in ["clay","unlit","lit"]:
+        for mode in modes:
+            if LIGHTS.has(mode):
+                light.rotation_degrees = Vector3(LIGHTS[mode][0],LIGHTS[mode][1],0)
+            var lit = LIGHTS.has(mode)
             for entry in originals:
                 var mesh_node = entry[0]
-                mesh_node.material_override = entry[1] if mode == "lit" else (clay if mode == "clay" else null)
+                mesh_node.material_override = entry[1] if lit else (clay if mode == "clay" else null)
                 for i in entry[2].size():
                     mesh_node.set_surface_override_material(i,entry[2][i][1 if mode == "unlit" else 0])
             await RenderingServer.frame_post_draw
