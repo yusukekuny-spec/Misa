@@ -139,6 +139,19 @@ class Character:
         self.names.append(name)
         return name
 
+    def swing(self, clip, bone, axis, degrees):
+        """Add a turn of one bone to a clip: `degrees(t)` about a model axis, t from 0 to 1 over the clip."""
+        from scipy.spatial.transform import Rotation
+        rows = next(r for n,r in self.clips if n==clip)
+        length = max(t.max() for _,_,_,t,_ in rows)
+        t = np.linspace(0,length,max(9,int(np.ceil(length*15))+1))
+        rest = self.rest[bone][:3,:3]
+        own = Rotation.from_matrix(self.rest[self.parent[bone]][:3,:3].T@rest)
+        a = np.deg2rad([degrees(x) for x in t/length])
+        q = (own*Rotation.from_rotvec(np.outer(a,rest.T@np.asarray(axis,float)))).as_quat()
+        q[np.cumsum(np.r_[0,(q[1:]*q[:-1]).sum(1)<0])%2==1] *= -1
+        rows.append((bone,"rotation","LINEAR",t,q))
+
     def weights(self, by_name, count):
         """A full weight table from {bone: weight of every point, or one number}."""
         w = np.zeros((count,len(self.names)))

@@ -7,7 +7,7 @@ import numpy as np
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from tests.test_motion import person as figure  # noqa: E402
-from tools import assemble, outfits, refine  # noqa: E402
+from tools import assemble, clipping, motion, outfits, refine  # noqa: E402
 from tools.compose import body_name  # noqa: E402
 
 
@@ -67,6 +67,21 @@ class Pieces(unittest.TestCase):
                     self.assertEqual(bone,"Hips")
                     self.assertLess(np.abs(x[0]-c.rest["Hips"][:3,3]).max(),.2)
 
+    def test_swing(self):
+        c = assemble.Character(figure())
+        c.bones("Hair_",[(0,1.6,-.1),(0,1.4,-.1),(0,1.2,-.1)],"Head")
+        c.swing("walk-loop","Hair_1",[1,0,0],lambda t:20*np.sin(2*np.pi*t))
+        v,n,uv,f = tube(.1,1.0,1.45)
+        c.piece("Body",(v,n,uv,f),paint(1,2,3),c.weights({"Chest":1},len(v)))
+        rig = motion.Rig(c.encode())
+        clip = rig.clip("walk-loop")
+        # The head follows the bending chest; what is left is the added turn, back is up for a negative one.
+        world = rig.play(clip,np.array([0,.25,.5,.75,1.]))
+        tip = [(np.linalg.inv(world["Head"][k])@world["Hair_2"][k])[:3,3]-(np.linalg.inv(world["Head"][0])@world["Hair_2"][0])[:3,3] for k in range(5)]
+        self.assertAlmostEqual(np.linalg.norm(tip[1]),.4*np.sin(np.deg2rad(10)),delta=.002)
+        self.assertAlmostEqual(tip[1][2],-tip[3][2],places=3)
+        self.assertLess(np.linalg.norm(tip[4]),1e-6)
+
     def test_reject(self):
         c = assemble.Character(figure())
         v,n,uv,f = tube(.1,1,1.4)
@@ -119,6 +134,38 @@ class Swap(unittest.TestCase):
         rows = outfits.table({"red":character()},{"through":figure()})
         self.assertFalse(rows[0]["compatible"])
         self.assertIn("different bones",rows[0]["reason"])
+
+
+class Recorded(unittest.TestCase):
+    """Poses from a running game instead of a clip."""
+    def poses(self, blob, move):
+        rig = motion.Rig(blob)
+        frames = []
+        for x in move:
+            row = []
+            for n in rig.names[::-1]:             # the engine has its own order
+                m = rig.rest[n].copy()
+                if n=="Hair_1":
+                    m[:3,3] += x
+                row += [*m[:3,0],*m[:3,1],*m[:3,2],*m[:3,3]]
+            frames.append(row)
+        return dict(fps=60,clip="walk-loop",bones=rig.names[::-1],frames=frames)
+
+    def test_between_frames(self):
+        blob = character(hair=.2)
+        still = clipping.check(blob,"Tail","Shirt",None,poses=self.poses(blob,[(0,0,0)]*3))
+        self.assertEqual(still["worst_mm"],0)
+        # From behind the shirt to in front of it within one frame: both frames are clean.
+        jump = clipping.check(blob,"Tail","Shirt",None,step=.02,poses=self.poses(blob,[(0,0,0),(0,0,.5)]))
+        self.assertTrue(jump["only_between_frames"])
+        self.assertGreater(jump["worst_mm"],1)
+
+    def test_other_skeleton(self):
+        blob = character()
+        p = self.poses(blob,[(0,0,0)]*2)
+        p["bones"][0] = "Wing"
+        with self.assertRaisesRegex(ValueError,"another skeleton"):
+            clipping.check(blob,"Tail","Shirt",None,poses=p)
 
 
 class Fit(unittest.TestCase):

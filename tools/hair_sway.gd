@@ -3,26 +3,31 @@ extends Node
 ## Put this script on a Node anywhere in the character's scene, or call HairSway.add(skeleton) from your own code.
 ## After moving the character to another place in one go, call reset() so that the tail does not whip.
 
-@export var prefix = "Hair_"
+@export var prefixes = PackedStringArray(["Hair_","HairL_","HairR_"])   ## the tail, then the locks beside the face
 @export_range(0,10) var stiffness = 3.0
 @export_range(0,1) var drag = .4
 @export_range(0,2) var gravity = .0      ## 0 keeps the sculpted shape at rest
-@export var radius = .03                 ## of the tail, for collisions
+@export var radius = .03                 ## of the tail, for collisions; side locks use a third of it
 
-var simulator
+var simulators = []
 
 func _ready():
     var from = owner if owner else get_parent()
     var found = [from] if from is Skeleton3D else from.find_children("*","Skeleton3D",true,false)
     for skeleton in found:
-        simulator = add(skeleton,prefix,stiffness,drag,gravity,radius)
-        if simulator:
+        for prefix in prefixes:
+            var tail = prefix == prefixes[0]
+            # Short locks beside the face stay closer to their shape than the tail.
+            var one = add(skeleton,prefix,stiffness if tail else 4*stiffness,drag if tail else minf(1,drag + .1),gravity,radius if tail else radius/3)
+            if one:
+                simulators.append(one)
+        if simulators:
             return
-    push_warning("No skeleton with bones called %s1, %s2 ..." % [prefix,prefix])
+    push_warning("No skeleton with bones called %s1, %s2 ..." % [prefixes[0],prefixes[0]])
 
 func reset():
-    if simulator:
-        simulator.reset()
+    for one in simulators:
+        one.reset()
 
 static func add(skeleton, prefix = "Hair_", stiffness = 3.0, drag = .4, gravity = .0, radius = .03):
     var count = 0
@@ -31,7 +36,7 @@ static func add(skeleton, prefix = "Hair_", stiffness = 3.0, drag = .4, gravity 
     if count < 2:
         return null
     var simulator = SpringBoneSimulator3D.new()
-    simulator.name = "HairSway"
+    simulator.name = prefix + "Sway"
     skeleton.add_child(simulator)
     simulator.set_setting_count(1)
     simulator.set_root_bone_name(0,prefix + "1")

@@ -1,5 +1,5 @@
 extends SceneTree
-## Godot 4.8, no display needed: godot --headless --fixed-fps 60 --script check_sway.gd -- SWAY.glb REPORT.json
+## Godot 4.8, no display needed: godot --headless --fixed-fps 60 --script check_sway.gd -- SWAY.glb REPORT.json [HairL_]
 ## Turns the head and the whole character sharply, at several frame rates and with a stall, and measures the tail.
 
 func _initialize():
@@ -18,10 +18,11 @@ func run():
     var sway = load(get_script().resource_path.get_base_dir().path_join("hair_sway.gd"))
     var document = GLTFDocument.new()
     var state = GLTFState.new()
-    if args.size() != 2 or document.append_from_file(args[0],state) != OK:
+    if not args.size() in [2,3] or document.append_from_file(args[0],state) != OK:
         print("SWAY CHECK FAIL: expected SWAY.glb REPORT.json")
         quit(1)
         return
+    var chain = args[2] if args.size() == 3 else "Hair_"
     var problems = []
     var report = {"engine":Engine.get_version_info().string, "rates":{}}
     var packed = PackedScene.new()
@@ -30,18 +31,19 @@ func run():
         child.owner = one
     packed.pack(one)
     one.free()
+    var least = 10 if chain == "Hair_" else 2
     for rate in [30,60,144,"stall"]:
         var scene = packed.instantiate()
         root.add_child(scene)
         for player in scene.find_children("*","AnimationPlayer",true,false):
             player.free()
         var skeleton = scene.find_children("*","Skeleton3D",true,false)[0]
-        var last = "Hair_1"
-        while skeleton.find_bone("Hair_" + str(int(last.trim_prefix("Hair_")) + 1)) >= 0:
-            last = "Hair_" + str(int(last.trim_prefix("Hair_")) + 1)
+        var last = chain + "1"
+        while skeleton.find_bone(chain + str(int(last.trim_prefix(chain)) + 1)) >= 0:
+            last = chain + str(int(last.trim_prefix(chain)) + 1)
         var before = tip(skeleton,last)
-        var root_before = bone(skeleton,"Head").affine_inverse() * bone(skeleton,"Hair_1").origin
-        var simulator = sway.add(skeleton)
+        var root_before = bone(skeleton,"Head").affine_inverse() * bone(skeleton,chain + "1").origin
+        var simulator = sway.add(skeleton,chain) if chain == "Hair_" else sway.add(skeleton,chain,12.0,.5,.0,.01)
         if not simulator:
             print("SWAY CHECK FAIL: no hair bones")
             quit(1)
@@ -59,7 +61,7 @@ func run():
         var watch = func():
             seen.tip = tip(skeleton,last)
             seen.most = maxf(seen.most,seen.tip.distance_to(before))
-            seen.drift = maxf(seen.drift,(bone(skeleton,"Head").affine_inverse() * bone(skeleton,"Hair_1").origin).distance_to(root_before))
+            seen.drift = maxf(seen.drift,(bone(skeleton,"Head").affine_inverse() * bone(skeleton,chain + "1").origin).distance_to(root_before))
             seen.wild = seen.wild or not seen.tip.is_finite()
         simulator.modification_processed.connect(watch)
         await advance.call(1.0,func(_t): pass)
@@ -76,10 +78,14 @@ func run():
         # Resting against a turned head's own shape: the tail should come back to where the sculptor put it.
         await advance.call(.3,func(_t): pass)
         row["after_0.3_s_mm"] = seen.tip.distance_to(before)*1000
-        await advance.call(2.0,func(_t): pass)
+        await advance.call(1.7,func(_t): pass)
+        var late = seen.tip
+        await advance.call(.3,func(_t): pass)
+        row["still_moving_mm"] = seen.tip.distance_to(late)*1000
         row["after_2_s_mm"] = seen.tip.distance_to(before)*1000
         skeleton.set_bone_pose_rotation(head,rest)
         await advance.call(2.0,func(_t): pass)
+        row["back_home_mm"] = seen.tip.distance_to(before)*1000
         seen.most = 0.0
         await advance.call(.4,func(t): scene.position = Vector3(1.6*t,0,0))
         row["dash_swing_mm"] = seen.most*1000
@@ -96,9 +102,11 @@ func run():
             problems.append("%s: the simulation blew up" % rate)
         if row.at_rest_mm > 3:
             problems.append("%s: the tail does not keep its shape at rest" % rate)
-        if row.head_turn_swing_mm < 10 or row.dash_swing_mm < 10:
+        if row.head_turn_swing_mm < least or row.dash_swing_mm < least:
             problems.append("%s: the tail does not swing" % rate)
-        if row["after_2_s_mm"] > 25 or row["after_2_s_mm"] > .5*row.head_turn_swing_mm:
+        # A lock beside the face may come to rest on the shoulder it was turned onto; it only has to lie still there.
+        var far = chain == "Hair_" and (row["after_2_s_mm"] > 25 or row["after_2_s_mm"] > .5*row.head_turn_swing_mm)
+        if far or row.still_moving_mm > 1 or row.back_home_mm > 3:
             problems.append("%s: the tail does not settle" % rate)
         if row.after_jump_and_reset_mm > 5:
             problems.append("%s: the tail whips after a jump" % rate)

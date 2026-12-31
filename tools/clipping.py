@@ -1,10 +1,11 @@
 """Find where one part of a moving character goes through another, also between two frames.
 
-python3 tools/clipping.py CHARACTER.glb PART OTHER_PART REPORT.json [--clip run-loop] [--step-mm 2]
+python3 tools/clipping.py CHARACTER.glb PART OTHER_PART REPORT.json [--clip run-loop] [--step-mm 2] [--poses POSES.json]
 
 PART is, for example, Hair or a garment, OTHER_PART the body. Triangles that already cross at rest are the design (a collar
 in the neck, a hair root in the skin) and are left out. Between frames the time is cut so finely that no point moves
-further than --step-mm. Touching without crossing does not count.
+further than --step-mm. Touching without crossing does not count. --poses takes what tools/record_motion.gd wrote, so that
+hair is judged where the game's physics put it.
 """
 import argparse
 import hashlib
@@ -146,11 +147,41 @@ def skinned(rig, blob, name, clip):
     return m,at
 
 
-def check(blob, part, other, clip_name, *, fps=30, step=.002):
+def recorded(rig, blob, name, poses):
+    """Like skinned, from bone positions frame by frame; between two frames bones turn the short way."""
+    from scipy.spatial.transform import Rotation
+    m = refine.Model(blob,name)
+    j,w = skinning(m)
+    x = np.column_stack((m.xyz.astype(float),np.ones(len(m.xyz))))
+    back = np.stack([np.linalg.inv(rig.rest[n]) for n in rig.names])
+    missing = set(rig.names)-set(poses["bones"])
+    require(not missing and len(poses["frames"])>1 and poses["fps"]>0,"These poses belong to another skeleton")
+    at = [poses["bones"].index(n) for n in rig.names]
+    data = np.array(poses["frames"],float).reshape(len(poses["frames"]),-1,4,3)[:,at]
+    require(np.isfinite(data).all(),"Broken poses")
+    turn = data[:,:,:3].transpose(0,1,3,2)
+    def pose(t):
+        k = min(max(t*poses["fps"],0),len(data)-1)
+        i = min(int(k),len(data)-2)
+        full = np.tile(np.eye(4),(len(at),1,1))
+        if k==i or k==i+1:
+            full[:,:3,:3] = turn[int(k)]
+        else:
+            full[:,:3,:3] = (Rotation.from_matrix(turn[i])*Rotation.from_rotvec((k-i)*(Rotation.from_matrix(turn[i]).inv()*Rotation.from_matrix(turn[i+1])).as_rotvec())).as_matrix()
+        full[:,:3,3] = data[i,:,3]*(1-(k-i))+data[i+1,:,3]*(k-i)
+        return np.einsum("nk,nkij,nj->ni",w,(full@back)[j],x)[:,:3]
+    return m,pose
+
+
+def check(blob, part, other, clip_name, *, fps=30, step=.002, poses=None):
     rig = Rig(blob)
-    clip = rig.clip(clip_name)
-    a,pose_a = skinned(rig,blob,part,clip)
-    b,pose_b = skinned(rig,blob,other,clip)
+    if poses:
+        clip_name = "recorded "+str(poses.get("clip"))
+        (a,pose_a),(b,pose_b) = (recorded(rig,blob,n,poses) for n in (part,other))
+    else:
+        clip = rig.clip(clip_name)
+        a,pose_a = skinned(rig,blob,part,clip)
+        b,pose_b = skinned(rig,blob,other,clip)
     rest_a,rest_b = a.xyz.astype(float),b.xyz.astype(float)
     p,q = rest_a[a.faces],rest_b[b.faces]
     cand = pairs(p.min(1),p.max(1),q.min(1),q.max(1))
@@ -163,7 +194,8 @@ def check(blob, part, other, clip_name, *, fps=30, step=.002):
         mark[f[ids]] = True
         return mark[f].any(1)
     root_a,root_b = (near(m,ids) for m,ids in ((a,designed[:,0]),(b,designed[:,1])))
-    last = max(rig.model.read(s["input"],"SCALAR").max() for s in clip["samplers"])
+    last = (len(poses["frames"])-1)/poses["fps"] if poses else max(rig.model.read(s["input"],"SCALAR").max() for s in clip["samplers"])
+    fps = poses["fps"] if poses else fps       # every recorded frame counts as one
     times = np.linspace(0,last,int(round(last*fps))+1)
     keep_a,keep_b = np.flatnonzero(~root_a),np.flatnonzero(~root_b)
     require(len(keep_a) and len(keep_b),"Everything already crosses at rest")
@@ -182,12 +214,15 @@ def main():
     parser.add_argument("report",type=Path)
     parser.add_argument("--clip")
     parser.add_argument("--step-mm",type=float,default=2)
+    parser.add_argument("--poses",type=Path,help="Recorded bone positions from tools/record_motion.gd")
     args = parser.parse_args()
     try:
         require(.1<=args.step_mm<=50,"Use a step of 0.1 to 50 mm")
         blob = args.character.read_bytes()
         names = [args.clip] if args.clip else [c["name"] for c in Rig(blob).d["animations"] if not c["name"].startswith("face-")]
-        out = dict(source=hashlib.sha256(blob).hexdigest(),step_mm=args.step_mm,clips=[check(blob,args.part,args.other,n,step=args.step_mm/1000) for n in names])
+        poses = json.loads(args.poses.read_text()) if args.poses else None
+        names = names[:1] if poses else names
+        out = dict(source=hashlib.sha256(blob).hexdigest(),step_mm=args.step_mm,clips=[check(blob,args.part,args.other,n,step=args.step_mm/1000,poses=poses) for n in names])
         with open(args.report,"x") as f:
             json.dump(out,f,indent=2)
         print(json.dumps(out,indent=2))
