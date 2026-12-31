@@ -38,6 +38,7 @@ Optional, started by `misa.sh --<name>`, need NumPy/SciPy/Pillow, work on a copy
 | `face_paint.py`, `normal_rebuild.py` | face colour from the front picture; relief from the raw model | |
 | `live_eyes.py`, `expressions.py` | eyeballs, lids, brows, smile, clip `face-check` | `add_mesh` |
 | `compose.py`, `check_combined.gd` | all layers in one file; check in a displayed Godot | |
+| `suggest_landmarks.py` | face points on a front picture, kept apart from corrections | `pupil_pair`, `features`, `score` |
 | `hair_regions.py` | hair, accessories and unsure triangles by colour, connection and place | `regions`, `cut` |
 | `hair_locks.py` | free hanging locks with name, root and line, each its own mesh | `find`, `check` |
 | `hair_sway.py`, `hair_sway.gd`, `check_sway.gd` | ponytail bones, Godot script, check | `skull`, `tail` |

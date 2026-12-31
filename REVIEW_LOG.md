@@ -502,3 +502,15 @@ Proof: `test_hair_locks.py` (8): same locks from shuffled triangles, a reversed 
 moved root, detached clip, one lock left out with every other part unchanged. Private models: three outfits, 3 to 4 locks each, looked at.
 Limit: the big fringe sweep is one surface with the head in all three models and cannot be told apart by shape.
 Tried and dropped: cutting at the slimmest place (halfway down the tail) and a lower limit (it took the back of the head along).
+
+## Round 37 (2026-12-31, 0.2.0-alpha.8, milestone 3: face points on other characters)
+1. `tools/suggest_landmarks.py` proposed pupils only and was tried on one character. It now also proposes eye corners, mouth corners, lips,
+   nose and chin, and says for every missing point why. Proposals, confidence, corrections and reasons are stored apart; `--score` compares.
+2. Both eyes must resemble each other's mirror image. Before, an ear and a cheek passed as a pair of eyes, and a strand beside an eye hid one.
+Proof: `test_suggest_landmarks.py` (8), with drawn faces: front, turned, one eye covered, one mark on a cheek, strong eyeliner, open mouth.
+Outside the repository: three anime sample characters by VRoid Project (free to use), each from the front, with an open mouth, turned 20 and
+40 degrees, against the true iris centres of the models and marks set by eye. 8 of 12 views found. Median and worst distance in percent of
+the eye distance: pupils 3 and 8, mouth corners 1 and 5, upper lip 1 and 1, chin 1 and 1. The four others (all three at 40 degrees, one at
+20 with a strand over the eye) give nothing. Eight other figures (dwarf, goblin, old farmer, marble bust, turkey, dragon, hooded woman,
+robot): right pupils on two, nothing on six, no wrong point.
+Limits: eye corners were compared by eye only. No time was measured for marking by hand against correcting.

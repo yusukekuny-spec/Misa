@@ -3,8 +3,15 @@ import hashlib
 import json
 from pathlib import Path
 import runpy
+import subprocess
+import sys
 import tempfile
 import unittest
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 tool = runpy.run_path(str(Path(__file__).resolve().parents[1]/"tools"/"suggest_landmarks.py"))
 
@@ -73,6 +80,124 @@ class PupilProposal(unittest.TestCase):
         (root/"hero_front.png").write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError,"changed"):
             tool["propose"](root,profile)
+
+
+def person(size=600, turn=0., cover=None, mouth="closed", liner=False, freckle=False, collar=False, tilt=0.):
+    """A drawn face and the true places of its points. turn: share of the eye distance everything moves sideways."""
+    from PIL import Image, ImageDraw
+    k = 3
+    img = Image.new("RGBA", (size*k, size*k))
+    d = ImageDraw.Draw(img)
+    s = size*k/600
+    el = lambda x, y, w, h, c: d.ellipse(((x-w)*s, (y-h)*s, (x+w)*s, (y+h)*s), fill=c)
+    skin, shade = "#d9b085", "#b98a62"
+    d.rectangle((250*s, 400*s, 350*s, 560*s), fill=shade)
+    d.polygon([(x*s, y*s) for x, y in ((170, 200), (430, 200), (425, 360), (370, 430), (300, 470), (230, 430), (175, 360))], fill=skin)
+    d.pieslice((160*s, 60*s, 440*s, 340*s), 180, 360, fill="#3a2838")
+    m = 300+turn*60
+    truth = {}
+    for side, x in (("Right", m-55*(1-abs(turn)*.2)), ("Left", m+55*(1-abs(turn)*.2))):
+        if liner:
+            el(x, 295, 31, 17, "#181014")
+        el(x, 296, 26, 13, "white")
+        el(x, 296, 11, 11, "#91600f")
+        el(x, 296, 6, 6, "black")
+        truth[side+" pupil"] = x, 296
+    if freckle:
+        el(m-95, 335, 5, 5, "#a02050")
+    if mouth == "open":
+        el(m, 392, 30, 16, "#7a2f30")
+        truth.update({"Upper lip": (m, 376), "Lower lip": (m, 408), "Right mouth corner": (m-30, 392), "Left mouth corner": (m+30, 392)})
+    elif mouth:
+        d.rectangle(((m-28)*s, 390*s, (m+28)*s, 394*s), fill="#7a2f30")
+        truth.update({"Right mouth corner": (m-28, 392), "Left mouth corner": (m+28, 392)})
+    if collar:
+        d.rectangle((200*s, 440*s, 400*s, 600*s), fill="#203040")
+    else:
+        truth["Chin"] = 300, 470
+    if cover:
+        x = truth[cover+" pupil"][0]
+        d.rectangle(((x-28)*s, 100*s, (x+28)*s, 420*s), fill="#3a2838")
+    return img.resize((size, size), Image.Resampling.LANCZOS), {n: (x/600, y/600) for n, (x, y) in truth.items()}
+
+
+class OtherPoints(unittest.TestCase):
+    """A front view, turned a little, one eye behind hair, one mark on a cheek, strong eyeliner, open mouth."""
+    def setUp(self):
+        try:
+            import scipy
+            from tools import suggest_landmarks
+        except ImportError:
+            self.skipTest("Optional Pillow, NumPy and SciPy")
+        self.tool = suggest_landmarks
+
+    def look(self, **kinds):
+        image, truth = person(**kinds)
+        pair = self.tool.pupil_pair(image)
+        self.assertTrue(pair)
+        found, missing = self.tool.features(image, pair)
+        points = {**pair, **{k: v[0] for k, v in found.items()}}
+        self.assertFalse(set(found) & set(missing))
+        self.assertEqual(set(found) | set(missing), set(self.tool.FEATURES))
+        d = truth["Left pupil"][0]-truth["Right pupil"][0]
+        return points, missing, {k: float(np.hypot(points[k][0]-p[0], points[k][1]-p[1]))/d for k, p in truth.items() if k in points}, truth
+
+    def test_faces(self):
+        for kinds in ({}, dict(turn=.5), dict(freckle=True), dict(liner=True), dict(mouth="open")):
+            with self.subTest(**kinds):
+                points, missing, off, truth = self.look(**kinds)
+                self.assertEqual(set(truth)-set(points), set())
+                self.assertLess(max(off.values()), .05, off)
+
+    def test_a_covered_eye_gives_no_points_at_all(self):
+        for side in ("Right", "Left"):
+            self.assertEqual(self.tool.pupil_pair(person(cover=side)[0]), {})
+
+    def test_missing_points_say_why(self):
+        points, missing, *_ = self.look(collar=True, mouth=None)
+        self.assertNotIn("Chin", points)
+        self.assertIn("mouth line", missing["Upper lip"])
+        points, missing, *_ = self.look(collar=True)
+        self.assertIn("covers the end of the chin", missing["Chin"])
+        self.assertIn("nose", missing["Nose tip"])
+
+    def pack(self, root, **kinds):
+        image, truth = person(**kinds)
+        image.save(root/"hero_front.png")
+        row = dict(source_pixels=[1000, 1200], source_sha256="a"*64, source_box_xywh=[200, 100, 600, 600], file="hero_front.png",
+                   sha256=hashlib.sha256((root/"hero_front.png").read_bytes()).hexdigest(), pixels=[600, 600])
+        meta = dict(identity="hero", total_height_m=1.85)
+        (root/"head.json").write_text(json.dumps(dict(schema="misa-head-1", views=dict(front=row), **meta)))
+        profile = dict(schema=1, views=dict(front=dict(pixels=[1000, 1200], sha256="a"*64, landmarks={})),
+                       coordinates="normalized image xy, origin top left", **meta)
+        (root/"profile.json").write_text(json.dumps(profile))
+        return profile, {k: [(200+600*x)/1000, (100+600*y)/1200] for k, (x, y) in truth.items()}
+
+    def test_proposals_stay_apart_from_corrections(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            profile, truth = self.pack(root)
+            call = [sys.executable, str(Path(__file__).resolve().parents[1]/"tools"/"suggest_landmarks.py")]
+            subprocess.run([*call, d, str(root/"profile.json"), str(root/"few.json")], check=True, capture_output=True)
+            few = json.loads((root/"few.json").read_text())["views"]["front"]["landmarks"]
+            self.assertEqual(set(few), {"Right pupil", "Left pupil"})
+            subprocess.run([*call, d, str(root/"profile.json"), str(root/"new.json"), "--all"], check=True, capture_output=True)
+            new = json.loads((root/"new.json").read_text())
+            plan = (root/"new.suggestions.json").read_bytes()
+            self.assertIn("Chin", new["views"]["front"]["landmarks"])
+            marks = new["views"]["front"]["landmarks"] = dict(truth)
+            marks["Nose tip"] = [.5, .3]
+            del marks["Left mouth corner"]
+            (root/"reviewed.json").write_text(json.dumps(new))
+            subprocess.run([*call, "--score", str(root/"new.suggestions.json"), str(root/"reviewed.json")], check=True, capture_output=True)
+            self.assertEqual((root/"new.suggestions.json").read_bytes(), plan)
+            result = json.loads((root/"new.corrections.json").read_text())
+            self.assertIn("Left mouth corner", result["not_marked_by_the_reviewer"])
+            self.assertIn("Nose tip", result["missed"])
+            self.assertLess(result["worst"], .05)
+            self.assertEqual(result["compared"]["Chin"]["reviewed"], truth["Chin"])
+            with self.assertRaises(ValueError):
+                self.tool.score(json.loads(plan), dict(profile, identity="other"))
 
 
 if __name__ == "__main__":

@@ -89,6 +89,19 @@ The body and the lids also share three shapes that push the existing skin: `brow
 
 The file also carries a clip, `face-check`: left blink, right blink, both, gaze, back to neutral, then each other shape and all of them together. Play it in a second `AnimationPlayer` beside idle, walk or run.
 
+## Face points without clicking them all
+
+```bash
+./misa.sh --suggest-landmarks /private/head_001 profile.json new_profile.json --all
+./misa.sh --suggest-landmarks --score new_profile.suggestions.json reviewed_profile.json
+```
+
+Looks for both pupils on the front head picture, then for eye corners, mouth corners, lips, nose and chin. Without `--all` only the pupils go into the new profile. Load it in the reference editor and correct it: a proposal is no measurement, and nothing is fitted to it on its own.
+
+`new_profile.suggestions.json` keeps every proposed point with how sure it is, and for every missing point the reason. It is never rewritten. `--score` compares it with your reviewed profile and writes `new_profile.corrections.json`: distances as shares of the eye distance, points that were missed, points you did not mark, and an empty `reason` per point for your notes.
+
+Works for drawn, painted and rendered faces from the front and turned up to about 20 degrees. It needs white on both sides of a dark iris. Turned further, with one eye covered or closed, it proposes nothing. Faces without a drawn nose get no nose tip, and very pale skin gives no eye corners.
+
 ## Which part is hair?
 
 ```bash
