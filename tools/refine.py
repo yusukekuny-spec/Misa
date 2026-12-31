@@ -494,6 +494,7 @@ def separate(model, plan):
         require(len(arr)==len(model.xyz),"Unequal point attributes")
         attrs[key] = (arr,a)
     summary = {}
+    shaped = d["meshes"][model.mesh]
     _,weld = np.unique(model.xyz,axis=0,return_inverse=True)
     welded = weld.ravel()[model.faces]
     for i,name in enumerate(["Body",*groups]):
@@ -504,7 +505,14 @@ def separate(model, plan):
         refs = {k:model.append_array(arr[ids],a["type"],a["componentType"],34962)
                 for k,(arr,a) in attrs.items()}
         ind = model.append_array(idx.ravel().astype("<u4"),"SCALAR",5125,34963)
-        mesh = dict(name=name,primitives=[dict(model.prim,attributes=refs,indices=ind)])
+        prim = dict(model.prim,attributes=refs,indices=ind)
+        mesh = dict(name=name,primitives=[prim])
+        if "targets" in prim:
+            cut = [{k:model.read(ref,"VEC3")[ids] for k,ref in t.items()} for t in prim.pop("targets")]
+            # Blend shapes stay with the part they move.
+            if any(np.any(a) for t in cut for a in t.values()):
+                mesh.update({k:shaped[k] for k in ("weights","extras") if k in shaped})
+                prim["targets"] = [{k:model.append_array(a,"VEC3",5126,34962) for k,a in t.items()} for t in cut]
         if i==0:
             d["meshes"][model.mesh] = mesh
         else:

@@ -83,7 +83,9 @@ In Godot turn the bones `LeftEye` and `RightEye` (children of `Head`; local Y lo
 
 Limits: one front picture decides both eyes, a very large eye makes a thick lid (up to a millimetre of air so that a straight-line blink clears a round ball), there is no wet line, no lashes as geometry and no mouth. Lids carry the painted lashes with them.
 
-The file also carries a clip, `face-check` (4.5 seconds): left blink, right blink, both, gaze, and back to neutral. Play it in a second `AnimationPlayer` beside idle, walk or run.
+The body and the lids also share three shapes that push the existing skin: `brows_up`, `smile_L` and `smile_R`. Set a shape on both meshes at once. If one would fold the skin over, none is made and `report.json` says why. The mouth cannot open: a generated face has nothing behind the lips.
+
+The file also carries a clip, `face-check`: left blink, right blink, both, gaze, back to neutral, then each other shape and all of them together. Play it in a second `AnimationPlayer` beside idle, walk or run.
 
 ## Face, eyes and hair on one character
 

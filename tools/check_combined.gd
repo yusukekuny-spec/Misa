@@ -113,6 +113,24 @@ func run():
             node.visible = true
         if (await shot()).get_data() != rest.get_data():
             problems.append("hiding the hair and showing it again changes the picture")
+    # Every blend shape alone, on all meshes that have it, then neutral again.
+    var names = {}
+    for node in scene.find_children("*","MeshInstance3D",true,false):
+        for i in node.mesh.get_blend_shape_count() if node.mesh is ArrayMesh else 0:
+            var name = str(node.mesh.get_blend_shape_name(i))
+            names[name] = names.get(name,[]) + [[node,i]]
+    report["blend_shapes"] = names.keys()
+    look.call(face,size*1.3,0)
+    var neutral = await shot()
+    for name in names:
+        for pair in names[name]:
+            pair[0].set_blend_shape_value(pair[1],1.0)
+        if (await shot(args[2].path_join("shape_%s.png" % name))).get_data() == neutral.get_data():
+            problems.append("the blend shape %s changes nothing" % name)
+        for pair in names[name]:
+            pair[0].set_blend_shape_value(pair[1],0.0)
+    if (await shot()).get_data() != neutral.get_data():
+        problems.append("the face does not return to neutral")
     var expression = null
     if player.has_animation("face-check"):
         expression = AnimationPlayer.new()

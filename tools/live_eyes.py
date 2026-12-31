@@ -20,9 +20,10 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 if __package__:
-    from . import refine, face_probe as probe, face_paint as fp
+    from . import refine, expressions, face_probe as probe, face_paint as fp
 else:
     import refine
+    import expressions
     import face_probe as probe
     import face_paint as fp
 
@@ -567,7 +568,8 @@ def add_mesh(model, name, mesh, material, joints, weights, targets=None):
     parent.append(len(d["nodes"])-1)
 
 
-# Seconds, left blink, right blink, sideways and upwards in degrees. Ends as it starts.
+# Seconds, left blink, right blink, sideways and upwards in degrees. Ends as it starts. Then the clip shows each of the
+# other shapes, half a second apart, and all of them together.
 FACE_CLIP = ((0,0,0,0,0),(.5,0,0,0,0),(.6,1,0,0,0),(.75,0,0,0,0),(1.1,0,0,0,0),(1.2,0,1,0,0),(1.35,0,0,0,0),(1.7,0,0,0,0),
              (1.8,1,1,0,0),(1.95,0,0,0,0),(2.3,0,0,20,0),(2.6,0,0,20,0),(2.8,0,0,-20,0),(3.1,0,0,-20,0),(3.3,0,0,0,-12),
              (3.6,0,0,0,10),(3.9,.5,.5,0,10),(4.2,0,0,0,0),(4.5,0,0,0,0))
@@ -577,14 +579,24 @@ def add_face_clip(model):
     """`face-check`: both blinks, gaze and back to neutral. It moves nothing the body clips move."""
     from scipy.spatial.transform import Rotation
     d = model.doc
-    keys = np.array(FACE_CLIP,float)
+    lids = next(m for m in d["meshes"] if m.get("name")=="Lids")["extras"]["targetNames"]
+    extra = len(lids)-2
+    keys = np.zeros((len(FACE_CLIP)+(2*extra+2 if extra else 0),5+extra))
+    keys[:len(FACE_CLIP),:5] = FACE_CLIP
+    if extra:
+        for i in range(extra+1):
+            row = len(FACE_CLIP)+2*i
+            keys[row:row+2,0] = [4.5+.7*i+.35,4.5+.7*i+.7]
+            keys[row,5:] = np.eye(extra)[i] if i<extra else 1
     t = model.append_array(keys[:,:1].astype("<f4"),"SCALAR",5126)
     def sampler(values, kind):
         clip["samplers"].append(dict(input=t,output=model.append_array(values.astype("<f4"),kind,5126),interpolation="LINEAR"))
         return len(clip["samplers"])-1
     clip = dict(name="face-check",channels=[],samplers=[])
     where = {n.get("name"):i for i,n in enumerate(d["nodes"])}
-    clip["channels"].append(dict(sampler=sampler(keys[:,1:3].reshape(-1,1),"SCALAR"),target=dict(node=where["Lids"],path="weights")))
+    clip["channels"].append(dict(sampler=sampler(np.column_stack((keys[:,1:3],keys[:,5:])).reshape(-1,1),"SCALAR"),target=dict(node=where["Lids"],path="weights")))
+    if extra:
+        clip["channels"].append(dict(sampler=sampler(keys[:,5:].reshape(-1,1),"SCALAR"),target=dict(node=model.node,path="weights")))
     turn = Rotation.from_euler("YX",np.column_stack((keys[:,3],-keys[:,4])),degrees=True)
     for bone in ("LeftEye","RightEye"):
         q = (Rotation.from_quat(d["nodes"][where[bone]]["rotation"])*turn).as_quat()
@@ -635,6 +647,28 @@ def build(model, view, align, rgb, marks, labels, shapes=None):
     keep = ~(eyes["R"]["chosen"]|eyes["L"]["chosen"])
     joints,weights,settled = settle(model,q,[e["verts"].mean(0) for e in eyes.values()])
     require(joints.max()<250,"Too many bones")
+    # Raised brows and a smile move skin and lids alike.
+    try:
+        lips = np.array(marks["lip region"],float)-box[:2]
+        line = [p for p in points if abs(p[1]-lips[1])<.2*d and abs(p[0]-lips[0])<.3*d]
+        corners = expressions.lip_corners(rgb,line[0] if line else lips,d)
+        fields = expressions.push(frame,move,{k:np.array(v,float)-box[:2] for k,v in marks.items()},corners,d)
+        faces_left = model.faces[keep]
+        free = np.zeros(len(q),bool)
+        for _,mark,_ in SIDES:                               # the skin around the brows, without the fringe over it
+            c = frame.metres(move(np.array([marks[mark]],float)-box[:2]-[0,.3*d]))[0]
+            a = np.linspace(0,2*np.pi,24,endpoint=False)
+            ring = c+np.column_stack((np.cos(a)*.5,np.sin(a)*.34))*d/frame.scale
+            skin,off = skin_around(model,q,ring,labels)
+            free[model.faces[skin&(off<.006)]] = True
+        low = frame.metres(move(np.array([marks["nose region"]],float)-box[:2]))[0]
+        front = q[:,2]>np.median(q[free,2])-.05
+        free |= front&(q[:,1]<low[1]+.35*d/frame.scale)&(np.abs(q[:,0]-low[0])<.9*d/frame.scale)
+        body_shapes,face_report = expressions.shapes(q,faces_left,normals,fields,free)
+        trouble_face = [k for k,v in face_report.items() if v["flipped"]>2]
+        require(not trouble_face,"Skin would fold over: "+", ".join(trouble_face))
+    except ValueError as exc:
+        fields,body_shapes,face_report = {},[],str(exc)
     size = np.array(rgb.shape[1::-1],float)
     # Lids of both eyes are one mesh with two blend shapes.
     v,n,uv,f,js,ws,blink = [],[],[],[],[],[],{}
@@ -664,6 +698,14 @@ def build(model, view, align, rgb, marks, labels, shapes=None):
         p,nd_ = np.zeros_like(v),np.zeros_like(v)
         p[start:start+len(dp)],nd_[start:start+len(dp)] = dp,dn
         targets.append((f"blink_{k}",frame.back(p),frame.back(nd_)))
+    if fields:
+        base = vertex_normals(v,f)
+        for name in expressions.NAMES:
+            shift = fields[name](v)
+            targets.append((name,frame.back(shift),frame.back(vertex_normals(v+shift,f)-base)))
+        model.prim["targets"] = [dict(POSITION=model.append_array(frame.back(p).astype("<f4"),"VEC3",5126,34962),
+                                      NORMAL=model.append_array(frame.back(n_).astype("<f4"),"VEC3",5126,34962)) for _,p,n_ in body_shapes]
+        model.doc["meshes"][model.mesh].update(weights=[0.]*len(body_shapes),extras=dict(targetNames=[t[0] for t in body_shapes]))
     rough = .8
     model.prim["indices"] = model.append_array(model.faces[keep].ravel().astype("<u4"),"SCALAR",5125,34963)
     skin_material = add_material(model,"Lids",add_image(model,png(lids_picture(rgb,shapes.values()))),rough)
@@ -710,7 +752,7 @@ def build(model, view, align, rgb, marks, labels, shapes=None):
             corner_travel_mm=float(1000*np.linalg.norm((e["shut"]-e["verts"])[ends],axis=1).max()),fit_error_mm=1000*e["misfit"],
             lids_moved_from_skin_mm=1000*e["moved"],ball_pixels=shown,triangles_cut=int(e["chosen"].sum()),triangles_added=int(len(e["faces"])+len(balls[k][1])),rim_without_skin=e["bare"],ball_above_skin_mm=1000*e["stands_out"],
             iris_colours="measured" if k in colours else "taken from the other eye: "+trouble[k])
-    report.update(blend_shapes=[t[0] for t in targets],bones=sorted(centres),triangles=int(keep.sum()+len(f)+sum(len(b[1]) for b in balls.values())),
+    report.update(blend_shapes=[t[0] for t in targets],expressions=face_report,bones=sorted(centres),triangles=int(keep.sum()+len(f)+sum(len(b[1]) for b in balls.values())),
                   triangles_before=int(len(keep)),points_given_to_the_head_bone=len(settled),visual_approval=False)
     return report,shapes
 

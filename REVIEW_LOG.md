@@ -406,3 +406,13 @@ original's, hair hidden and shown again, original, combined, original gives the 
 Proof: `test_face_paint.py` (18; the clip test fails when the clip rule is switched off). Repaint of all four characters
 rendered in Godot from the front and the side and looked at. `COMBINED CHECK PASS` for the three with eyes; lids at least
 0.16 mm off the ball in every pose.
+
+## Round 29 (2026-12-31, 0.2.0-alpha.7, milestone 7: brows and smile)
+1. `tools/expressions.py` adds `brows_up`, `smile_L` and `smile_R` to body and lids. One function of place moves both, so a lid's rim
+   never leaves the skin.
+2. The made-up head found two faults: the last row of triangles beside skin that must stay folded over (the push now fades there),
+   and points at the edge of the fringe rose with the brow (skin more than 6 mm in front of the face now stays).
+3. Splitting off the hair keeps blend shapes with the part they move (`refine.separate`).
+4. Not done: opening the mouth. It needs lips cut apart, an inside and teeth, made by an artist or a head generator.
+Proof: `test_live_eyes.py` (10), `test_compose.py` (7). Godot 4.8: each shape alone changes the picture, neutral comes back pixel for
+pixel, `COMBINED CHECK PASS`; no folded triangle on three private characters except two at one brow edge.

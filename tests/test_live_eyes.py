@@ -82,9 +82,9 @@ class LiveEyes(unittest.TestCase):
         prim = self.new.mesh("Lids")
         xyz = self.new.read(prim["attributes"]["POSITION"])
         names = next(m for m in self.new.doc["meshes"] if m.get("name") == "Lids")["extras"]["targetNames"]
-        self.assertEqual(names, ["blink_L", "blink_R"])
+        self.assertEqual(names, ["blink_L", "blink_R", "brows_up", "smile_L", "smile_R"])
         middle = (fake.MID+6-fake.W/2)/fake.SCALE
-        for name, target in zip(names, prim["targets"]):
+        for name, target in zip(names[:2], prim["targets"]):
             moved = np.linalg.norm(self.new.read(target["POSITION"]), axis=1) > 1e-7
             self.assertGreater(moved.sum(), 100)
             # The character's left is the picture's right.
@@ -106,13 +106,41 @@ class LiveEyes(unittest.TestCase):
         nodes = self.new.doc["nodes"]
         moved = {(nodes[c["target"]["node"]]["name"], c["target"]["path"]): self.new.read(clip["samplers"][c["sampler"]]["output"]) for c in clip["channels"]}
         self.assertEqual(clip["name"], "face-check")
-        self.assertEqual(set(moved), {("Lids", "weights"), ("LeftEye", "rotation"), ("RightEye", "rotation")})
-        lids = moved["Lids", "weights"].reshape(-1, 2).tolist()
+        self.assertEqual(set(moved), {("Lids", "weights"), ("Body", "weights"), ("LeftEye", "rotation"), ("RightEye", "rotation")})
+        both = moved["Lids", "weights"].reshape(-1, 5)
+        np.testing.assert_array_equal(both[:, 2:], moved["Body", "weights"].reshape(-1, 3))
+        lids = both[:, :2].tolist()
         for shape in ([0, 0], [1, 0], [0, 1], [1, 1]):
             self.assertIn(shape, lids)
         for values in moved.values():
-            n = 2 if values.shape[1] == 1 else 1
+            n = 1 if values.shape[1] == 4 else 5 if len(values) == len(both)*5 else 3
             np.testing.assert_allclose(values[:n], values[-n:], atol=1e-6)
+
+    def test_brows_and_smile_push_skin_only(self):
+        mesh = self.new.doc["meshes"][0]
+        self.assertEqual(mesh["extras"]["targetNames"], ["brows_up", "smile_L", "smile_R"])
+        xyz = self.new.read(mesh["primitives"][0]["attributes"]["POSITION"])
+        shift = [self.new.read(t["POSITION"]) for t in mesh["primitives"][0]["targets"]]
+        size = len(fake.sheet(fake.MID-140, fake.MID+140, fake.EYE-170, fake.EYE+190, 2, fake.head)[0])
+        middle = (fake.MID+6-fake.W/2)/fake.SCALE
+        for name, d in zip(mesh["extras"]["targetNames"], shift):
+            with self.subTest(name):
+                moved = np.linalg.norm(d, axis=1) > 5e-4
+                self.assertGreater(moved.sum(), 50)
+                self.assertGreater(d[moved, 1].min(), 0)                    # everything goes up
+                self.assertLess(np.linalg.norm(d, axis=1).max(), .15*fake.D/fake.SCALE)
+                self.assertFalse(moved[size:].any())                       # never the fringe
+        self.assertGreater(xyz[np.linalg.norm(shift[1], axis=1) > 5e-4, 0].min(), middle-.003)
+        self.assertLess(xyz[np.linalg.norm(shift[2], axis=1) > 5e-4, 0].max(), middle+.003)
+        self.assertLessEqual(max(v["flipped"] for v in self.report["expressions"].values()), 2)
+
+    def test_a_fold_is_noticed(self):
+        from tools import expressions
+        xyz = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], float)
+        faces = np.array([[0, 1, 2]])
+        self.assertEqual(expressions.flips(xyz, xyz+[0, 0, 1], faces), 0)
+        self.assertEqual(expressions.flips(xyz, xyz*[-1, 1, 1], faces), 1)
+        self.assertEqual(expressions.flips(xyz, xyz*[.05, 1, 1], faces), 1)
 
     def test_skin_near_an_eye_follows_the_head_alone(self):
         model = refine.Model((self.root/"paint"/"face-preview.glb").read_bytes())
