@@ -99,6 +99,19 @@ Colour alone takes a dark cape for hair. This also looks at how things hang toge
 
 Limits: hair of nearly the colour of the skin is refused. A cape of exactly the hair's colour that is welded to it over a wide area can still be taken along. The border follows triangles, so on a coarse mesh it is jagged.
 
+## Single locks of hair
+
+```bash
+./misa.sh --hair-locks combined_or_sway_preview.glb /private/locks_001
+./misa.sh --hair-locks --check /private/locks_001/locks.json combined_or_sway_preview.glb
+```
+
+Do this last, on a file whose hair is already a part of its own. Every lock that hangs free and is long for its thickness becomes its own mesh: the ponytail, side strands, long fringe tips. The names go by place and length (`HairTail1`, `HairSideL1`, `HairFringe1`; L is the character's left) and stay the same when the triangles are written in another order. Each node carries its root, the line from root to tip, direction, length and widths under `extras.hair_lock`; material, weights and bones are those of the hair.
+
+Look at `locks.png`. To change a border or a name, edit `locks.json`, run `--check` on it (it finds lines that run from tip to root, wrong roots, triangles used twice and locks that hang on nothing) and split again with `--locks locks.json`. `--without HairSideL1` leaves a lock out; nothing else changes.
+
+Limits: hair that lies on the head or is melted into its neighbours is one surface in a generated model and stays with `Hair`. A ribbon tied into a strand goes with that strand. Borders follow triangles. Cutting a lock out leaves the hole where it grew.
+
 ## Face, eyes and hair on one character
 
 ```bash

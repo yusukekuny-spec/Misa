@@ -493,3 +493,12 @@ Proof: `test_live_eyes.py` (12), `test_hair_regions.py` (6), `test_face_paint.py
 outfits looked at from the front, 35 and 60 degrees, looking left, right and down, half closed and closed.
 Limits: the reconstruction models lashes as thin flaps at the outer corners. They are part of the mesh and still stand out from the side.
 Tried and dropped: widening the new skin past those flaps; it left more crumbs than it removed.
+
+## Round 36 (2026-12-31, 0.2.0-alpha.8, milestone 2: single locks of hair)
+1. New `tools/hair_locks.py` (`./misa.sh --hair-locks`): sweeps the hair from the tips to the crown and keeps the pieces that are long for
+   their thickness. A tail that touches the head further down is cut where it leaves the skull, with the rule of `--hair-sway`.
+2. Each lock has a stable name, root, centre line, direction and widths; `--check` tests an edited list, `--without` leaves locks out.
+Proof: `test_hair_locks.py` (8): same locks from shuffled triangles, a reversed line found though its points are the same, doubled lock,
+moved root, detached clip, one lock left out with every other part unchanged. Private models: three outfits, 3 to 4 locks each, looked at.
+Limit: the big fringe sweep is one surface with the head in all three models and cannot be told apart by shape.
+Tried and dropped: cutting at the slimmest place (halfway down the tail) and a lower limit (it took the back of the head along).

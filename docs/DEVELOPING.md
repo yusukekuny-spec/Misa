@@ -39,6 +39,7 @@ Optional, started by `misa.sh --<name>`, need NumPy/SciPy/Pillow, work on a copy
 | `live_eyes.py`, `expressions.py` | eyeballs, lids, brows, smile, clip `face-check` | `add_mesh` |
 | `compose.py`, `check_combined.gd` | all layers in one file; check in a displayed Godot | |
 | `hair_regions.py` | hair, accessories and unsure triangles by colour, connection and place | `regions`, `cut` |
+| `hair_locks.py` | free hanging locks with name, root and line, each its own mesh | `find`, `check` |
 | `hair_sway.py`, `hair_sway.gd`, `check_sway.gd` | ponytail bones, Godot script, check | `skull`, `tail` |
 | `hairstyle.py` | scalp and hairstyle swap | `binds`, `skinning`, `middle` |
 | `lod.py`, `lod.gd`, `check_lod.gd` | lighter levels, switching, check | `distance` |
