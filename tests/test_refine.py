@@ -57,3 +57,45 @@ class Refine(unittest.TestCase):
         result = rig(m,True)
         self.assertFalse(result["changed"])
         self.assertAlmostEqual(result["before"]["bend"]["peak"],1)
+
+
+class Hair(unittest.TestCase):
+    def test_split_retains_skin_and_uv(self):
+        from tools.refine import separate
+        m = sample()
+        parts = {"Fringe":[0,1],"Locks":[4,5]}
+        report = separate(m,dict(source_sha256=m.digest,parts=parts))
+        self.assertEqual(len(m.doc["meshes"]),3)
+        self.assertEqual(len(m.doc["skins"]),1)
+        self.assertEqual(sum(x["triangles"] for x in report["parts"].values()),len(m.faces))
+        for node in m.doc["nodes"]:
+            if "mesh" not in node:
+                continue
+            self.assertEqual(node["skin"],0)
+            prim = m.doc["meshes"][node["mesh"]]["primitives"][0]
+            faces = m.read(prim["indices"],"SCALAR",(5125,)).ravel()
+            rows = parts.get(node["name"],[2,3,6,7,8,9,10,11])
+            for key,ref in prim["attributes"].items():
+                kind = m.doc["accessors"][ref]["type"]
+                new = m.read(ref,kind,(5126,5121))
+                old = m.read(m.attrs[key],kind,(5126,5121))
+                np.testing.assert_array_equal(new[faces],old[m.faces[rows].ravel()])
+
+    def test_reject_invalid_selections(self):
+        from tools.refine import separate
+        for parts in ({"A":[0,0]},{"A":[0],"B":[0]},{"Hair":[-1]},
+                      {"A":[True]},{"A":list(range(12))},{"Hair":[12]}):
+            m = Model(make_glb())
+            with self.assertRaises(ValueError):
+                separate(m,dict(source_sha256=m.digest,parts=parts))
+        with self.assertRaises(ValueError):
+            separate(m,dict(source_sha256="wrong",parts={"Hair":[0]}))
+
+    def test_texture_and_cleanup(self):
+        from tools.refine import hair_proposal,clean_selection
+        m = Model(make_glb())
+        box = [-1,-1,-1,1,2,1]
+        ids = hair_proposal(m,["808080"],255,box)
+        self.assertEqual(len(ids),12)
+        self.assertEqual(clean_selection(m,[0],box,1),[])
+        self.assertEqual(len(clean_selection(m,ids[1:],box,1)),12)

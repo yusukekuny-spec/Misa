@@ -217,17 +217,180 @@ def rig(model, repair=False):
     return report
 
 
+def hair_proposal(model, palette, tolerance, bounds):
+    """Classify triangle interiors by base colour within an explicit Y-up box."""
+    from PIL import Image
+    import io
+    d = model.doc
+    mat = d["materials"][model.prim["material"]]
+    tex = mat["pbrMetallicRoughness"]["baseColorTexture"]
+    require(tex.get("texCoord",0)==0 and not tex.get("extensions"),"Expected original UV0")
+    img = d["images"][d["textures"][tex["index"]]["source"]]
+    view = d["bufferViews"][img["bufferView"]]
+    start = view.get("byteOffset",0)
+    with Image.open(io.BytesIO(model.bin[start:start+view["byteLength"]])) as src:
+        pixels = np.asarray(src.convert("RGBA"))
+    uv = model.read(model.attrs["TEXCOORD_0"],"VEC2")
+    lo,hi = np.asarray(bounds,dtype=float).reshape(2,3)
+    require(np.isfinite(bounds).all() and (lo<hi).all() and 0<tolerance<=255,"Invalid selection")
+    vertices = model.xyz[model.faces]
+    ids = np.flatnonzero(((vertices>=lo)&(vertices<=hi)).all(axis=(1,2)))
+    samples = np.array([[.6,.2,.2],[.2,.6,.2],[.2,.2,.6]])
+    coords = (samples@uv[model.faces[ids]])%1
+    rgba = pixels[(coords[:,:,1]*len(pixels)).astype(int),
+                  (coords[:,:,0]*pixels.shape[1]).astype(int)]
+    ok = np.zeros(rgba.shape[:2],bool)
+    for hexcode in palette:
+        c = bytes.fromhex(hexcode)
+        require(len(c)==3,"Use six hex digits per colour")
+        ok |= np.linalg.norm(rgba[:,:,:3].astype(float)-list(c),axis=2)<=tolerance
+    return ids[((rgba[:,:,3]>127)&ok).sum(1)>=2].tolist()
+
+
+def clean_selection(model, ids, bounds, limit):
+    """Remove small islands and fill small holes on the welded triangle graph."""
+    require(type(limit) is int and limit>=0,"Invalid island size")
+    if not limit or not ids:
+        return ids
+    _,weld = np.unique(model.xyz,axis=0,return_inverse=True)
+    tri = weld.ravel()[model.faces]
+    links = [[] for _ in tri]
+    edges = {}
+    for i,(a,b,c) in enumerate(tri.tolist()):
+        for x,y in ((a,b),(b,c),(c,a)):
+            edges.setdefault((min(x,y),max(x,y)),[]).append(i)
+    boundary = set()
+    for pair in edges.values():
+        if len(pair)==2:
+            a,b = pair
+            links[a].append(b)
+            links[b].append(a)
+        else:
+            boundary.update(pair)
+    old = np.zeros(len(tri),bool)
+    old[ids] = True
+    result = old.copy()
+    seen = set()
+    lo,hi = np.reshape(bounds,(2,3))
+    inside = ((model.xyz>=lo)&(model.xyz<=hi)).all(1)[model.faces].all(1)
+    for i in range(len(tri)):
+        if i in seen:
+            continue
+        group = [i]
+        seen.add(i)
+        for k in group:
+            for j in links[k]:
+                if j not in seen and old[j]==old[i]:
+                    group.append(j)
+                    seen.add(j)
+        if len(group)<=limit and (old[i] or (
+                boundary.isdisjoint(group) and inside[group].all()
+                and any(old[j] for k in group for j in links[k]))):
+            result[group] = not old[i]
+    return np.flatnonzero(result).tolist()
+
+
+def preview_selection(model, ids, path):
+    """Approximate orthographic review only. Triangle centre order is not a depth buffer."""
+    from PIL import Image,ImageDraw
+    if not ids:
+        return
+    points = model.xyz[model.faces].astype(float)
+    subset = points[ids].reshape(-1,3)
+    center = (subset.max(0)+subset.min(0))/2
+    span = float(np.ptp(subset,axis=0).max())
+    require(span>0,"Collapsed selection")
+    chosen = np.zeros(len(points),bool)
+    chosen[ids] = True
+    sheet = Image.new("RGB",(2048,512),"white")
+    for n,(axis,depth,sign) in enumerate(((0,2,1),(2,0,1),(0,2,-1),(2,0,-1))):
+        tile = Image.new("RGB",(512,512),"white")
+        draw = ImageDraw.Draw(tile)
+        xy = (points[:,:,[axis,1]]-center[[axis,1]])*[sign,-1]*(450/span)+256
+        for k in np.argsort(points[:,:,depth].mean(1)*sign):
+            draw.polygon([tuple(p) for p in xy[k]],fill="#544676" if chosen[k] else "#ffe1b3")
+        sheet.paste(tile,(512*n,0))
+    sheet.save(path)
+
+
+def separate(model, plan):
+    """Split reviewed indexed triangles. Duplicate boundary data exactly."""
+    import re
+    require(plan["source_sha256"]==model.digest,"Stale hair plan")
+    groups = plan["parts"]
+    require(isinstance(groups,dict) and groups,"Missing hair components")
+    d = model.doc
+    node = d["nodes"][model.node]
+    require(set(node)<={"name","mesh","skin"} and not model.prim.get("extensions"),
+            "Expected untransformed Misa mesh")
+    parent, = [n["children"] for n in d["nodes"] if model.node in n.get("children",[])] or [
+        s["nodes"] for s in d["scenes"] if model.node in s["nodes"]]
+    labels = np.zeros(len(model.faces),int)
+    for i,(name,faces) in enumerate(groups.items(),1):
+        require(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,50}",name) and name!="Body"
+                and not any(n.get("name")==name for n in d["nodes"]),"Invalid or duplicate part name")
+        idx = np.asarray(faces)
+        require(idx.ndim==1 and idx.dtype.kind in "iu" and len(idx)>0
+                and idx.min()>=0 and idx.max()<len(labels) and len(np.unique(idx))==len(idx)
+                and not labels[idx].any(),"Missing, overlapping or invalid triangles")
+        labels[idx] = i
+    require((labels==0).any(),"Cannot remove the entire body")
+    attrs = {}
+    for key,ref in model.attrs.items():
+        a = d["accessors"][ref]
+        arr = model.read(ref,a["type"],(5126,5121,5123))
+        require(len(arr)==len(model.xyz),"Unequal point attributes")
+        attrs[key] = (arr,a)
+    summary = {}
+    _,weld = np.unique(model.xyz,axis=0,return_inverse=True)
+    welded = weld.ravel()[model.faces]
+    for i,name in enumerate(["Body",*groups]):
+        ids,idx = np.unique(model.faces[labels==i],return_inverse=True)
+        shared = np.intersect1d(welded[labels==i],welded[labels!=i])
+        summary[name] = dict(triangles=int((labels==i).sum()),shared_positions=len(shared))
+        # Compact each mesh so bounds and editable vertices refer only to that part.
+        refs = {k:model.append_array(arr[ids],a["type"],a["componentType"],34962)
+                for k,(arr,a) in attrs.items()}
+        ind = model.append_array(idx.ravel().astype("<u4"),"SCALAR",5125,34963)
+        mesh = dict(name=name,primitives=[dict(model.prim,attributes=refs,indices=ind)])
+        if i==0:
+            d["meshes"][0] = mesh
+        else:
+            parent.append(len(d["nodes"]))
+            d["nodes"].append(dict(node,name=name,mesh=len(d["meshes"])))
+            d["meshes"].append(mesh)
+    return dict(changed=True,parts=summary)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode",choices=["rig"])
+    parser.add_argument("mode",choices=["rig","hair"])
     parser.add_argument("source",type=Path)
     parser.add_argument("output",type=Path,help="Fresh private directory")
     parser.add_argument("--repair",action="store_true",help="Try a local skin-weight correction on a copy")
+    parser.add_argument("--parts",type=Path,help="Reviewed JSON mapping of part names to triangle IDs")
+    parser.add_argument("--island-limit",type=int,default=0,help="Optional small triangle component cleanup")
+    parser.add_argument("--colours",nargs="+",help="Hair samples in RGB hex")
+    parser.add_argument("--bounds",nargs=6,type=float,help="Minimum XYZ then maximum XYZ")
+    parser.add_argument("--tolerance",type=float,default=40)
     args = parser.parse_args()
     model = Model(args.source.read_bytes())
     args.output.mkdir(mode=0o700)
-    report = rig(model,args.repair)
-    if report["changed"]:
+    if args.mode=="hair":
+        require(not args.repair,"Repair the rig separately before splitting")
+        if args.parts:
+            report = separate(model,json.loads(args.parts.read_text()))
+        else:
+            require(args.colours and args.bounds,"Specify --colours and --bounds or --parts")
+            ids = hair_proposal(model,args.colours,args.tolerance,args.bounds)
+            ids = clean_selection(model,ids,args.bounds,args.island_limit)
+            preview_selection(model,ids,args.output/"selection.png")
+            report = dict(changed=False,proposed_triangles=len(ids))
+            (args.output/"proposal.json").write_text(json.dumps(
+                dict(source_sha256=model.digest,parts={"Hair":ids})))
+    else:
+        report = rig(model,args.repair)
+    if args.mode=="rig" and report["changed"]:
         for _ in range(3):
             if max(row["peak"] for row in report["after"].values())<2:
                 break
