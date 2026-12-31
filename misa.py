@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.2.0-alpha.3"
+MISA_VERSION = "0.2.0-alpha.4"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -490,6 +490,8 @@ def ask(prompt, default=None):
 
 
 def yes(prompt, default=True):
+    if getattr(RT,"setup_running",False):
+        return False
     v = ask(f"{prompt} ({'Y/n' if default else 'y/N'})").lower()
     return default if not v else v.startswith("y")
 
@@ -4777,6 +4779,8 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
             "triangle_budget": int(RT.overrides.get("faces_3d", settings.get("faces_3d"))),
             "misa": MISA_VERSION, "comfyui": comfy_version(),
             "models": {r: m["name"] for r, m in models.items()}}
+    if RT.overrides.get("identity_3d"):
+        spec["identity"] = RT.overrides["identity_3d"]
     save_json(os.path.join(adir, "spec.json"), spec)
     info(f"New asset {aid} (seed {seed}).")
     tried, plan = set(), None
@@ -8264,9 +8268,14 @@ def heat_weights(solid, arm_ob, names):
     thin = [b for b in arm_ob.data.bones if any(f in b.name for f in FINGERS)]
     for b in thin:
         b.use_deform = False                             # fingers get their own weights in skin()
-    bpy.ops.object.parent_set(type="ARMATURE_AUTO")
-    for b in thin:
-        b.use_deform = True
+    try:
+        bpy.ops.object.parent_set(type="ARMATURE_AUTO")
+    except RuntimeError as exc:
+        rep["warnings"].append("Heat solver: " + str(exc)[:160])
+        return np.zeros((len(solid.data.vertices), len(names)))
+    finally:
+        for b in thin:
+            b.use_deform = True
     W = np.zeros((len(solid.data.vertices), len(names)))
     gi = {g.index: col[g.name] for g in solid.vertex_groups if g.name in col}
     for v in solid.data.vertices:
@@ -8288,6 +8297,18 @@ def skin(obj, arm_ob, solid, body, marks, J):
     bpy.ops.object.voxel_remesh()
     W = heat_weights(solid, arm_ob, names)
     good = W.sum(1) > 1e-4
+    rep["heat_initial"] = round(float(good.mean()), 4)
+    if good.mean() <= .5:
+        # Try a coarser closed proxy before resorting to distance weights.
+        select_only(solid)
+        bpy.ops.object.parent_clear(type="CLEAR_KEEP_TRANSFORM")
+        solid.modifiers.clear()
+        solid.vertex_groups.clear()
+        solid.data.remesh_voxel_size *= 1.45
+        bpy.ops.object.voxel_remesh()
+        W = heat_weights(solid, arm_ob, names)
+        good = W.sum(1) > 1e-4
+        rep["heat_retried"] = True
     rep["heat_share"] = round(float(good.mean()), 4)
     P = verts_np(obj.data)
     seg = [(np.array(J[n]), np.array(J[e])) for n, _p, e in BONES]
@@ -8498,7 +8519,105 @@ def make_clips(arm_ob, J, marks):
     rep["clips"] = made
 
 
-def scan_motion(obj, arm, actions):
+def budget_rig(obj, limit):
+    """Collapse only body edges. Never silently drop the face to hit a target."""
+    before = tri_count(obj.data)
+    if before <= limit:
+        return
+    select_only(obj)
+    z = verts_np(obj.data)[:,2]
+    cutoff = z.max() - .23*np.ptp(z)
+    protected = verts_np(obj.data)[z >= cutoff]
+    group = obj.vertex_groups.new(name="MisaBudget")
+    group.add(np.flatnonzero(z < cutoff).tolist(),1.,'REPLACE')
+    mod = obj.modifiers.new("Misa body only","DECIMATE")
+    bpy.ops.object.modifier_move_to_index(modifier=mod.name,index=0)
+    mod.vertex_group = group.name
+    mod.vertex_group_factor = 1000
+    mod.ratio = max(.001,(limit-2)/before)
+    mod.use_collapse_triangulate = True
+    bpy.ops.object.modifier_apply(modifier=mod.name)
+    obj.vertex_groups.remove(obj.vertex_groups["MisaBudget"])
+    after = tri_count(obj.data)
+    points = verts_np(obj.data)
+    if not 0 < after <= limit or not set(map(tuple,protected)).issubset(map(tuple,points)):
+        raise RuntimeError("Cannot preserve head within triangle budget")
+    rep["rig_budget"] = dict(before=before, after=after, limit=limit, protected=len(protected))
+
+
+def improve_motion(obj, arm, actions):
+    """Test local skin corrections with the actual Blender deformation stack."""
+    hotspots = set()
+    current = scan_motion(obj, arm, actions, hotspots)
+    rep["motion_before"] = current
+    if not hotspots:
+        return current
+    p = verts_np(obj.data)
+    _, weld = np.unique(p, axis=0, return_inverse=True)
+    weld = weld.ravel()
+    edges = weld[edges_np(obj.data)]
+    groups = list(obj.vertex_groups)
+    weights = np.zeros((len(p), len(groups)))
+    for v in obj.data.vertices:
+        for g in v.groups:
+            weights[v.index,g.group] = g.weight
+    def install(ids, w):
+        for i in ids.tolist():
+            for index in [g.group for g in obj.data.vertices[i].groups]:
+                groups[index].remove([i])
+            for k in np.flatnonzero(w[i]):
+                groups[k].add([i],float(w[i,k]),'REPLACE')
+        obj.data.update()
+        bpy.context.view_layer.update()
+    history = rep["weight_trials"] = []
+    for _ in range(10):
+        if not hotspots:
+            break
+        active = np.unique(weld[list(hotspots)])
+        chosen = np.isin(edges,active).any(1)
+        ids = np.flatnonzero(np.isin(weld,np.unique(edges[chosen])))
+        if len(ids)>len(p)*.15:
+            rep["warnings"].append("Skin correction exceeds local scope")
+            break
+        merged = np.zeros((int(weld.max())+1,len(groups)))
+        np.add.at(merged,weld,weights)
+        merged /= np.bincount(weld)[:,None]
+        a,b = edges.T
+        adj = np.zeros_like(merged)
+        np.add.at(adj,a,merged[b])
+        np.add.at(adj,b,merged[a])
+        adj /= np.maximum(1,np.bincount(edges.ravel(),minlength=len(merged)))[:,None]
+        accepted = False
+        for strength in (.65,.3):
+            trial = weights.copy()
+            local = ((1-strength)*merged+strength*adj)[weld[ids]]
+            np.put_along_axis(local,np.argsort(local,axis=1)[:,:-4],0.,axis=1)
+            if np.any(local.sum(1)<1e-6):
+                continue
+            trial[ids] = local/local.sum(1,keepdims=True)
+            install(ids,trial)
+            next_hot = set()
+            candidate = scan_motion(obj,arm,actions,next_hot)
+            accepted = motion_better(current,candidate)
+            history.append(dict(vertices=len(ids),strength=strength,accepted=accepted,
+                                peaks={k:v["worst"] for k,v in candidate.items()}))
+            if accepted:
+                current,weights,hotspots = candidate,trial,next_hot
+                break
+            install(ids,weights)
+        if not accepted:
+            break
+    return current
+
+
+def motion_better(before, after):
+    return bool(before and before.keys()==after.keys()
+                and all(v["worst"]<=before[k]["worst"] and v["max_count"]<=before[k]["max_count"]
+                        for k,v in after.items())
+                and max(v["worst"] for v in after.values()) < max(v["worst"] for v in before.values()))
+
+
+def scan_motion(obj, arm, actions, hotspots=None):
     """Measure evaluated edges against undeformed geometry. Restore the caller's action and time."""
     scene = bpy.context.scene
     anim = arm.animation_data
@@ -8538,6 +8657,8 @@ def scan_motion(obj, arm, actions):
                 ratio = lengths(verts_np(mesh)) / ref
                 if not np.isfinite(ratio).all():
                     raise ValueError("nonfinite animated geometry")
+                if hotspots is not None:
+                    hotspots.update(edges[ratio>2.0].ravel().tolist())
                 j = int(ratio.argmax())
                 n = int((ratio > 2.5).sum())
                 counts = max(counts, n)
@@ -8556,7 +8677,7 @@ def scan_motion(obj, arm, actions):
 
 def pose_stretch(obj, arm_ob):
     actions = [bpy.data.actions[name] for name in ("idle-loop", "walk-loop", "run-loop")]
-    rep["stretch"] = scan_motion(obj, arm_ob, actions)
+    rep["stretch"] = improve_motion(obj, arm_ob, actions)
     for clip, row in rep["stretch"].items():
         if row["max_count"]:
             rep["warnings"].append(f"{clip}: inspect skin near frame {row['frame']:g}, peak stretch {row['worst']:.2f}x")
@@ -8695,6 +8816,7 @@ try:
                                        + (", and there the arms still stick to the body" if marks["cuts"] else ""))
             obj = src
             obj.name = obj.data.name = job["name"]
+        step("rig_budget", budget_rig, obj, tris)
         arm = step("skeleton", make_armature, J)
         step("skin", skin, obj, arm, solid, body, marks, J)
         step("clips", make_clips, arm, J, marks)
@@ -9356,7 +9478,7 @@ def rig_asset(settings, hw, aid, quiet=False, resume=False):
             rig["fails"].append("the rigged GLB is broken: " + "; ".join(rig["export"]["problems"]))
         actual = rig["export"].get("triangles") or 0
         if actual > job["max_triangles"] > 0:
-            rig["warnings"].append(f"rigged export exceeds the {job['max_triangles']:,} triangle target by "
+            rig["fails"].append(f"rigged export exceeds the {job['max_triangles']:,} triangle target by "
                                    f"{actual-job['max_triangles']:,}")
         rig["export_sha256"] = file_sha256(out)
     else:
@@ -9645,10 +9767,111 @@ def offer_pixal3d(settings):
         info("Later: menu 5 -> Download a starter model -> Pixal3D 3D set.")
 
 
+def run_character_review(aid, split=False):
+    """Do not turn a missing optional analysis environment into a generation failure."""
+    folder = os.path.join(PATHS.assets,aid)
+    dest = os.path.join(folder,"review")
+    script = os.path.join(PATHS.root,"tools","character_review.py")
+    try:
+        cmd = [engine_python() or sys.executable,script,folder,dest] + (["--split"] if split else [])
+        result = subprocess.run(cmd,stdin=subprocess.DEVNULL,capture_output=True,timeout=300,text=True,errors="replace")
+        if result.returncode:
+            raise RuntimeError((result.stderr.strip().splitlines() or ["no result"])[-1][:240])
+        data = load_json(os.path.join(dest,"report.json"),{})
+        for key in ("face","hair"):
+            if not data.get(key):
+                raise RuntimeError("incomplete review")
+            info(f"{key}: {data[key]['status']}")
+        info("Review material: "+rel_to_root(dest))
+        return data
+    except (ValueError,KeyError,RuntimeError,OSError,subprocess.SubprocessError) as exc:
+        warn(f"Optional character review unavailable: {exc}. Needs NumPy and Pillow.")
+        return {}
+
+
+def character_result(aid, seed, needs_rig):
+    row = dict(asset=aid,seed=seed,eligible=False)
+    if not aid:
+        return row
+    folder = os.path.join(PATHS.assets,aid)
+    spec = load_json(os.path.join(folder,"spec.json"),{})
+    qa = load_json(os.path.join(folder,"qa.json"),{})
+    rig = load_json(os.path.join(folder,"rig.json"),{})
+    gen = spec.get("generate") or {}
+    blend = rig.get("blender") or {}
+    motion = blend.get("stretch") or {}
+    peaks = [x.get("worst") for x in motion.values()]
+    measured = ({"idle-loop","walk-loop","run-loop"}<=motion.keys() and
+                all(type(v) in (int,float) and math.isfinite(v) and v>0 for v in peaks))
+    triangles = (rig if needs_rig else qa).get("export",{}).get("triangles")
+    row.update(views=spec.get("view_sha256"),engine=spec.get("engine"),weights=gen.get("weights"),
+               precision=gen.get("precision"),resolution=gen.get("res"),texture=gen.get("texture_size"),
+               height=spec.get("size_m"),triangles=triangles,seconds=gen.get("seconds"),
+               master=spec.get("master_sha256"),heat=blend.get("heat_share"),
+               peak=max(peaks) if measured else None,notes=rig.get("warnings",[]))
+    valid = (spec.get("seed")==seed and qa_state(aid)[0]=="ok" and qa.get("godot",{}).get("ok") is True
+             and triangles and triangles<=spec.get("triangle_budget",0))
+    if needs_rig:
+        valid = (valid and measured and rig_state(aid)[0]=="ok" and rig.get("godot",{}).get("ok") is True)
+    row["eligible"] = bool(valid)
+    return row
+
+
+def best_character(rows):
+    candidates = [r for r in rows if r["eligible"]]
+    if not candidates:
+        return None
+    keys = ("views","engine","weights","precision","resolution","texture","height")
+    if any(not r.get(k) or r[k]!=candidates[0][k] for r in candidates for k in keys):
+        return None
+    return min(candidates,key=lambda r:(r["peak"] is None,r["peak"] or 0,
+                                        len(r["notes"]),r["seed"]))["asset"]
+
+
+def character_batch(settings, hw, picture, name, identity, seeds, split, master):
+    """Sequential independent assets. Never replace one attempt with a later one."""
+    records = []
+    needs_rig = settings.get("rig_3d")=="auto"
+    saved = RT.overrides
+    try:
+        RT.overrides = dict(saved, master_3d=master, identity_3d=identity)
+        for seed in seeds:
+            info(f"Character {len(records)+1}/{len(seeds)} — seed {seed}")
+            aid = make_3d(settings,hw,picture,name=name,seed=seed)
+            if aid and qa_state(aid)[0]=="ok":
+                run_character_review(aid,split)
+            row = character_result(aid,seed,needs_rig)
+            if master and (not row.get("master") or
+                           not os.path.isfile(os.path.join(PATHS.assets,aid,"raw",aid+"_master.glb")) or
+                           file_sha256(os.path.join(PATHS.assets,aid,"raw",aid+"_master.glb"))!=row["master"]):
+                row["eligible"] = False
+            records.append(row)
+    finally:
+        RT.overrides = saved
+    winner = best_character(records)
+    report = dict(identity=identity,attempts=records,technical_pick=winner,visual_approval=False)
+    for row in records:
+        if row["asset"]:
+            save_json(os.path.join(PATHS.assets,row["asset"],"comparison.json"),report)
+            info(f"{row['asset']}: {row.get('triangles')} triangles, peak stretch {row.get('peak')}, eligible {row['eligible']}")
+    if winner:
+        ok("Technical pick: "+winner+". Review likeness and motion separately.")
+    else:
+        warn("No comparable verified pick. Outputs retained for review.")
+    return winner
+
+
 def new_character(settings, hw, create, *args, **kwargs):
     """Menu-only preset. Never persist this asset's height into settings or another job."""
     saved = RT.overrides
     default = saved.get("size_m", character_preset(settings).get("size_m", settings["size_m"]))
+    identity = kwargs.get("identity")
+    if identity:
+        profile = os.path.join(PATHS.conf,"characters",asset_slug(identity)+".json")
+        previous = load_json(profile,{})
+        if previous.get("identity")==identity and not setting_problem("size_m",previous.get("height")):
+            default = previous["height"]
+            info(f"Remembered height for {identity}: {default} m")
     while True:
         height = ask("Character height in metres (including hair and shoes)", default)
         why = setting_problem("size_m", height)
@@ -9656,7 +9879,9 @@ def new_character(settings, hw, create, *args, **kwargs):
             break
         warn(why)
     try:
-        RT.overrides = dict(saved, kind_3d="character", size_axis_3d="height", size_m=height)
+        if identity:
+            save_json(profile,dict(identity=identity,height=height))
+        RT.overrides = dict(saved, kind_3d="character", size_axis_3d="height", size_m=height,master_3d=True)
         return create(settings, hw, *args, **kwargs)
     finally:
         RT.overrides = saved
@@ -9684,7 +9909,19 @@ def act_make3d(settings, hw):
     base = os.path.basename(os.path.abspath(pic))          # abspath: a dragged folder can end with "/"
     name = ask("Name for the asset (letters, numbers, _)",
                asset_slug(base if os.path.isdir(pic) else os.path.splitext(base)[0]))
-    aid = new_character(settings, hw, make_3d, pic, name=name)
+    identity = ask("Character identity (reuse this name for other outfits)",name).strip() or name
+    master = yes("Keep dense master before simplification (extra disk space)?",True)
+    split = yes("Create a separate editable hair preview for inspection?",False)
+    while True:
+        raw = ask("Seeds, comma separated (one reconstruction per seed, Enter for one random seed)","")
+        try:
+            seeds = [int(n) for n in raw.split(",")] if raw else [random.randint(0,2**31-1)]
+            if 1<=len(seeds)<=9 and len(set(seeds))==len(seeds) and all(0<=n<2**31 for n in seeds):
+                break
+        except ValueError:
+            pass
+        warn("Enter one to nine distinct seeds between 0 and 2147483647.")
+    aid = new_character(settings,hw,character_batch,pic,name=name,identity=identity,seeds=seeds,split=split,master=master)
     if aid:
         qa = load_json(os.path.join(PATHS.assets, aid, "qa.json"), {})
         if isinstance(qa, dict) and qa.get("previews") and settings.get("open_images"):
@@ -12324,8 +12561,9 @@ def act_settings(settings, hw):
 def repair_engine(settings, hw):
     py = engine_python()
     if not py or not py_version(py):
-        install_engine(settings, hw)
-        return pause()
+        result = install_engine(settings, hw)
+        pause()
+        return result
     stop_server(settings, quiet=True)
     try:
         install_torch(py, effective_backend(settings, hw), settings, hw)
@@ -12336,7 +12574,10 @@ def repair_engine(settings, hw):
         _report_devices(probe, effective_backend(settings, hw))
     except RuntimeError as e:
         err(str(e))
+        pause()
+        return False
     pause()
+    return True
 
 
 def dir_size(path):
@@ -12544,6 +12785,7 @@ MENU = [
     ("Help", act_help),
     ("Status and health", act_status),
     ("Test everything / Tune", act_selftest),
+    ("Plan or resume unattended setup", lambda s,h: setup_wizard(s,h)),
 ]
 
 
@@ -12569,82 +12811,134 @@ def header(settings, hw):
     print()
 
 
-def first_run(settings, hw):
-    """First start in this folder (or on a new PC): say what Misa will do, offer the engine and a model."""
-    if RT.noninteractive or settings.get("wizard_fp") == hw["fingerprint"]:
-        return
-    clear()
-    if settings.get("wizard_fp"):
-        warn("This looks like a different PC than last time; Misa re-plans for it.")
+def setup_queue_path():
+    return os.path.join(PATHS.conf, "setup-queue.json")
+
+
+def setup_execute(settings, hw, plan):
+    """Only run confirmed actions. Checkpoint each result before moving on."""
+    picks = {s["id"]:s for s in STARTER}
+    def task(key):
+        if key == "engine":
+            return install_engine(settings,hw)
+        if key == "repair":
+            return repair_engine(settings,hw)
+        if key in ("blender","godot"):
+            return bool(tool_exe(settings,key) or install_tool(settings,key,quiet=True))
+        if key == "check":
+            return engine_installed() and act_gpu_check(settings,hw,confirmed=True,wait=False)
+        item = picks[key]
+        for repo,path,folder in item["files"]:
+            dest = os.path.join(PATHS.models,folder,os.path.basename(path))
+            pinned = HF_PINNED.get((repo,path))
+            if pinned and os.path.exists(dest):
+                if os.path.getsize(dest)!=pinned[2] or file_sha256(dest)!=pinned[1]:
+                    raise RuntimeError("Existing model failed verification: "+os.path.basename(dest))
+            else:
+                download_model_file(repo,path,folder,quiet=True)
+        if key not in STARTER_NOT_A_MODEL:
+            switch_model(settings,rel_to_root(dest))
+            save_settings(settings)
+        return True
+    old = RT.noninteractive
+    RT.noninteractive = True
+    RT.setup_running = True
+    try:
+        for key in plan["tasks"]:
+            if plan["results"].get(key)=="done":
+                continue
+            info("Setup: "+key)
+            try:
+                outcome = "done" if task(key) else "failed"
+            except (RuntimeError, *NET_ERRORS, subprocess.SubprocessError, ComfyError) as exc:
+                outcome = "failed"
+                warn(f"{key}: {exc}")
+            plan["results"][key] = outcome
+            if not save_json(setup_queue_path(),plan):
+                raise RuntimeError("Could not save setup progress")
+    finally:
+        RT.noninteractive = old
+        RT.setup_running = False
+    failed = [k for k in plan["tasks"] if plan["results"].get(k)!="done"]
+    save_json(os.path.join(PATHS.logs,"setup-report.json"),plan)
+    if failed:
+        warn("Setup incomplete: "+", ".join(failed)+". Resume with menu 12. See logs/setup-report.json")
     else:
-        print(c("  Welcome to Misa.", "b") + " It turns a picture into a game-ready 3D model for Godot, on this PC, "
-              "offline after setup.\n")
-    g = pick_gpu(hw)
-    backend = effective_backend(settings, hw)
-    print(f"  This PC: {hw['cpu']['name']}, {human_mb(hw['ram']['total_mb'])} RAM, "
-          + (f"{g['name']} ({human_mb(g.get('vram_mb'))})" if g else "no graphics card") + f"  -> PyTorch for {backend}")
-    # every question first, then everything runs without the person having to watch it
-    want_install = not engine_installed() and yes("Install ComfyUI now (several GB download, once)?", True)
-    want_repair = False
-    if engine_installed():
-        tst = load_state().get("torch") or {}
-        if not py_version(engine_python()) or (tst.get("backend") and tst.get("backend") != backend):
-            warn("The engine was installed for another PC/card.")
-            want_repair = yes("Repair it for this PC now?", True)
-    pick = None
-    _, miss3 = models_3d(settings)
-    if miss3:
-        info("The 3D models are not here yet: the TRELLIS.2 3D set (8.7 GB: TRELLIS.2, its shape and texture VAEs, "
-             "DINOv3, BiRefNet).")
-        if yes("Download them now (from Hugging Face, checked with SHA256)?", True):
-            pick = next(s for s in STARTER if s["id"] == "trellis2")
-        else:
-            info("Later: menu 5 -> Download a starter model -> TRELLIS.2 3D set.")
-    tools = [t for t in ("blender", "godot") if not tool_exe(settings, t) and settings.get(t) in ("", "auto")]
-    if tools and not yes(f"Also download Misa's own {' and '.join(TOOL_LABEL[t] for t in tools)} (about "
-                         f"{470 if len(tools) == 2 else 400 if tools == ['blender'] else 70} MB; clean-up, previews and the "
-                         "Godot import check; nothing is installed on the system)?", True):
-        tools = []
-    want_check = (want_install or want_repair or engine_installed()) and \
-        (load_state().get("gpu_check") or {}).get("fingerprint") != hw.get("fingerprint")
-    if want_check:
-        want_check = yes("Then run the GPU check (makes sure ComfyUI really uses your graphics card)?" if g else
-                         "Then run the check (makes sure ComfyUI works on this PC; no graphics card was found)?", True)
-    if want_install or pick:
-        info("Setting up now; this needs no more answers" + (" (the model downloads while ComfyUI installs)" if pick and want_install else "") + ".")
-    t0 = time.time()
-    bg = BackgroundDownload(pick) if pick else None
-    if want_install:
-        install_engine(settings, hw)
-    elif want_repair:
-        repair_engine(settings, hw)
-    for t in tools:
-        install_tool(settings, t)
-    if bg:
-        got = bg.wait()
-        if got:
-            ok(f"Downloaded {', '.join(os.path.basename(f) for f in got)}.")
-            if pick["id"] not in STARTER_NOT_A_MODEL:
-                switch_model(settings, rel_to_root(got[0]))
-                save_settings(settings)
-        else:
-            err(f"The model download failed: {bg.error}. Menu 5 tries again (it continues where it stopped).")
-    if not settings.get("model") and len(list_models()) == 1:
-        ms = list_models()
-        switch_model(settings, rel_to_root(ms[0]))
-        ok(f"Picture model (for prompt to 3D): {os.path.basename(ms[0])}")
-    if want_check and engine_installed():
-        act_gpu_check(settings, hw, confirmed=True, wait=False)
-    if want_install or pick:
-        info(f"Setup took {(time.time() - t0) / 60:.0f} min.")
-    if not ((want_install or want_repair) and not engine_installed()):
-        settings["wizard_fp"] = hw["fingerprint"]   # a failed install asks again on the next start (it continues there)
-        save_settings(settings)
-    if engine_installed() and not models_3d(settings)[1] and (want_install or pick):
-        ok("Ready. Give Misa a picture of one object (menu 1).")
-        return "1"
-    pause()
-    return None
+        ok("Setup complete. See logs/setup-report.json")
+    settings["wizard_fp"] = hw["fingerprint"]
+    save_settings(settings)
+    RT.setup_finished = True
+
+
+def setup_wizard(settings, hw):
+    if RT.noninteractive:
+        return
+    fp = hw["fingerprint"]
+    old = load_json(setup_queue_path(),{})
+    if (isinstance(old,dict) and old.get("host")==fp and old.get("version")==MISA_VERSION
+            and isinstance(old.get("tasks"),list) and isinstance(old.get("results"),dict)
+            and all(isinstance(k,str) and k in ({"engine","repair","blender","godot","check"} |
+                {entry["id"] for entry in STARTER}) for k in old["tasks"])
+            and any(old["results"].get(k)!="done" for k in old["tasks"])):
+        pending = [k for k in old["tasks"] if old["results"].get(k)!="done"]
+        if yes("Resume unfinished setup ("+", ".join(pending)+")?",True):
+            return setup_execute(settings,hw,old)
+    tasks = []
+    backend = effective_backend(settings,hw)
+    info("Choose everything first. Nothing downloads until final confirmation.")
+    info(f"Installation folder: {PATHS.root}. Models: {PATHS.models}. Backend: {backend}.")
+    installed = engine_installed()
+    if not installed and yes("Install ComfyUI and PyTorch (several GB)?",True):
+        tasks.append("engine")
+    if installed:
+        prior = (load_state().get("torch") or {}).get("backend")
+        if (not py_version(engine_python()) or (prior and prior!=backend)) and yes("Repair engine for this device?",False):
+            tasks.append("repair")
+    models,missing = models_3d(settings)
+    picks = {s["id"]:s for s in STARTER}
+    for key in ("trellis2","pixal3d","pixal3d_mv","trellis2_bf16"):
+        if key in models and not (key=="trellis2" and missing):
+            continue
+        if yes("Download "+picks[key]["label"]+"?",key=="trellis2" and bool(missing)):
+            tasks.append(key)
+    if "pixal3d" in tasks or "pixal3d_mv" in tasks:
+        if missing and "trellis2" not in tasks:
+            info("The selected Pixal3D model may still need shared TRELLIS.2 dependencies.")
+    if not settings.get("model") and yes("Include an optional prompt-to-picture model?",False):
+        choices = [s for s in STARTER if s["id"] not in STARTER_NOT_A_MODEL]
+        i = choose("Picture model",[s["label"] for s in choices])
+        if i is not None:
+            tasks.append(choices[i]["id"])
+    for key in ("blender","godot"):
+        if not tool_exe(settings,key) and settings.get(key) in ("","auto") and yes("Install portable "+TOOL_LABEL[key]+"?",True):
+            tasks.append(key)
+    if (installed or "engine" in tasks) and yes("Run GPU check after installation?",True):
+        tasks.append("check")
+    total = 0
+    for key in tasks:
+        for repo,path,folder in picks.get(key,{}).get("files",[]):
+            if not os.path.isfile(os.path.join(PATHS.models,folder,os.path.basename(path))):
+                total += HF_PINNED.get((repo,path),(None,None,0))[2]
+    free = shutil.disk_usage(PATHS.root).free
+    info("Queue: "+(", ".join(tasks) or "no downloads"))
+    info(f"Known model downloads: {total/1e9:.2f} GB. Free: {free/1e9:.2f} GB. "
+         "Additional space needed for engine, tools, optional picture models and extraction.")
+    info("Downloads use upstream providers including Hugging Face. Restricted files and missing checksums are deferred.")
+    if total>free:
+        warn("Insufficient disk space for the selected models.")
+        return
+    if tasks and not yes("Confirm this queue and run unattended?",False):
+        return
+    plan = dict(host=fp,version=MISA_VERSION,tasks=tasks,results={})
+    if not save_json(setup_queue_path(),plan):
+        warn("Cannot save setup plan. No downloads started.")
+        return
+    setup_execute(settings,hw,plan)
+
+
+def first_run(settings,hw):
+    if not RT.noninteractive and settings.get("wizard_fp")!=hw["fingerprint"]:
+        setup_wizard(settings,hw)
 
 
 def acquire_instance_lock():
@@ -13132,6 +13426,8 @@ def main():
         sys.exit(2)
     if not direct:
         direct = first_run(settings, hw)
+        if getattr(RT,"setup_finished",False):
+            return
         check_updates_background(settings)
         if settings.get("auto_update") == "apply" and "ComfyUI" in RT.update_note and not own_server_alive():
             info("Installing the ComfyUI update automatically (Manual Settings -> Automatic ComfyUI updates).")
