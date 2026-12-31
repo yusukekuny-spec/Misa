@@ -1,0 +1,29 @@
+name: Publish CachyOS Alpha 4
+on:
+  push:
+    branches: [release/cachyos-0.2.0-alpha.4]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      REVISION: b87441b6fe047fe930668ee593076715d7a29173
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Package exact tracked release
+        run: |
+          git checkout --detach "$REVISION"
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          python3 tests/run_tests.py misa.py test_alpha4.py test_character_replay.py
+          bash package-cachyos.sh
+          sha256sum -c Misa-0.2.0-alpha.4-CachyOS.tar.gz.sha256
+      - name: Publish verified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.2.0-alpha.4-cachyos --target "$REVISION" --prerelease --title 'Misa 0.2.0-alpha.4 for CachyOS' --notes-file CACHYOS.md Misa-0.2.0-alpha.4-CachyOS.tar.gz{,.sha256}
