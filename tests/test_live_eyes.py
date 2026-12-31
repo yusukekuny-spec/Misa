@@ -99,7 +99,38 @@ class LiveEyes(unittest.TestCase):
         before = {tuple(t) for t in self.old.faces.tolist()}
         self.assertTrue(left < before)
         self.assertEqual(len(before)-len(left), sum(e["triangles_cut"] for e in self.report["eyes"].values()))
-        self.assertEqual(self.new.doc["animations"], self.old.doc["animations"])
+        self.assertEqual(self.new.doc["animations"][:-1], self.old.doc["animations"])
+
+    def test_the_face_clip_blinks_each_eye_alone_and_ends_neutral(self):
+        clip = self.new.doc["animations"][-1]
+        nodes = self.new.doc["nodes"]
+        moved = {(nodes[c["target"]["node"]]["name"], c["target"]["path"]): self.new.read(clip["samplers"][c["sampler"]]["output"]) for c in clip["channels"]}
+        self.assertEqual(clip["name"], "face-check")
+        self.assertEqual(set(moved), {("Lids", "weights"), ("LeftEye", "rotation"), ("RightEye", "rotation")})
+        lids = moved["Lids", "weights"].reshape(-1, 2).tolist()
+        for shape in ([0, 0], [1, 0], [0, 1], [1, 1]):
+            self.assertIn(shape, lids)
+        for values in moved.values():
+            n = 2 if values.shape[1] == 1 else 1
+            np.testing.assert_allclose(values[:n], values[-n:], atol=1e-6)
+
+    def test_skin_near_an_eye_follows_the_head_alone(self):
+        model = refine.Model((self.root/"paint"/"face-preview.glb").read_bytes())
+        n = len(model.xyz)
+        joints, weights = np.zeros((n, 4), "u1"), np.zeros((n, 4), "<f4")
+        joints[:, 1], weights[:, 0], weights[:, 1] = 1, .9, .1
+        joints[::2, 0], weights[::2] = 1, [1, 0, 0, 0]                  # half of them do not know the head at all
+        model.attrs["JOINTS_0"] = model.append_array(joints, "VEC4", 5121)
+        model.attrs["WEIGHTS_0"] = model.append_array(weights, "VEC4", 5126)
+        eye = model.xyz[len(model.xyz)//3].astype(float)
+        new_joints, new, ids = live_eyes.settle(model, model.xyz.astype(float), [eye])
+        far = np.linalg.norm(model.xyz-eye, axis=1)
+        head = np.where(new_joints == 0, new, 0).sum(1)
+        np.testing.assert_allclose(new.sum(1), 1, atol=1e-6)
+        np.testing.assert_allclose(head[far < .033], 1, atol=1e-6)
+        self.assertGreater((far < .033).sum(), 50)
+        np.testing.assert_array_equal(new[far > .061], weights[far > .061])
+        self.assertTrue((far[ids] < .061).all())
 
     def test_eye_bones_follow_the_head(self):
         doc = self.new.doc

@@ -5,6 +5,7 @@ import os, subprocess, sys
 here = os.path.dirname(os.path.abspath(__file__))
 target = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(here, "..", "misa.py")
 env = dict(os.environ, MISA_TARGET=target, MISA_NO_DEBUG_LOG="1", NO_COLOR="1")
+env.setdefault("OPENBLAS_NUM_THREADS", "1")   # small matrices: several test files at once otherwise fight over the cores
 only = set(sys.argv[2:])
 # Keep -I isolation and import only the checkout beside these trusted tests.
 bootstrap = ("import sys, unittest; sys.path.insert(0, sys.argv.pop(1)); "

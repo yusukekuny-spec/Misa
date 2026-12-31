@@ -14,8 +14,10 @@ def require(ok, reason):
 
 
 class Model:
-    """Read the single-primitive GLB layout produced by the Misa Blender jobs."""
-    def __init__(self, blob):
+    """Read the single-primitive GLB layout produced by the Misa Blender jobs.
+
+    `part` names one mesh of a preview that has several (hair, lids, eyeballs) and may carry blend shapes."""
+    def __init__(self, blob, part=None):
         self.digest = hashlib.sha256(blob).hexdigest()
         magic, version, length, n, kind = struct.unpack_from("<4sIII4s",blob)
         require((magic,version,length,kind)==(b"glTF",2,len(blob),b"JSON"),"Invalid GLB")
@@ -24,10 +26,12 @@ class Model:
         require(struct.unpack_from("<I4s",blob,20+n)==(len(self.bin),b"BIN\0")
                 and len(d["buffers"])==1 and "uri" not in d["buffers"][0]
                 and not any("uri" in i for i in d.get("images",[])), "Use embedded data")
-        mesh, = d["meshes"]
-        self.prim, = mesh["primitives"]
-        self.node, = [i for i,node in enumerate(d["nodes"]) if "mesh" in node]
-        require(self.prim.get("mode",4)==4 and "targets" not in self.prim
+        where = [i for i,node in enumerate(d["nodes"]) if "mesh" in node and (part is None or node.get("name")==part)]
+        require(len(where)==1 and (part is not None or len(d["meshes"])==1),"Expected one mesh" if part is None else f"No single mesh called {part}")
+        self.node, = where
+        self.mesh = d["nodes"][self.node]["mesh"]
+        self.prim, = d["meshes"][self.mesh]["primitives"]
+        require(self.prim.get("mode",4)==4 and (part is not None or "targets" not in self.prim)
                 and not d.get("extensionsRequired"), "Expected standard triangles without morphs")
         self.attrs = self.prim["attributes"]
         self.xyz = self.read(self.attrs["POSITION"],"VEC3", (5126,))
@@ -98,6 +102,8 @@ def frames(model):
             s = clip["samplers"][c["sampler"]]
             target = c["target"]
             path = target["path"]
+            if path=="weights":  # blend shapes move no bone
+                continue
             require(path in ("rotation","translation","scale") and
                     s.get("interpolation","LINEAR") in ("LINEAR","STEP"),"Unsupported animation")
             t = model.read(s["input"],"SCALAR").ravel()
@@ -500,7 +506,7 @@ def separate(model, plan):
         ind = model.append_array(idx.ravel().astype("<u4"),"SCALAR",5125,34963)
         mesh = dict(name=name,primitives=[dict(model.prim,attributes=refs,indices=ind)])
         if i==0:
-            d["meshes"][0] = mesh
+            d["meshes"][model.mesh] = mesh
         else:
             parent.append(len(d["nodes"]))
             d["nodes"].append(dict(node,name=name,mesh=len(d["meshes"])))

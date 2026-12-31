@@ -367,8 +367,8 @@ recoloured, new pictures).
    welded to it: no single rim), one fixed ball size (it stuck out of the brow), and plain stretching of the lid (lashes smeared
    over the whole closed lid; now the crease does the stretching).
 3. Naming the ball's mesh like its bone made Godot rename the bone. The meshes are `LeftEyeball` and `RightEyeball`.
-4. Tried and dropped: a bigger head for the rig's remesher (2.0 instead of 1.5), to keep more of lips and lids. Lips went from
-   70 to 72 % of the master's relief, one eye got worse, 9 % more triangles. Not worth it; `RIG_SCRIPT` is unchanged.
+4. Tried and dropped: a bigger head for the rig's remesher (2.0 instead of 1.5), to keep more of lips and lids. Lips gained
+   about 2 % of the master's relief, one eye got worse, and the model needed more triangles. Not worth it; `RIG_SCRIPT` is unchanged.
 5. The face pass no longer needs recognisable old paint when the shape itself shows nose and mouth. Found on a remake whose old
    paint was refused.
 6. Checking with Blender 4.5 showed dark lines along texture seams that Blender 5.3.1 does not make. Real checks now use 5.3.1,
@@ -377,3 +377,18 @@ Proof: `test_live_eyes.py` (6) on the made-up head; two builds of one private ch
 12 poses, bones, blend shapes and picture back at neutral, `EYES CHECK PASS`; over the whole blink lids stay at least
 0.15 mm off the ball, no ball pixel visible when closed, eye corners do not move, the other eye does not move.
 Not proven: likeness and style. Only the owner can approve them.
+
+## Round 27 (2026-12-31, 0.2.0-alpha.7, milestone 5: neck, hair, face and eyes together)
+1. `tools/compose.py` builds one candidate from reviewed layers, always from the untouched rig, and measures the joints.
+2. Fault found by it: at a 50 degree turn of the head the lids of round 26 went 5 mm into the eyeball. Automatic weights leave a
+   few percent of the neck on the skin around the eyes, while the ball turns with the skull. Fix: skin within 34 mm of an eye
+   follows the head alone, blending out at 60 mm. The lids now stay at least 0.19 mm off the ball in every sampled pose, and
+   less than 0.01 mm of movement remains between rim and skin.
+3. Sliding roots at the nape (weights shared by head, neck and upper chest) are reported, not hidden: millimetres
+   in the clips and a few centimetres at a 50 degree turn, with a gap of exactly 0. Skin and hair slide together there.
+4. Removing the hair opens the skull (hundreds of open edges). A replacement hairstyle needs a scalp first.
+5. The rig keeps its one-piece neck, so there is no neck seam to close; the neck tools stay for grafted heads.
+6. The tests run with one BLAS thread each; two test files at once used to take minutes instead of half a minute.
+Proof: `test_compose.py` (7, including a deliberately loose lid and a changed corner that must be noticed), `test_live_eyes.py`
+(8). Private character in displayed Godot 4.8 (software Vulkan): 9 body poses with the face clip on top, all bones equal to the
+original's, hair hidden and shown again, original, combined, original gives the same pixels: `COMBINED CHECK PASS`.

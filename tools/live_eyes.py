@@ -479,6 +479,39 @@ def globals_of(doc):
     return [world(i) for i in range(len(doc["nodes"]))]
 
 
+def settle(model, points, centres, full=.034, none=.06):
+    """Skin close to an eye follows the head alone. Automatic weights leave a few percent of the neck there, which nobody
+    sees on a painted eye but pushes the lids millimetres into a ball that turns with the skull."""
+    d = model.doc
+    skin, = d["skins"]
+    names = [d["nodes"][j].get("name") for j in skin["joints"]]
+    require("Head" in names,"No bone called Head")
+    head = names.index("Head")
+    ref = model.attrs["JOINTS_0"]
+    joints = model.read(ref,"VEC4",(5121,5123)).copy()
+    old = model.read(model.attrs["WEIGHTS_0"],"VEC4")
+    weights = old/old.sum(1,keepdims=True).astype(float)
+    near = np.min([np.linalg.norm(points-c,axis=1) for c in centres],axis=0)
+    x = ((none-near)/(none-full)).clip(0,1)
+    share = x*x*(3-2*x)
+    own = np.where(joints==head,weights,0).sum(1)
+    ids = np.flatnonzero((share>0)&(own<1-1e-6))
+    for i in ids:
+        slots = np.flatnonzero((joints[i]==head)&(weights[i]>0))
+        k = slots[0] if len(slots) else weights[i].argmin()
+        if not len(slots):
+            joints[i,k],weights[i,k] = head,0
+            weights[i] /= weights[i].sum()
+        weights[i] *= 1-share[i]
+        weights[i,k] += share[i]
+    rest = np.setdiff1d(np.arange(len(old)),ids)
+    weights = weights.astype("<f4")
+    weights[rest] = old[rest]
+    model.attrs["JOINTS_0"] = model.append_array(joints,"VEC4",model.doc["accessors"][ref]["componentType"],34962)
+    model.attrs["WEIGHTS_0"] = model.append_array(weights,"VEC4",5126,34962)
+    return joints,weights,ids
+
+
 def add_eye_bones(model, centres):
     """Two bones under Head, axes along the model's, so that a turn around local Y looks sideways and X up or down."""
     from scipy.spatial.transform import Rotation
@@ -534,6 +567,31 @@ def add_mesh(model, name, mesh, material, joints, weights, targets=None):
     parent.append(len(d["nodes"])-1)
 
 
+# Seconds, left blink, right blink, sideways and upwards in degrees. Ends as it starts.
+FACE_CLIP = ((0,0,0,0,0),(.5,0,0,0,0),(.6,1,0,0,0),(.75,0,0,0,0),(1.1,0,0,0,0),(1.2,0,1,0,0),(1.35,0,0,0,0),(1.7,0,0,0,0),
+             (1.8,1,1,0,0),(1.95,0,0,0,0),(2.3,0,0,20,0),(2.6,0,0,20,0),(2.8,0,0,-20,0),(3.1,0,0,-20,0),(3.3,0,0,0,-12),
+             (3.6,0,0,0,10),(3.9,.5,.5,0,10),(4.2,0,0,0,0),(4.5,0,0,0,0))
+
+
+def add_face_clip(model):
+    """`face-check`: both blinks, gaze and back to neutral. It moves nothing the body clips move."""
+    from scipy.spatial.transform import Rotation
+    d = model.doc
+    keys = np.array(FACE_CLIP,float)
+    t = model.append_array(keys[:,:1].astype("<f4"),"SCALAR",5126)
+    def sampler(values, kind):
+        clip["samplers"].append(dict(input=t,output=model.append_array(values.astype("<f4"),kind,5126),interpolation="LINEAR"))
+        return len(clip["samplers"])-1
+    clip = dict(name="face-check",channels=[],samplers=[])
+    where = {n.get("name"):i for i,n in enumerate(d["nodes"])}
+    clip["channels"].append(dict(sampler=sampler(keys[:,1:3].reshape(-1,1),"SCALAR"),target=dict(node=where["Lids"],path="weights")))
+    turn = Rotation.from_euler("YX",np.column_stack((keys[:,3],-keys[:,4])),degrees=True)
+    for bone in ("LeftEye","RightEye"):
+        q = (Rotation.from_quat(d["nodes"][where[bone]]["rotation"])*turn).as_quat()
+        clip["channels"].append(dict(sampler=sampler(q,"VEC4"),target=dict(node=where[bone],path="rotation")))
+    d.setdefault("animations",[]).append(clip)
+
+
 def seen(parts, about, reach, turn=0., pixel=.0002):
     """Which part each pixel of a square around `about` shows. `parts` is a list of (points in frame space, faces)."""
     c,s = np.cos(turn),np.sin(turn)
@@ -572,12 +630,11 @@ def build(model, view, align, rgb, marks, labels, shapes=None):
     q = frame.into(xyz)
     normal = model.read(model.attrs["NORMAL"],"VEC3").astype(float)
     normals = frame.into(normal)
-    joints = model.read(model.attrs["JOINTS_0"],"VEC4",(5121,5123))
-    weights = model.read(model.attrs["WEIGHTS_0"],"VEC4")
-    require(joints.max()<250,"Too many bones")
     eyes = {k:eye(model,frame,q,normals,shapes[k],move,d,labels) for k,_,_ in SIDES}
     require(not (eyes["R"]["chosen"]&eyes["L"]["chosen"]).any(),"The two eyes overlap")
     keep = ~(eyes["R"]["chosen"]|eyes["L"]["chosen"])
+    joints,weights,settled = settle(model,q,[e["verts"].mean(0) for e in eyes.values()])
+    require(joints.max()<250,"Too many bones")
     size = np.array(rgb.shape[1::-1],float)
     # Lids of both eyes are one mesh with two blend shapes.
     v,n,uv,f,js,ws,blink = [],[],[],[],[],[],{}
@@ -632,6 +689,7 @@ def build(model, view, align, rgb, marks, labels, shapes=None):
         w = np.zeros((len(p),4))
         w[:,0] = 1
         add_mesh(model,bone+"ball",(frame.back(p+e["ball"]),frame.back(pn),puv,pf),material,j,w)
+    add_face_clip(model)
     # What a camera sees of each ball, open to closed, from the front and from 35 degrees to each side.
     report = dict(eyes={})
     body = (q,model.faces[keep])
@@ -653,7 +711,7 @@ def build(model, view, align, rgb, marks, labels, shapes=None):
             lids_moved_from_skin_mm=1000*e["moved"],ball_pixels=shown,triangles_cut=int(e["chosen"].sum()),triangles_added=int(len(e["faces"])+len(balls[k][1])),rim_without_skin=e["bare"],ball_above_skin_mm=1000*e["stands_out"],
             iris_colours="measured" if k in colours else "taken from the other eye: "+trouble[k])
     report.update(blend_shapes=[t[0] for t in targets],bones=sorted(centres),triangles=int(keep.sum()+len(f)+sum(len(b[1]) for b in balls.values())),
-                  triangles_before=int(len(keep)),visual_approval=False)
+                  triangles_before=int(len(keep)),points_given_to_the_head_bone=len(settled),visual_approval=False)
     return report,shapes
 
 

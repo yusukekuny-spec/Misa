@@ -35,6 +35,10 @@ if [ "$1" = "--live-eyes" ]; then
     shift
     exec "$PY" "$DIR/tools/live_eyes.py" "$@"
 fi
+if [ "$1" = "--compose" ]; then
+    shift
+    exec "$PY" "$DIR/tools/compose.py" "$@"
+fi
 if [ "$1" = "--refine" ]; then
     shift
     exec "$PY" "$DIR/tools/refine.py" "$@"

@@ -82,3 +82,25 @@ In Godot turn the bones `LeftEye` and `RightEye` (children of `Head`; local Y lo
 `report.json` gives, per eye, the smallest distance between lids and ball over the whole movement, how far the eye corners travel, and how many pixels of the ball stay visible at five steps of a blink. `tools/capture_eyes.gd` poses the model in a displayed Godot and checks that it returns to neutral.
 
 Limits: one front picture decides both eyes, a very large eye makes a thick lid (up to a millimetre of air so that a straight-line blink clears a round ball), there is no wet line, no lashes as geometry and no mouth. Lids carry the painted lashes with them.
+
+The file also carries a clip, `face-check` (4.5 seconds): left blink, right blink, both, gaze, and back to neutral. Play it in a second `AnimationPlayer` beside idle, walk or run.
+
+## Face, eyes and hair on one character
+
+```bash
+./misa.sh --compose assets/character_001 /private/combined_001 \
+    --paint /private/face_paint_001 --eyes /private/eyes_001 --hair assets/character_001/review/proposal.json
+```
+
+Every layer is optional (eyes need their paint). To take one back, run it again without that layer: a candidate is always built from the untouched rig, and the tool checks that leaving everything out gives the original bytes.
+
+`report.json` holds what happens where the layers meet, over all keys of all clips and, separately, a 50 degree turn and a 25 degree nod of the head:
+
+- *gap at the cut*: distance between body and hair along the cut;
+- *roots sliding on the head*: a closed gap says nothing about this, because skin and hair can slide together;
+- *neck*: the most stretched edge;
+- *lids*: whether they stay on the skin and off the ball while the head turns, at three steps of a blink;
+- *carried_over*: every surviving triangle corner compared with the original (`changed` must be 0; `other_weights` counts the corners near the eyes that were given to the head bone);
+- *under_the_hair*: open edges once the hair is hidden. A generated character has no scalp under its hair, so this split is for moving or colouring the hair, not yet for swapping it.
+
+`tools/check_combined.gd` plays all clips together with `face-check` in a displayed Godot and compares every bone with the original at the same moment.
