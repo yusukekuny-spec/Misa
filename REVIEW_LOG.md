@@ -514,3 +514,11 @@ the eye distance: pupils 3 and 8, mouth corners 1 and 5, upper lip 1 and 1, chin
 20 with a strand over the eye) give nothing. Eight other figures (dwarf, goblin, old farmer, marble bust, turkey, dragon, hooded woman,
 robot): right pupils on two, nothing on six, no wrong point.
 Limits: eye corners were compared by eye only. No time was measured for marking by hand against correcting.
+
+## Round 38 (2026-12-31, 0.2.0-alpha.8, milestone 4: section 13 of the handover)
+1. New `tools/lineage.py` (`./misa.sh --lineage`): the job record of section 13, built from reports that already exist. It finds steps made
+   from an older rig, files changed afterwards and results older than their tool.
+2. `misa.py` stays one file. Reasons in `docs/NOTES-claude.md`.
+Proof: `test_lineage.py` (6): chain in any order, new rig makes later steps stale, changed file, old reports without guesses, key changes
+with every dependency and only then, nothing written but the record. On a private asset with a chain of four steps all checksums fit, and a
+step of another character was refused.

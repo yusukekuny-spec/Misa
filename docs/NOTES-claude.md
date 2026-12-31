@@ -226,3 +226,13 @@ Characters made earlier keep the fault until they are checked again (menu 6, or 
 - The scalp is a guess, a mouth cannot open (the reconstruction has no inside, lips are one surface), and characters made
   separately are not the same face or skeleton even when they show one person.
 - Set `OPENBLAS_NUM_THREADS=1` when running several of them at once; otherwise the threads fight and seconds become minutes.
+
+## Splitting misa.py (handover, section 13): looked at and not done (2026-12-31)
+- The owner's rule in `CLAUDE.md` is one file on the standard library. The installer, `--update`, the tested rollback and the packages all
+  move that one file as a unit. Several modules would need a new update and rollback format before any of them gains something.
+- The handover itself warns against replacing the pipeline that made character 003 in one go, and wants known bad boundaries replaced
+  first. The faults found in alpha 7 and 8 were wrong geometry and wrong pictures; none came from code sitting in one file.
+- The boundaries it asks for exist where work is still changing: every character tool is its own process in `tools/`, reads a file, writes
+  a new one, and never imports the engine.
+- Done instead: the job record of that section, as a reader (`tools/lineage.py`). It needs no change to the engine or to old reports.
+- Worth another look when a second generation backend is added, or when two people work on the engine at once.

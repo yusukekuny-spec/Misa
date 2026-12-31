@@ -47,6 +47,10 @@ if [ "$1" = "--hair-locks" ]; then
     shift
     exec "$PY" "$DIR/tools/hair_locks.py" "$@"
 fi
+if [ "$1" = "--lineage" ]; then
+    shift
+    exec "$PY" "$DIR/tools/lineage.py" "$@"
+fi
 if [ "$1" = "--suggest-landmarks" ]; then
     shift
     exec "$PY" "$DIR/tools/suggest_landmarks.py" "$@"

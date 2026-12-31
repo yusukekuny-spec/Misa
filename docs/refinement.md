@@ -112,6 +112,14 @@ Colour alone takes a dark cape for hair. This also looks at how things hang toge
 
 Limits: hair of nearly the colour of the skin is refused. A cape of exactly the hair's colour that is welded to it over a wide area can still be taken along. The border follows triangles, so on a coarse mesh it is jagged.
 
+## Does this file still belong to this character?
+
+```bash
+./misa.sh --lineage assets/character_001 record.json /private/paint_001 /private/eyes_001 /private/combined_001 /private/sway_001
+```
+
+Reads the reports that Misa and the tools write and puts them into one record: the pictures, what was asked for and what was really used, every file with its checksum, and the chain of later steps. It says which step was made from an older rig, which file was changed afterwards and which tool is newer than its result. It changes nothing. What an old report does not say stays `null` or `missing`; it is never filled in. The record holds file names but no folders.
+
 ## Single locks of hair
 
 ```bash
