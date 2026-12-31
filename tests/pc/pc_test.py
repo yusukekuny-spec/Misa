@@ -9,9 +9,9 @@
     python3 pc_test.py pack                      make the result zips again (after adding notes.md)
 
 Extra: start --redo STEP[,STEP] runs finished steps again; --no-download never downloads models.
-It only uses Misa's own commands, writes new assets named pc_*, and leaves settings, models and your assets alone.
+It only uses Misa's own commands, writes new assets named pc_* and bench_*, and leaves settings, models and your assets alone.
 Standard library only. Everything it records goes to run/ next to this file (or $MISA_PC_RUN)."""
-import argparse, contextlib, glob, hashlib, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time, zipfile
+import argparse, contextlib, glob, hashlib, json, os, re, shutil, signal, struct, subprocess, sys, tempfile, threading, time, zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUN = os.path.abspath(os.environ.get("MISA_PC_RUN") or os.path.join(HERE, "run"))
@@ -19,7 +19,8 @@ STATE_F, LOGS, PID_F = os.path.join(RUN, "state.json"), os.path.join(RUN, "logs"
 PIECE_MB = 25                       # one result zip stays under this where the files allow it
 SEED = "7"                          # the same for every model, so the engines and resolutions can be compared
 IMAGES = (".png", ".jpg", ".jpeg", ".webp")
-MODEL_SETS = ("trellis2", "pixal3d", "pixal3d_mv", "upscaler")
+MODEL_SETS = ("trellis2", "trellis2_bf16", "pixal3d", "pixal3d_mv", "upscaler")
+COMPARE = ["pixal3d:int8", "trellis2:int8", "trellis2:bf16"]
 
 
 def now():
@@ -103,14 +104,17 @@ def misa_open(root):
 
 # ---------------------------------------------------------------- the part that runs inside Misa's own code
 def driver(what, root):
-    """`_driver models-list|models-get|update ROOT`: calls functions of the installed misa.py. Prints one JSON line last."""
+    """`_driver models-list|models-get|update|tools ROOT`: calls functions of the installed misa.py. Prints one JSON line last."""
     import importlib.util
     spec = importlib.util.spec_from_file_location("misa_installed", os.path.join(root, "misa.py"))
     A = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(A)
     A.RT.noninteractive = True
     out = {}
-    if what == "models-list":
+    if what == "tools":
+        A.RT.read_only = True
+        out = {t: A.tool_exe(A.load_settings(), t) for t in ("blender", "godot")}
+    elif what == "models-list":
         A.RT.read_only = True
         for s in A.STARTER:
             if s["id"] in MODEL_SETS:
@@ -129,6 +133,45 @@ def driver(what, root):
                 if s["id"] in MODEL_SETS:
                     out[s["id"]] = bool(A.download_starter(s))
     print("DRIVER " + json.dumps(out), flush=True)
+
+
+def points(path):
+    """Every vertex of a plain GLB as (x, y, z), without NumPy: this has to work with the PC's own Python."""
+    with open(path, "rb") as f:
+        blob = f.read()
+    if blob[:4] != b"glTF":
+        raise ValueError("not a GLB")
+    n = struct.unpack_from("<I", blob, 12)[0]
+    doc = json.loads(blob[20:20 + n])
+    if any("compress" in x or "Compress" in x for x in doc.get("extensionsRequired") or []):
+        raise ValueError("a compressed GLB")
+    out = []
+    for mesh in doc["meshes"]:
+        for prim in mesh["primitives"]:
+            acc = doc["accessors"][prim["attributes"]["POSITION"]]
+            view = doc["bufferViews"][acc["bufferView"]]
+            if acc["componentType"] != 5126:
+                raise ValueError("a quantized GLB")
+            start = 28 + n + view.get("byteOffset", 0) + acc.get("byteOffset", 0)
+            step = view.get("byteStride", 12)
+            out += [struct.unpack_from("<3f", blob, start + i * step) for i in range(acc["count"])]
+    return out
+
+
+def behind(path):
+    """How far something stands out behind her at the height of the chest, and on which side. In shares of her height;
+    she looks along +Z and her left is +X."""
+    p = points(path)
+    low, high = min(v[1] for v in p), max(v[1] for v in p)
+    tall = high - low
+    chest = [v for v in p if .62 < (v[1] - low) / tall < .77]
+    hips = [v for v in p if .5 < (v[1] - low) / tall < .58]
+    if not chest or not hips or tall <= 0:
+        raise ValueError("no body in it")
+    back = min(v[2] for v in hips)                       # the hips are the same in both kits
+    far = [v for v in chest if v[2] < back - .03 * tall]
+    return {"stands_out": round(max(0., back - min(v[2] for v in chest)) / tall, 3),
+            "side": None if not far else "left" if sum(v[0] for v in far) / len(far) > sum(v[0] for v in hips) / len(hips) else "right"}
 
 
 # ---------------------------------------------------------------- running one command
@@ -234,6 +277,11 @@ class Run:
         self.st, self.root = st, st["misa"]
         self.sheet = os.path.join(HERE, "pictures", "sana_sheet.png")
         self.front = os.path.join(HERE, "pictures", "sana.png")
+        own = os.path.join(HERE, "private", "views.zip")          # only in a kit made with --private, never in the repository
+        self.private_views = os.path.isfile(own)
+        self.views = own if self.private_views else os.path.join(HERE, "pictures", "marker_plain.zip")
+        own = os.path.join(HERE, "private", "character.glb")
+        self.character = own if os.path.isfile(own) else None
 
     def misa(self, args, log, timeout):
         return run_cmd(["bash", os.path.join(self.root, "misa.sh")] + args, log, self.root, timeout)
@@ -347,6 +395,105 @@ class Run:
             res["note"] += "; Pixal3D was not tested in it"
         return res
 
+    # ---- the computer: what a result has to be read against
+    def host(self):
+        read = lambda p: open(p, encoding="utf-8", errors="replace").read().strip() if os.path.isfile(p) else None    # noqa: E731
+        name = re.search(r'^PRETTY_NAME="?([^"\n]+)', read("/etc/os-release") or "", re.M)
+        ram = re.search(r"MemTotal:\s+(\d+)", read("/proc/meminfo") or "")
+        cpu = re.search(r"model name\s*:\s*(.+)", read("/proc/cpuinfo") or "")
+        res = {"system": name and name.group(1), "kernel": os.uname().release, "cpu": cpu and cpu.group(1), "ram_gb": ram and round(int(ram.group(1)) / 2**20, 1)}
+        cards = []
+        for d in sorted(glob.glob("/sys/class/drm/card[0-9]*/device")):
+            total = read(os.path.join(d, "mem_info_vram_total"))
+            if total:
+                cards.append({"vram_gb": round(int(total) / 2**30, 1), "pci_id": (read(os.path.join(d, "vendor")) or "") + ":" + (read(os.path.join(d, "device")) or ""),
+                              "driver": os.path.basename(os.path.realpath(os.path.join(d, "driver")))})
+        res["cards"] = cards
+        code = ("import json,torch;d={'torch':torch.__version__,'rocm':getattr(torch.version,'hip',None),'cuda':torch.version.cuda,'works':torch.cuda.is_available()};"
+                "d['devices']=[torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())] if d['works'] else [];"
+                "d['arch']=[torch.cuda.get_device_properties(i).gcnArchName for i in range(len(d['devices'])) if hasattr(torch.cuda.get_device_properties(i),'gcnArchName')];"
+                "print('HOST '+json.dumps(d))")
+        rc, text, _, _ = run_cmd([misa_python(self.root), "-c", code], "host.log", self.root, 300)
+        got = re.search(r"^HOST (\{.*\})$", text, re.M)
+        res["torch"] = json.loads(got.group(1)) if got else None
+        t = res["torch"] or {}
+        return dict(res, ok=bool(t), note=f"{res['system']}, kernel {res['kernel']}, " + (f"torch {t['torch']}, " + (", ".join(t["devices"]) or "no card usable by torch")
+                                                                                         if t else "torch could not be asked"))
+
+    # ---- does the model use the side and back pictures?
+    def views_used(self):
+        """Two kits with the same front; one has a satchel at the back, on her left."""
+        found = {}
+        for kind in ("plain", "satchel"):
+            aid = self.st["steps"][f"marker_{kind}"]["asset"]
+            files = [p for p in sorted(glob.glob(os.path.join(glob.escape(os.path.join(self.root, "assets", aid)), "exports", "*.glb"))) if "_rigged" not in p]
+            try:
+                found[kind] = behind(files[0])
+            except (ValueError, KeyError, IndexError, struct.error) as e:
+                return {"ok": False, "note": f"the {kind} mannequin could not be measured: {e or type(e).__name__}"}
+        a, b = found["plain"], found["satchel"]
+        used = b["stands_out"] > a["stands_out"] + .04
+        res = {"measured": found, "views_used": used, "ok": True, "sides_right": b["side"] == "left" if used else None}
+        res["note"] = ("the side and back pictures change the shape" + ("" if res["sides_right"] else ", but on the WRONG side: left and right are exchanged")
+                       if used else "the side and back pictures did NOT change the shape: this route counts as front-only") + \
+            f" (satchel {100 * b['stands_out']:.0f} % of her height behind the back, without it {100 * a['stands_out']:.0f} %)"
+        return res
+
+    # ---- engines, precisions and three seeds side by side
+    def compare(self):
+        tool, out = os.path.join(self.root, "tools", "benchmark_characters.py"), os.path.join(RUN, "compare")
+        if not os.path.isfile(tool):
+            return {"ok": False, "note": "this Misa folder has no tools folder"}
+        cmd = [misa_python(self.root), tool, self.views, out, "--size-m", "1.8", "--res", "1024", "--seeds", "41", "42", "43", "--variants"] + COMPARE + ["--execute"]
+        rc, text, secs, vram = run_cmd(cmd, "compare.log", self.root, 5 * 3600)
+        data = load(os.path.join(out, "benchmark.json"), {}) or {}
+        rows = data.get("results") or {}
+        res = {"exit": rc, "seconds": secs, "vram": vram, "runs": {k: {x: r.get(x) for x in ("ok", "error", "asset", "seconds", "wall_seconds", "peak_vram_mb", "memory", "master_triangles", "triangles")}
+                                                                   for k, r in rows.items()},
+               "summary": data.get("summary"), "files": [os.path.join(out, "benchmark.json")], "compared_with": "your four pictures" if self.private_views else "the mannequin"}
+        rc2, text2, _, _ = run_cmd([misa_python(self.root), os.path.join(self.root, "tools", "precision_pairs.py"), os.path.join(out, "benchmark.json"), "--engine", "trellis2"],
+                                   "compare-precision.log", self.root, 300)
+        if rc2 == 0:
+            res["bf16_minus_int8"] = json.loads(text2[text2.index("{"):text2.rindex("}") + 1])["median_paired_delta"]
+        good = sum(bool(r.get("ok")) for r in rows.values())
+        want = 3 * len(COMPARE)
+        d = res.get("bf16_minus_int8") or {}
+        return dict(res, ok=good == want, tail=None if good == want else scrub(text[-900:]),
+                    note=f"{good} of {want} runs good" + (f"; full precision against INT8: {d['seconds']:+.0f} s, {d['peak_vram_mb']:+.0f} MB" if d.get("seconds") is not None and d.get("peak_vram_mb") is not None else ""))
+
+    # ---- frame times in Godot
+    def godot_speed(self):
+        rc, tools, text, _ = self.drive("tools", "godot_speed.log", 300)
+        godot = (tools or {}).get("godot")
+        script = os.path.join(self.root, "tools", "measure_speed.gd")
+        if not godot or not os.path.isfile(script):
+            return {"ok": False, "note": "no Godot in this Misa" if not godot else "this Misa folder has no tools/measure_speed.gd"}
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            return {"ok": False, "note": "no screen: start the kit from a terminal on the desktop, not over SSH"}
+        model, own = self.character, bool(self.character)
+        if not model:
+            aid = self.st["steps"]["sana"]["asset"]
+            found = sorted(glob.glob(os.path.join(glob.escape(os.path.join(self.root, "assets", aid)), "exports", "*_rigged.glb")))
+            if not found:
+                return {"ok": False, "note": "no rigged character to measure"}
+            model = found[0]
+        out = os.path.join(RUN, "godot_speed.json")
+        work = tempfile.mkdtemp(prefix="misa-speed-")
+        try:
+            env = {k: os.path.join(work, k) for k in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")}
+            with open(os.path.join(work, "project.godot"), "w") as f:
+                f.write('config_version=5\n[application]\nconfig/name="speed"\n')
+            rc, text, secs, vram = run_cmd([godot, "--path", work, "--resolution", "1920x1080", "--script", script, "--", model, out], "godot_speed.log", work, 900, env)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        data = load(out)
+        if not data:
+            return {"ok": False, "exit": rc, "note": "Godot made no report", "tail": scrub(text[-900:])}
+        best = max(data["rows"], key=lambda r: (r["characters"], r["lighter_copies"]))
+        return {"ok": not data["software_renderer"], "seconds": secs, "vram": vram, "files": [out], "measured": data, "delivered_character": own,
+                "note": ("drawn without the graphics card, so not usable: " if data["software_renderer"] else "") +
+                f"{data['adapter']}: {best['characters']} characters in {best['frame_ms']['middle']:.1f} ms, slowest 1 % {best['frame_ms']['slowest_1_percent']:.1f} ms"}
+
     # ---- one asset
     def asset(self, step, picture, args, rig=False, probe=False):
         """One --make3d. probe: a forced value; what Misa changes in its settings to cope with it is put back."""
@@ -391,6 +538,7 @@ class Run:
         """[(id, what it proves, function, steps that must be ok first)]"""
         P, T = ["--engine3d", "pixal3d"], ["--engine3d", "trellis2"]
         out = [("update", "Misa updates itself on this PC", self.update, []),
+               ("host", "which system, driver and card the numbers belong to", self.host, []),
                ("models", "the Pixal3D, multi-view and upscaler files are there", self.models, ["update"]),
                ("gpu_check", "Misa's GPU check, with Pixal3D", self.gpu_check, ["update"]),
                ("sana", "Pixal3D character from one picture, rigged (for the face work)",
@@ -402,6 +550,13 @@ class Run:
                         lambda res=res: self.asset(f"sana_{res}", self.front, P + ["--res", res], probe=True), ["update", "models"]))
         out.append(("sana_trellis2", "the same picture with TRELLIS.2, to compare",
                     lambda: self.asset("sana_trellis2", self.front, T, probe=True), ["update", "models"]))
+        M = P + ["--kind", "character", "--size-m", "1.75", "--res", "1024"]
+        for kind in ("plain", "satchel"):
+            out.append((f"marker_{kind}", f"the mannequin, {kind}, from four pictures",
+                        lambda kind=kind: self.asset(f"marker_{kind}", os.path.join(HERE, "pictures", f"marker_{kind}.zip"), M, probe=True), ["update", "models"]))
+        out += [("views_used", "the model really uses the side and back pictures", self.views_used, ["marker_plain", "marker_satchel"]),
+                ("godot_speed", "frame times in Godot with 1, 8 and 24 characters", self.godot_speed, ["update"] if self.character else ["update", "sana"]),
+                ("compare", "both engines, TRELLIS.2 in both precisions, three seeds each", self.compare, ["update", "models"])]
         for p in sorted(glob.glob(os.path.join(HERE, "my-pictures", "*"))):
             slug = re.sub(r"[^a-z0-9]+", "_", os.path.splitext(os.path.basename(p))[0].lower()).strip("_")[:24]
             if p.lower().endswith(IMAGES) and slug:
@@ -479,7 +634,7 @@ def pack(st):
     for r in st["steps"].values():
         for p in r.get("files") or []:
             add(p, "logs/" + os.path.basename(p))
-        aid = r.get("asset")
+    for aid in [r.get("asset") for r in st["steps"].values()] + [x.get("asset") for r in st["steps"].values() for x in (r.get("runs") or {}).values()]:
         if not aid:
             continue
         adir = os.path.join(st["misa"], "assets", aid)
