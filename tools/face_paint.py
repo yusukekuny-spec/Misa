@@ -54,6 +54,45 @@ def patch(a, x, y, r):
     return a[y-r:y+r+1,x-r:x+r+1].reshape(-1,a.shape[2])
 
 
+ODD = np.array([.25,1,1])
+
+
+def beside(xy, pupil, d):
+    """Where an eye, its lashes and its brow can be."""
+    return (((xy-pupil-[0,-.15*d])/[.75*d,.46*d])**2).sum(-1)<1
+
+
+def foreign(label, rgb, info, marks, step=None):
+    """A ribbon, clip or glasses: a piece of its own whose colour is neither skin nor hair. (mask, colours) or None."""
+    from scipy import ndimage as nd
+    d = info["pupil_px"]
+    tone = lab(rgb)
+    skin,hair = (np.array(info[k]) for k in ("skin","hair"))
+    free = np.isin(label,(1,2)) if step is None else np.isin(label,(1,2))&~step
+    apart = [np.linalg.norm((tone-c)*ODD,axis=2) for c in (skin,hair)]
+    hue = [np.linalg.norm((tone-c)[:,:,1:],axis=2) for c in (skin,hair)]
+    odd = free&(np.minimum(*apart)>13)
+    xy = np.stack(np.indices(label.shape)[::-1],2)
+    face = (np.array(marks["Right pupil"])+np.array(marks["Left pupil"]))/2
+    # Eyes, lips and blush belong to the face, which is one piece; an accessory lies outside its oval or on the hair.
+    part,n = nd.label(nd.binary_opening(odd,iterations=max(1,round(.015*d))))
+    out,colours = np.zeros(label.shape,bool),[]
+    for i in range(1,n+1):
+        mine = part==i
+        eyes = np.any([((((xy[mine]-np.array(marks[k])-[0,-.12*d])/[.5*d,.4*d])**2).sum(1)<1) for k in ("Right pupil","Left pupil")],axis=0).mean()
+        if mine.sum()<.02*d*d or eyes>.55:
+            continue
+        ring = nd.binary_dilation(mine,iterations=max(2,round(.05*d)))&~mine
+        oval = ((((xy[mine]-face-[0,.35*d])/[.95*d,1.1*d])**2).sum(1)<1).mean()
+        # A shadow changes brightness, so on bare skin only another hue counts.
+        if (label[ring]==3).mean()>.4 or oval<.2 and np.median(np.minimum(*hue)[mine])>13:
+            out |= mine
+            colours.append(np.median(tone[mine],axis=0))
+    if not out.any():
+        return None
+    return nd.binary_dilation(out,iterations=max(1,round(.03*d)))&(label!=0),colours
+
+
 def classify(rgb, valid, marks, offset=(0,0), reviewed=None, step=None):
     """Label pixels 0 = nothing, 1 = plain skin, 2 = eye, brow or lip, 3 = hair. `marks` are in pixels of `rgb`.
 
@@ -97,9 +136,15 @@ def classify(rgb, valid, marks, offset=(0,0), reviewed=None, step=None):
         # The reconstruction paints eyes and brows in a hue of their own, even where they touch the hair.
         hue = np.stack([nd.uniform_filter(tone[:,:,c],max(3,r)) for c in (1,2)],2)
         inner = dark&(np.linalg.norm(hue-crown[1:],axis=2)<4.5)
+        # Its hair varies as well. Dark and higher than any brow is hair whatever the hue.
+        inner |= dark&(yy<min(right[1],left[1])-.62*d)
     hair = np.where(eyes,inner,dark)
     part,_ = nd.label(hair)
     hair = (np.bincount(part.ravel())>=.03*d*d)[part]&hair
+    if step is not None:
+        # Specks of another shade in the middle of a strand.
+        part,_ = nd.label(nd.binary_fill_holes(hair)&~hair&dark)
+        hair |= (np.bincount(part.ravel())<.04*d*d)[part]&(part>0)
     lip = ((xx-lips[0])/(.48*d))**2+((yy-lips[1])/(.24*d))**2<1
     label = np.where(hair,3,np.where(dark|eyes|lip,2,1))
     if reviewed is not None:
@@ -254,6 +299,11 @@ def on_surface(crop, ref, big, own, marks, s):
         # One height for both: tilting the eyes would change the expression.
         a,b = pairs["Right pupil"][1],pairs["Left pupil"][1]
         a[1] = b[1] = (a[1]+b[1])/2
+        apart = b[0]-a[0]
+        if .15*d<=abs(apart)<.3*d:
+            # The two dark patches disagree about the spacing. Keep their middle and most of the picture's spacing.
+            middle = (a[0]+b[0])/2
+            a[0],b[0] = middle-np.sign(apart)*.07*d,middle+np.sign(apart)*.07*d
         # Closed or shallow modelled eyes are weak evidence. Never squeeze or stretch the face by more than a tenth
         # of the pupil distance for them: the spacing is part of who this is.
         if "nose base" in pairs:
@@ -311,7 +361,7 @@ def alone(doc, prim):
     return mine
 
 
-def paint(model, raw, view, raw_view, source, landmarks, *, reviewed=None, size=4096, offset=(0,0,0)):
+def paint(model, raw, view, raw_view, source, landmarks, *, strict=False, reviewed=None, size=4096, offset=(0,0,0)):
     from scipy import ndimage as nd
     from scipy.spatial import cKDTree
     image = alone(model.doc,model.prim)
@@ -333,7 +383,8 @@ def paint(model, raw, view, raw_view, source, landmarks, *, reviewed=None, size=
     solid = subject(rgba)[box[1]:box[3],box[0]:box[2]]
     ref,info = classify(big3,solid.repeat(3,0).repeat(3,1),{k:v*3+1 for k,v in local.items()},
                         reviewed=None if reviewed is None else reviewed.repeat(3,0).repeat(3,1))
-    ref = ref[1::3,1::3]
+    classify_big,info3 = ref,dict(info)
+    ref = ref[1::3,1::3].copy()
     info["pupil_px"] = d
 
     colours = crop[:,:,:3].copy()
@@ -355,11 +406,19 @@ def paint(model, raw, view, raw_view, source, landmarks, *, reviewed=None, size=
     px = 1/np.linalg.norm(np.asarray(view["projection"],float)[0,:3])/s
     step = nd.maximum_filter(z,3)-nd.minimum_filter(z,3)>6*px
     own,raw_info = classify(big["rgb"],big["hit"],{k:(v+.5)*s for k,v in local.items()},offset=middle*s,step=step)
+    # Leave accessories as they are, and keep their colour out of the skin.
+    spots = {k:v*3+1 for k,v in local.items()}
+    odd = foreign(classify_big,big3,info3,spots)
+    if odd:
+        ref[odd[0][1::3,1::3]&(ref!=3)] = 0
+    odd = foreign(own,big["rgb"],raw_info,{k:(v+.5)*s+middle*s for k,v in local.items()},step)
     anchors = on_surface(colours,ref,big,own,local,s)
     if anchors:
         points,delta = (np.array([a[i] for a in anchors.values()]) for i in (0,1))
         reach = .3
     else:
+        # A head outline that agrees less (loose hair often does) needs features found on the shape itself.
+        require(not strict,"The head outline differs from the picture and the shape does not show the features")
         require(painted is not None,"Neither the shape nor the old paint shows where the face is")
         points,delta,reach = np.array([local[k] for k in detail.KEYS],float),painted.astype(float),.45
     def moved(p):
@@ -433,10 +492,11 @@ def paint(model, raw, view, raw_view, source, landmarks, *, reviewed=None, size=
     # Eyes are dark as well. Their hue tells them apart, but only averaged over a few texels.
     near_ = np.isfinite(away)
     hue3 = (raw_tone[np.where(near_,link,0)][:,:,1:]*near_[:,:,None]).sum(1)/np.maximum(near_.sum(1),1)[:,None]
+    about = np.column_stack(((raw_tone[np.where(near_,link,0)][:,:,0]*near_).sum(1)/np.maximum(near_.sum(1),1),hue3))
     k_skin,k_hair = np.array(raw_info["skin"]),np.array(raw_info["hair"])
     hair3 = np.linalg.norm((t3-k_hair)*scale,axis=1)<np.linalg.norm((t3-k_skin)*scale,axis=1)
     if np.linalg.norm(k_hair[1:])>5:
-        around = np.min([np.linalg.norm((at-a-[0,-.22*d])/[.95*d,.8*d],axis=1) for a in pupils],axis=0)<1
+        around = np.any([beside(at,a,d) for a in pupils],axis=0)
         hair3 &= np.linalg.norm(hue3-k_hair[1:],axis=1)<np.where(around,3.5,9)
     # Right beside a depth jump one screen pixel covers both surfaces. The raw model's own texel decides there.
     rim = pick(nd.binary_dilation(step,iterations=round(1.5*s)).astype(float),at*s-.5)>.5
@@ -516,6 +576,11 @@ def paint(model, raw, view, raw_view, source, landmarks, *, reviewed=None, size=
             colour[rows] = values
             strength[rows] = np.maximum(off[rows],eye[rows]*~visible[rows])*edge[rows]
             patched += len(rows)
+    if odd:
+        ties = [np.min([np.linalg.norm((about-c)*ODD,axis=1) for c in cs],axis=0) for cs in (odd[1],[k_skin],[k_hair])]
+        near_it = pick(nd.binary_dilation(odd[0],iterations=round(.1*d*s)).astype(float),at*s-.5)>.5
+        mine = near_it&known&(ties[0]<np.minimum(ties[1],ties[2]))
+        strength[mine|(visible&(pick(odd[0].astype(float),at*s-.5)>.5))] = 0
     bad = nd.binary_dilation(clash,iterations=1)
     strength[bad[(ty*2048//size),(tx*2048//size)]] = 0
     use = strength>.002
@@ -548,7 +613,7 @@ def paint(model, raw, view, raw_view, source, landmarks, *, reviewed=None, size=
     placed = {k:dict(picture=(np.array(a)+box[:2]).tolist(),offset_px=o) for k,(a,o) in (anchors or {}).items()}
     zones = [((c+box[:2]+[0,.02*d]),np.array([.75,.5])*d) for c in pupils]
     align = dict(box=[int(v) for v in box],points=points.tolist(),delta=delta.tolist(),pupil_px=d,reach=reach)
-    return dict(eyes=zones,align=align,placed_on="shape" if anchors else "old paint",anchors=placed,
+    return dict(eyes=zones,align=align,placed_on="shape" if anchors else "old paint",accessory_left_alone=bool(odd),anchors=placed,
                 old_paint=dict(zip(detail.KEYS,matches)),labels=info,texels=int(use.sum()),filled_hidden=patched,
                 gutter=int(ok.sum()),size=[size,size],bias={k:v.tolist() for k,v in bias.items()},
                 shared_texels=dict(share=share,skipped=int((clash).sum()))),review
@@ -575,14 +640,21 @@ def checked_view(folder, spec, cam, static):
         import calibrate_views as cal
     view = cam["views"]["front"]
     ref = folder/"reference"/Path(spec["views"]["front"]).name
-    require(view["sha256"]==spec["view_sha256"]["front"]==hashlib.sha256(ref.read_bytes()).hexdigest(),"Stale front picture")
-    if view["flags"]==["search boundary reached"] and abs(view["azimuth_deg"])==6:
+    now = hashlib.sha256(ref.read_bytes()).hexdigest()
+    require(view["sha256"]==now==(spec.get("view_sha256") or {"front":now})["front"],"Stale front picture")
+    if view.get("equivalent_fov_deg"):
+        # A long lens and none at all hardly differ on a face. Take none if the outline agrees as well.
+        mask,size = cal.foreground(ref.read_bytes())
+        trial,_ = cal.fit(static.xyz.astype(float),static.faces,mask,"front",size,wide=True,flat=True)
+        require(trial["fitted_iou"]>view["fitted_iou"]-.01 and abs(trial["azimuth_deg"]-view["azimuth_deg"])<=3,"The picture has a strong perspective. Review the camera")
+        view = dict(view,**trial)
+    elif view["flags"]==["search boundary reached"] and abs(view["azimuth_deg"])==6:
         mask,size = cal.foreground(ref.read_bytes())
         trial,_ = cal.fit(static.xyz.astype(float),static.faces,mask,"front",size,wide=True)
         require(np.allclose(trial["projection"],view["projection"],atol=1e-6,rtol=0),
                 "Wider search changed camera. Review manually")
         view = dict(view,**trial)
-    require(not view["flags"] and abs(view["azimuth_deg"])<=9 and view["upper_23pct_iou"]>=.9,"Camera needs review")
+    require(not view["flags"] and abs(view["azimuth_deg"])<=9 and view["upper_23pct_iou"]>=.8,"Camera needs review")
     return view,ref
 
 
@@ -594,7 +666,7 @@ def run(folder, dest, labels=None, size=4096, relight=True):
     static_bytes = (folder/"exports"/(aid+".glb")).read_bytes()
     raw_bytes = (folder/"raw"/(aid+"_raw.glb")).read_bytes()
     static,raw,model = refine.Model(static_bytes),refine.Model(raw_bytes),refine.Model(data)
-    require(static.digest==rig["source_sha256"] and raw.digest==spec.get("raw_sha256"),"Stale inputs")
+    require(static.digest==rig["source_sha256"] and raw.digest==spec.get("raw_sha256",raw.digest),"Stale inputs")
     view,ref = checked_view(folder,spec,cam,static)
     gap = place(raw,static,float(np.ptp(static.xyz[:,1])))
     reviewed = None
@@ -605,7 +677,7 @@ def run(folder, dest, labels=None, size=4096, relight=True):
     offset = -np.array([dx,dz,-dy])
     with Image.open(ref) as source:
         require(list(source.size)==view["pixels"],"Wrong reference size")
-        report,review = paint(model,raw,probe.rig_view(rig,view),view,source,marks,reviewed=reviewed,size=size,offset=offset)
+        report,review = paint(model,raw,probe.rig_view(rig,view),view,source,marks,strict=view["upper_23pct_iou"]<.9,reviewed=reviewed,size=size,offset=offset)
         zones = report.pop("eyes")
         if relight and "TANGENT" in raw.attrs:
             p,_ = probe.camera(probe.rig_view(rig,view))
@@ -620,6 +692,9 @@ def run(folder, dest, labels=None, size=4096, relight=True):
     def sha(b):
         return hashlib.sha256(b).hexdigest()
     here = Path(__file__).parent
+    # Before Alpha 4 no input hashes were recorded. The shape was still compared above, and the camera on its silhouette.
+    if "raw_sha256" not in spec or "view_sha256" not in spec:
+        report["unrecorded_inputs"] = True
     report.update(method="surface labels",original=model.digest,candidate=candidate.digest,visual_approval=False,raw_gap_m=gap,
                   settings=SETTINGS,inputs=dict(raw=raw.digest,static=static.digest,front=view["sha256"],
                       camera=sha((folder/"review/camera.json").read_bytes()),marks=sha((folder/"review/marks.json").read_bytes()),

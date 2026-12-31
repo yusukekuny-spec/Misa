@@ -17,6 +17,8 @@ MARKS = {"Right pupil": [MID-D//2, EYE], "Left pupil": [MID+D//2, EYE], "nose re
          "lip region": [MID, EYE+78]}
 SKIN, HAIR, BROW, LIP = (226, 170, 140), (80, 70, 130), (52, 44, 62), (190, 90, 85)
 
+GOLD, CLIP = (150, 115, 30), ((MID-95, EYE-140), (MID-72, EYE-75))      # an accessory on the fringe
+
 
 def sha(b):
     return hashlib.sha256(b).hexdigest()
@@ -172,8 +174,8 @@ def glb(xyz, nrm, uv, faces, colour, normal=None, tangent=None, rigged=False):
             + struct.pack("<II", len(data), 0x004E4942)+bytes(data))
 
 
-def write(folder, *, aid="made_up_001", shift=(6, -5), old_slip=(4, 8), skin=SKIN, hair=HAIR, overlap=False):
-    """Create the asset folder. Old paint features sit `old_slip` from the picture, the shape's own at `shift`."""
+def write(folder, *, aid="made_up_001", shift=(6, -5), old_slip=(4, 8), skin=SKIN, hair=HAIR, overlap=False, clip=False):
+    """Create the asset folder. `clip` adds a golden hair clip on the fringe. Old paint features sit `old_slip` from the picture, the shape's own at `shift`."""
     from tools import normal_rebuild
     for n in ("exports", "raw", "reference", "review"):
         (folder/n).mkdir(parents=True)
@@ -184,6 +186,10 @@ def write(folder, *, aid="made_up_001", shift=(6, -5), old_slip=(4, 8), skin=SKI
     old[EYE-40:EYE-14, MID+58:MID+78] = hair
     paint = atlas(old, skin, hair)
     own = atlas(picture(skin, hair, slip=shift, fringe=False), skin, hair)
+    if clip:
+        x, y = ((np.array(CLIP)-[[MID-112, EYE-150]]*2)/[134*3, 122*3]+[.63, .01]).T*2048
+        for a in (paint, own):
+            a[int(y[0]):int(y[1]), int(x[0]):int(x[1])] = GOLD
     flat = np.full((512, 512, 3), (128, 128, 255), np.uint8)
     tan = normal_rebuild.tangents(xyz.astype(float), nrm.astype(float), uv.astype(float), faces)
     raw = glb(xyz, nrm, uv, faces, own, flat, tan)

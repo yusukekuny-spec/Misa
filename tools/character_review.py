@@ -106,9 +106,12 @@ def run(folder,dest,split=False):
                     or qa.get("verdict") not in ("pass","pass with notes")):
                 raise ValueError("Unverified export")
             if stage=="face":
-                if digest(ref)!=spec["view_sha256"]["front"]:
+                known = spec.get("view_sha256")
+                if known and digest(ref)!=known["front"]:
                     raise ValueError("Front input changed")
                 result = front(model,ref,dest)
+                if not known:  # made before Alpha 4, which began to record them
+                    result["unrecorded_inputs"] = True
             else:
                 result = hair(model,dest,split)
             report[stage] = dict(result,source_sha256=model.digest)

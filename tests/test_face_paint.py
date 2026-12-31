@@ -22,6 +22,55 @@ def temp(case):
 
 
 @unittest.skipUnless(HAVE, "Requires SciPy")
+class OlderAssets(unittest.TestCase):
+    """Characters made by earlier versions: a hair clip on the fringe, no recorded input hashes, an outline that fits less."""
+
+    def test_clip_stays_and_missing_hashes_are_told(self):
+        root = temp(self)
+        asset = fake.write(root/"asset", clip=True)
+        spec = json.loads((asset/"spec.json").read_text())
+        del spec["raw_sha256"], spec["view_sha256"]
+        (asset/"spec.json").write_text(json.dumps(spec))
+        cam = json.loads((asset/"review"/"camera.json").read_text())
+        cam["views"]["front"]["upper_23pct_iou"] = .84
+        (asset/"review"/"camera.json").write_text(json.dumps(cam))
+        report = face_paint.run(asset, root/"out", size=2048)
+        self.assertTrue(report["accessory_left_alone"])
+        self.assertTrue(report["unrecorded_inputs"])
+        self.assertEqual(report["placed_on"], "shape")
+        old = refine.Model((asset/"exports"/"made_up_001_rigged.glb").read_bytes())
+        new = refine.Model((root/"out"/"face-preview.glb").read_bytes())
+        box = face_probe.face_box(fake.MARKS, 1.75)
+        a, b = (face_probe.layers(m, cam["views"]["front"], box, 2)["rgb"] for m in (old, new))
+        (x0, y0), (x1, y1) = fake.CLIP
+        part = np.s_[int(y0+14-box[1])*2:int(y1-6-box[1])*2, int(x0+5-box[0])*2:int(x1-5-box[0])*2]
+        np.testing.assert_allclose(a[part].reshape(-1, 3).mean(0), fake.GOLD, atol=4)
+        np.testing.assert_allclose(b[part].astype(int), a[part], atol=6)
+        x, y = fake.MARKS["Left pupil"]                                 # the face itself is still repainted
+        i, j = int((y-5-box[1])*2), int((x+6-box[0])*2)
+        self.assertLess(np.median(b[i-2:i+3, j-2:j+3].reshape(-1, 3), axis=0).max(), 60)
+
+    def test_a_wrong_hash_is_still_refused(self):
+        root = temp(self)
+        asset = fake.write(root/"asset")
+        spec = json.loads((asset/"spec.json").read_text())
+        spec["view_sha256"]["front"] = "0"*64
+        (asset/"spec.json").write_text(json.dumps(spec))
+        with self.assertRaisesRegex(ValueError, "Stale front picture"):
+            face_paint.run(asset, root/"out", size=2048)
+
+    def test_flat_camera_fit_stays_flat(self):
+        from tools import calibrate_views as cal
+        xyz = np.array([[-.3, 0, -.1], [.3, 0, -.1], [.3, 1.6, .1], [-.3, 1.6, .1]], float)
+        faces = np.array([[0, 1, 2], [0, 2, 3]])
+        target = np.zeros((200, 120), bool)
+        target[20:180, 30:90] = True
+        row, _ = cal.fit(xyz, faces, target, "front", (120, 200), flat=True)
+        self.assertEqual(row["equivalent_fov_deg"], 0)
+        np.testing.assert_allclose(np.array(row["projection"])[2], [0, 0, 0, 1], atol=1e-9)
+
+
+@unittest.skipUnless(HAVE, "Requires SciPy")
 class WholePass(unittest.TestCase):
     """One repaint of a made-up head whose shape, picture and old paint disagree by known amounts."""
 

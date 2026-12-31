@@ -104,3 +104,12 @@ Every layer is optional (eyes need their paint). To take one back, run it again 
 - *under_the_hair*: open edges once the hair is hidden. A generated character has no scalp under its hair, so this split is for moving or colouring the hair, not yet for swapping it.
 
 `tools/check_combined.gd` plays all clips together with `face-check` in a displayed Godot and compares every bone with the original at the same moment.
+
+## Characters made by earlier versions
+
+The face repaint also takes characters from before Alpha 4, whose records hold no hashes of the input pictures: `python3 tools/character_review.py ASSET ASSET/review` first, then `--face-paint`. The report then says `unrecorded_inputs`. A hash that exists and differs is still refused.
+
+- A fitted camera with a long lens is fitted again without one, and used if the outline agrees as well.
+- If the outline of the head agrees less (0.8 to 0.9, usually loose hair), nose, mouth and eyes must be found on the shape itself.
+- Ribbons, clips and glasses, pieces whose colour is neither skin nor hair, are left as they are (`accessory_left_alone`).
+- Very coarse meshes around the eyes are refused by `--live-eyes`. The repaint still works there.

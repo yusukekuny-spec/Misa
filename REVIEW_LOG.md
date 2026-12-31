@@ -392,3 +392,17 @@ Not proven: likeness and style. Only the owner can approve them.
 Proof: `test_compose.py` (7, including a deliberately loose lid and a changed corner that must be noticed), `test_live_eyes.py`
 (8). Private character in displayed Godot 4.8 (software Vulkan): 9 body poses with the face clip on top, all bones equal to the
 original's, hair hidden and shown again, original, combined, original gives the same pixels: `COMBINED CHECK PASS`.
+
+## Round 28 (2026-12-31, 0.2.0-alpha.7, milestone 6: other characters)
+1. Face paint, eyes and the combination were run on three more private characters, made by earlier versions. They are the same
+   person in other clothes, so this proves other meshes, textures and outfits, not another identity. The only other identities
+   are the made-up heads in the tests.
+2. Every one of them failed at first, each for its own reason: no recorded hashes; a camera with a long lens; an outline that
+   agrees less because of loose hair; two dark eye patches that disagree about the spacing; hair of a second shade taken for skin;
+   a ribbon painted over with skin. All are fixed, with refusals kept for hashes that differ.
+3. One of these fixes brought back a thick outer brow on the first character. It was seen in the side-by-side picture and
+   replaced: only what is higher than any brow counts as hair by darkness alone.
+4. Two of the three also got moving eyes. The third is refused: its mesh is too coarse around the eyes.
+Proof: `test_face_paint.py` (18; the clip test fails when the clip rule is switched off). Repaint of all four characters
+rendered in Godot from the front and the side and looked at. `COMBINED CHECK PASS` for the three with eyes; lids at least
+0.16 mm off the ball in every pose.

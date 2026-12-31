@@ -126,7 +126,8 @@ def iou(a, b):
     return float(np.count_nonzero(a & b) / max(1, np.count_nonzero(a | b)))
 
 
-def fit(points, triangles, target, view, original, *, wide=False):
+def fit(points, triangles, target, view, original, *, wide=False, flat=False):
+    """`flat` keeps the camera orthographic."""
     y, x = np.nonzero(target)
     height = y.max()-y.min()+1
     center = np.array([np.median(x)+.5, (y.min()+y.max()+1)*.5])
@@ -148,10 +149,10 @@ def fit(points, triangles, target, view, original, *, wide=False):
         rendered = silhouette(project(points, p), triangles, target.shape)
         return iou(rendered, target), (yaw, fov, scale, dx, dy), p, rendered
 
-    base = best = evaluate(az, 20)
+    base = best = evaluate(az, 0 if flat else 20)
     limit = 12 if wide else 6
     angles = tuple(az+i for i in range(-limit,limit+1,3) if i)
-    for index, choices in [(1, (0, 10, 30, 40)), (0, angles),
+    for index, choices in [(1, () if flat else (0, 10, 30, 40)), (0, angles),
                            (2, (.98, .99, 1.01, 1.02)), (3, (-4, -2, -1, 1, 2, 4)), (4, (-3, -1, 1, 3))]:
         for choice in choices:
             args = list(best[1])
