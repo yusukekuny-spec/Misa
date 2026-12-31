@@ -47,6 +47,22 @@ if [ "$1" = "--hairstyle" ]; then
     shift
     exec "$PY" "$DIR/tools/hairstyle.py" "$@"
 fi
+if [ "$1" = "--lod" ]; then
+    shift
+    exec "$PY" "$DIR/tools/lod.py" "$@"
+fi
+if [ "$1" = "--identity" ]; then
+    shift
+    exec "$PY" "$DIR/tools/identity.py" "$@"
+fi
+if [ "$1" = "--motion" ]; then
+    shift
+    exec "$PY" "$DIR/tools/motion.py" "$@"
+fi
+if [ "$1" = "--fresh-import" ]; then
+    shift
+    exec "$PY" "$DIR/tools/fresh_import.py" "$@"
+fi
 if [ "$1" = "--refine" ]; then
     shift
     exec "$PY" "$DIR/tools/refine.py" "$@"

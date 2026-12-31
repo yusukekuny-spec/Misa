@@ -136,3 +136,31 @@ Needs a combined model with the hair split off. The longest piece of hair that l
 `scalp` closes the head under the hair. It continues the visible head smoothly, stays under the hair, and is one plain colour near the hair's. It is a guess, because no picture shows the scalp.
 
 `swap` takes the hair of another combined character of the same person. It lays one face on the other, moves the hair along, copies its own texture, and draws the scalp in where the new hair lies closer. The rest of the character is compared corner by corner and must be unchanged. Dark clothes that a colour selection took for hair stay behind. It refuses heads that differ by more than 6 mm after fitting, and skeletons that lack a bone the hair hangs on. Going back means using the file you started from. Run `--hair-sway` after the swap, not before.
+
+## Lighter copies for the distance
+
+```bash
+./misa.sh --lod /private/combined_001/combined-preview.glb /private/lod_001
+```
+
+Adds two lighter levels beside each mesh, on the same skeleton and in the same file. Points are left out, never moved, so weights, blend shapes and pictures stay exact. Eyes and mouth, texture seams and the cut between hair and head are protected. `from_metres` in the report is the distance from which 99 % of the surface is less than a pixel off (half a pixel at eyes and mouth), for 1080 lines and a camera of 50 degrees. It is a proposal: decide with your own game camera.
+
+Copy `tools/lod.gd` into the project and put it on a node above the character; it sets Godot's visibility ranges. Without it all levels show at once. `tools/check_lod.gd` renders full and light side by side at each switching distance.
+
+## The same person in every build
+
+```bash
+./misa.sh --identity record NAME /private/combined_001/combined-preview.glb /private/name.json
+./misa.sh --identity check /private/name.json /private/swap_001/swap-preview.glb
+./misa.sh --identity snapshot /private/name.json /private/swap_001/swap-preview.glb /private/builds
+```
+
+The record holds signatures of the neutral face, the resting skeleton, the eyes and the height. Hair, clothes and colours may change; a changed face or skeleton is named together with the work that is out of date. `snapshot` keeps a build byte for byte under its hash and `restore` gives it back. The record contains measurements of a character, so keep it private.
+
+## Shared clips
+
+`./misa.sh --motion check CHARACTER.glb` compares a skeleton with the table of roles in `tools/motion.py`. `./misa.sh --motion share SOURCE.glb TARGET.glb NEW_DIRECTORY` plays the clips of one character on another, as `shared-...` beside the target's own. Turns are relative to rest, so bones may be rolled differently; arms and legs point as the source's do. It does not know about ground contact on slopes or objects held in both hands.
+
+## Import into an empty project
+
+`./misa.sh --fresh-import CHARACTER.glb NEW_DIRECTORY --godot /path/to/godot` imports the file into a new Godot project without any cache and compares meshes, pictures, bones, clips and blend shapes with what the file holds.

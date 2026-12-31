@@ -440,3 +440,16 @@ refusals. Renders from five sides, hair shown and hidden, looked at.
 4. The first commit of this round went out with one failing test: the check that guarded the push read the output wrongly. The test was
    right. The scalp lay 2 cm too deep on the made-up head; it now follows close hair, and the skeleton of two bones is handled.
 Limit: the scalp is a guess and lumpy where hair is close. It is for hiding holes, not for showing a bald head.
+
+## Round 32 (2026-12-31, 0.2.0-alpha.7, milestone 10: levels, identity, shared clips, fresh import)
+1. `tools/lod.py`: a private character of 64,000 triangles gets levels of 7,600 and 4,200, proposed from 4.9 m and 14.1 m. First version
+   let small pieces vanish; now no piece may. Its largest error looked like 84 mm and was a triangle without area, now left out.
+2. `tools/identity.py`: hair, scalp, swing bones and levels keep the same person; another generated outfit of the same person is
+   reported as another face and skeleton, which is true: each was generated on its own.
+3. `tools/motion.py`: clips of one private character on another; hands and feet within 0.2 % of limb length, ankles within 2 mm.
+   A test found that resampling cut the peak of a swing; the source's own key times are now kept.
+4. `tools/fresh_import.py`: a new Godot 4.8 project imports the full file with nothing lost. Its first complaint, larger lids, was
+   Godot's box that includes the blend shapes.
+Proof: `test_lod.py` (6), `test_identity.py` (4), `test_motion.py` (3), `test_fresh_import.py` (2, one with real Godot). `LOD CHECK PASS` in a
+displayed Godot 4.8 (software Vulkan); full and light looked at side by side.
+Limit: speed was not measured, because there is no graphics card here.
