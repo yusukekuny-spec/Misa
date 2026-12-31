@@ -43,3 +43,7 @@ godot --path . --resolution 1600x1200 --script "$MISA_ROOT/tools/capture_charact
 The plan uses static visible mesh bounds. Check framing, orientation and actual scale before comparing. Profile names indicate camera offsets. The gameplay proxy is illustrative. Clay overrides transparency. Unlit preserves standard material textures. Keep the lit originals and compare against the game importer and matched Blender views separately. Only a completed capture.json with verified images is native evidence.
 
 Local regression run passed 312 tests in 30 available modules. python tests/capture_plan.py separately checked eight planned cameras, source digest, refusal to overwrite and rejection of headless capture on a synthetic GLB. The displayed capture path and real materials remain untested. No artistic approvals.
+
+## Offline refinement · motion
+
+See [refinement instructions](docs/refinement.md). One private rig, independent Blender 4.3.2 re-import at 30 fps. Six exported vertex records changed. Peak run stretch 2.2369 → 1.9776, walk 1.7474 → 1.6113 and idle 1.3189 unchanged. Godot 4.8 imported all three loops without missing tracks. This is a technical candidate only. The arm cut and visual quality still need review.

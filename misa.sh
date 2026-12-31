@@ -23,6 +23,10 @@ if ! "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2>/
     pause
     exit 1
 fi
+if [ "$1" = "--refine" ]; then
+    shift
+    exec "$PY" "$DIR/tools/refine.py" "$@"
+fi
 # misa.py cut short (power loss during an update or a copy): put back a complete copy before starting
 complete() { [ -s "$1" ] && tail -c 4000 "$1" 2>/dev/null | grep -q '__name__ == "__main__"' \
     && "$PY" -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$1" 2>/dev/null; }
