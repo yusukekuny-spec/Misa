@@ -1,5 +1,9 @@
 # Misa 0.2 engineering status
 
+## 0.2.0-alpha.12 (2027-01-01)
+
+Setup can work with files the owner downloads by hand, and names its sources.
+
 ## 0.2.0-alpha.11 (2027-01-01)
 
 Setup shows its downloads, continues interrupted ones correctly and counts every model. The engine and the 3D steps are those of alpha 10.

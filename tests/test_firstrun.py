@@ -67,9 +67,10 @@ class FirstRunTest(unittest.TestCase):
         # Engine, TRELLIS, three optional variants, picture model, two tools, GPU, confirm.
         with patch.object(A.shutil, "disk_usage") as disk:
             disk.return_value.free = 100 * 2**30
-            r, s, asked, out = self.run_first(["y","y","n","n","n","n","y","y","y","y"])
+            r, s, asked, out = self.run_first(["y","y","n","n","n","n","y","y","y","1"])
         self.assertEqual(len(asked), 10, asked)
-        self.assertIn("Confirm this queue", asked[-1])
+        self.assertIn("How do you want to get these", asked[-1])
+        self.assertIn("huggingface.co (models), github.com/Comfy-Org (ComfyUI)", out)
         self.assertIn("TRELLIS.2", asked[1])
         self.assertIsNone(r)
         self.assertTrue(A.RT.setup_finished)
@@ -95,7 +96,7 @@ class FirstRunTest(unittest.TestCase):
 
     def test_failed_install_asks_again_next_start(self):
         A.install_engine = lambda settings, hw: False             # e.g. the internet went away
-        r, s, asked, out = self.run_first(["y"] + ["n"] * 8 + ["y"])
+        r, s, asked, out = self.run_first(["y"] + ["n"] * 8 + ["1"])
         self.assertIsNone(r)
         self.assertNotEqual(s.get("wizard_fp"), "abc")
         A.install_engine = lambda settings, hw: True

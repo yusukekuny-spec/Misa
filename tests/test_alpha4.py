@@ -36,7 +36,7 @@ class Alpha4(unittest.TestCase):
     def test_no_download_before_confirmation(self):
         a = self.a
         with patch.object(a,"yes",side_effect=lambda prompt,*_: prompt.startswith("Install ComfyUI")), \
-             patch.object(a,"effective_backend",return_value="cpu"), patch.object(a,"setup_execute") as execute:
+             patch.object(a,"effective_backend",return_value="cpu"), patch.object(a,"choose",return_value=None), patch.object(a,"setup_execute") as execute:
             a.setup_wizard(self.settings,dict(fingerprint="test"))
             execute.assert_not_called()
 
@@ -92,6 +92,66 @@ class Alpha4(unittest.TestCase):
         plan = dict(host="test",version="0.2.0-alpha.10",tasks=["qwen_edit","blender"],results={"qwen_edit":"failed"},**over)
         self.a.save_json(self.a.setup_queue_path(),plan)
         return plan
+
+    def test_downloads_by_hand(self):
+        """The list, then a right, a cut, a damaged and a missing file; an archive goes to the installer."""
+        import contextlib, hashlib, io, os
+        a = self.a
+        sha = lambda b: hashlib.sha256(b).hexdigest()
+        data = {n:os.urandom(5000) for n in ("one.safetensors","two.safetensors","three.safetensors","four.safetensors","blender-9.9.9-linux-x64.tar.xz")}
+        files = [dict(task="qwen_edit",name=n,url="https://huggingface.co/x/"+n,page="https://huggingface.co/<y>",size=5000,digest=sha(b),folder="models/vae") for n,b in data.items()]
+        files[-1].update(task="blender",folder="bin/blender",version="9.9.9",url="https://download.blender.org/"+files[-1]["name"],size=0)
+        page = a.setup_page(files,["git clone a > b"])
+        with open(page,encoding="utf-8") as f:
+            text = f.read()
+        for part in (files[0]["url"],files[0]["digest"],a.PATHS.downloads,"git clone a &gt; b","https://huggingface.co/&lt;y&gt;"):
+            self.assertIn(part,text)
+        self.assertNotIn("<script",text)
+        put = lambda n,b: open(os.path.join(a.PATHS.downloads,n),"wb").write(b)
+        put("one (1).safetensors",data["one.safetensors"])            # a browser's second try
+        put("two.safetensors",data["two.safetensors"][:100])
+        put("three.safetensors",b"x"*5000)
+        put(files[-1]["name"],data[files[-1]["name"]])
+        plan = dict(host="test",version=a.MISA_VERSION,tasks=["qwen_edit","blender"],results={},files=files)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            missing,tools = a.collect_downloads(plan)
+        self.assertEqual(missing,["two.safetensors","three.safetensors","four.safetensors"])
+        self.assertEqual(tools["blender"][0],"9.9.9")
+        self.assertIn("not finished",out.getvalue())
+        self.assertIn("does not match",out.getvalue())
+        self.assertEqual(os.listdir(os.path.join(a.PATHS.models,"vae")),["one.safetensors"])
+        self.assertTrue(os.path.isfile(os.path.join(a.PATHS.downloads,"three.safetensors")))
+        # Install what is there: the model waits, Blender comes from the archive, nothing is fetched.
+        with patch.object(a,"choose",return_value=1), patch.object(a,"tool_exe",return_value=None), \
+             patch.object(a,"install_tool",return_value="x") as tool, patch.object(a,"download_model_file") as fetch:
+            a.setup_by_hand(self.settings,dict(fingerprint="test"),plan)
+            fetch.assert_not_called()
+            self.assertEqual(tool.call_args.kwargs["local"][0],"9.9.9")
+        self.assertEqual(plan["results"],dict(qwen_edit="waiting",blender="done"))
+        four = plan["files"][3]
+        four.update(digest=None,size=0,lookup=["r","p","main"])                       # the site was busy when the list was made
+        for n in ("two","three","four"):
+            put(n+".safetensors",data[n+".safetensors"])
+        with patch.object(a,"hf_file_info",side_effect=OSError("429")), contextlib.redirect_stdout(out):
+            self.assertEqual(a.collect_downloads(dict(plan,files=[four]))[0],["four.safetensors"])
+        self.assertIn("cannot be looked up now",out.getvalue())
+        a.save_json(a.setup_queue_path(),plan)
+        with patch.object(a,"yes",return_value=True), patch.object(a,"switch_model"), patch.object(a,"hf_file_info",return_value=(5000,sha(data["four.safetensors"]))), patch.object(a,"http_open",side_effect=AssertionError("network")), \
+             patch.object(a,"download_model_file") as fetch:
+            a.setup_wizard(self.settings,dict(fingerprint="test"))
+        self.assertEqual(a.load_json(a.setup_queue_path(),{})["results"],dict(qwen_edit="done",blender="done"))
+
+    def test_choosing_by_hand_downloads_nothing(self):
+        a = self.a
+        with patch.object(a,"yes",side_effect=lambda q,*_: "TRELLIS.2 3D set" in q), patch.object(a,"effective_backend",return_value="cpu"), \
+             patch.object(a,"choose",return_value=1), patch.object(a,"open_file"), patch.object(a,"download") as fetch, patch.object(a,"setup_execute") as execute:
+            a.setup_wizard(self.settings,dict(fingerprint="test"))
+            fetch.assert_not_called()
+            execute.assert_not_called()
+        plan = a.load_json(a.setup_queue_path(),{})
+        self.assertEqual(len(plan["files"]),5)
+        self.assertTrue(all(f["digest"] and f["size"] for f in plan["files"]))
 
     def test_no_to_everything_keeps_the_unfinished_queue(self):
         a = self.a

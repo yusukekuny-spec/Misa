@@ -7,6 +7,7 @@
 /models/
 /outputs/
 /inputs/
+/downloads/
 /versions/
 /workflows/*.json
 *.corrupt-*

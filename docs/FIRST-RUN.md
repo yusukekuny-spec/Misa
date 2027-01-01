@@ -126,6 +126,12 @@ PC, Misa offers to tune again.
 
 # Changelog
 
+## New in 0.2.0-alpha.12
+- Setup names every place it downloads from, and lets you choose: Misa downloads everything, or you do it yourself.
+- Yourself: Misa writes `downloads/DOWNLOADS.html` with a link, size and checksum for each model, Blender and Godot. Put the files into `downloads/`
+  and start Misa again. It checks each file, puts it in its place, and says what is missing, unfinished or damaged.
+- ComfyUI and PyTorch are not single files. Let Misa get them, or run the commands shown on that page yourself; Misa finds the result.
+
 ## New in 0.2.0-alpha.11
 - Setup shows every file it downloads, with its size, progress and the time left. Before, it looked stuck during big models.
 - Fixed: an interrupted model that setup continued was thrown away at the end and had to be downloaded again. Now it is kept.

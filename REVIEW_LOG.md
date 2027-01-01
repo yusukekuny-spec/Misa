@@ -628,3 +628,14 @@ The owner's first setup stood at "Setup: qwen_edit" with nothing moving.
    up, or marked "about" without a network.
 4. **The queue.** No to every question saved an empty plan over the unfinished one. It now stays, and an update no longer drops it.
 Proof: five new tests in `tests/test_alpha4.py`; full suite. Not run: the real 29 GB download, real ComfyUI (no request or job changed).
+
+## Round 51 (2027-01-01, 0.2.0-alpha.12, downloads by hand)
+The owner: people should be able to download everything themselves, because the setup does not look trustworthy.
+1. Before anything starts, setup names the sites it uses, and asks: Misa downloads everything, or the owner does.
+2. By hand: `downloads/DOWNLOADS.html` lists link, size, source and checksum; no scripts, nothing loaded from elsewhere. Files go into `downloads/`. Misa checks each
+   against its checksum and moves it into place. Unfinished, damaged and missing files are named and never used; parts that are complete can be installed first.
+3. ComfyUI and PyTorch are a program and many packages, so the page shows the commands instead. Setup asks before it fetches these itself.
+4. Found while trying it: one busy reply (429) from Hugging Face stopped the whole list. The link is now listed anyway and the checksum looked up later.
+Proof: two new tests (right, cut, damaged, missing file, busy site, no network needed once the files are there); the real list made; the printed commands run on a processor and
+accepted by Misa; the real Godot zip downloaded by hand, checked and installed.
+Limits: the ROCm command was not run (no AMD card here). By hand it fetches the libraries of every AMD generation, several GB more than Misa's own way.

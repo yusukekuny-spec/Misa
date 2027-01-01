@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.2.0-alpha.11"
+MISA_VERSION = "0.2.0-alpha.12"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -87,6 +87,7 @@ class Paths:
         "models": lambda p: os.path.join(p.root, "models"),          # ComfyUI layout: checkpoints/, loras/, vae/ ...
         "outputs": lambda p: os.path.join(p.root, "outputs"),
         "inputs": lambda p: os.path.join(p.root, "inputs"),
+        "downloads": lambda p: os.path.join(p.root, "downloads"),    # files the owner fetched by hand for setup
         "workflows": lambda p: os.path.join(p.root, "workflows"),    # your own API-format workflows
         "conf": lambda p: os.path.join(p.root, "config"),
         "data": lambda p: os.path.join(p.root, "data"),
@@ -5412,11 +5413,14 @@ def tool_version(settings, tool):
     return (load_state().get(tool) or {}).get("version")
 
 
-def install_tool(settings, tool, quiet=False):
-    """Download the newest Blender/Godot into bin/<tool>/<version>/, verify its published checksum, prove that it
+def install_tool(settings, tool, quiet=False, local=None):
+    """local=(version, archive, digest) installs an archive the owner downloaded. Otherwise: download the newest Blender/Godot into bin/<tool>/<version>/, verify its published checksum, prove that it
     starts, then switch to it (the previous copy is kept for rollback). Returns the program path or None."""
     try:
-        ver, url, sums = latest_blender() if tool == "blender" else latest_godot()
+        if local:
+            ver, url, sums = local[0], local[1], None
+        else:
+            ver, url, sums = latest_blender() if tool == "blender" else latest_godot()
     except (RuntimeError, *NET_ERRORS) as e:
         err(f"Cannot look up {TOOL_LABEL[tool]}: {e}")
         return None
@@ -5431,10 +5435,15 @@ def install_tool(settings, tool, quiet=False):
     fname = url.rsplit("/", 1)[-1]
     archive = os.path.join(base, fname)
     try:
-        digest = published_sum(sums, fname)
-        stage("install_tool", f"Downloading {TOOL_LABEL[tool]} {ver}")
-        info(f"Downloading {TOOL_LABEL[tool]} {ver} ({fname}) ...")
-        download(url, archive, ("sha512:" if len(digest) == 128 else "sha256:") + digest, quiet=quiet)
+        if local:
+            archive = local[1]
+            if file_digest(archive, local[2]) != local[2]:
+                raise RuntimeError("the archive does not match its published checksum")
+        else:
+            digest = published_sum(sums, fname)
+            stage("install_tool", f"Downloading {TOOL_LABEL[tool]} {ver}")
+            info(f"Downloading {TOOL_LABEL[tool]} {ver} ({fname}) ...")
+            download(url, archive, ("sha512:" if len(digest) == 128 else "sha256:") + digest, quiet=quiet)
         tmp = os.path.join(base, f".extract-{ver}")
         shutil.rmtree(tmp, ignore_errors=True)
         stage("install_tool", f"Unpacking {TOOL_LABEL[tool]} {ver}")
@@ -5463,7 +5472,7 @@ def install_tool(settings, tool, quiet=False):
             print("    Run it again: the download continues where it stopped.")
         return None
     finally:
-        if os.path.isfile(archive) and not os.path.isfile(archive + ".part"):
+        if not local and os.path.isfile(archive) and not os.path.isfile(archive + ".part"):
             with contextlib.suppress(OSError):
                 os.remove(archive)
     st_all = load_state()
@@ -5476,6 +5485,9 @@ def install_tool(settings, tool, quiet=False):
     for d in os.listdir(base):                         # only the current and the previous copy stay
         if d not in keep and not d.startswith(".") and os.path.isdir(os.path.join(base, d)):
             shutil.rmtree(os.path.join(base, d), ignore_errors=True)
+    if local:                                          # unpacked and proven: the archive is not needed any more
+        with contextlib.suppress(OSError):
+            os.remove(archive)
     ok(f"{TOOL_LABEL[tool]} {ver} is installed in {rel_to_root(dest)}.")
     return exe
 
@@ -13019,8 +13031,146 @@ def setup_queue_path():
     return os.path.join(PATHS.conf, "setup-queue.json")
 
 
-def setup_execute(settings, hw, plan):
-    """Only run confirmed actions. Checkpoint each result before moving on."""
+def file_digest(path, like):
+    """Checksum of a file, of the same kind as `like` (SHA256, or SHA512 when that is 128 characters long)."""
+    h = hashlib.new("sha512" if len(like) == 128 else "sha256")
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def setup_files(settings, tasks):
+    """Every file the chosen parts need, for somebody who fetches them by hand: a list of {task, name, url, page, size,
+    digest, folder}. digest is None when it cannot be looked up now; collect_downloads tries again."""
+    picks, out = {s["id"]: s for s in STARTER}, {}
+    for key in tasks:
+        for repo, path, folder in picks.get(key, {}).get("files", []):
+            name = os.path.basename(path)
+            if name in out or os.path.isfile(os.path.join(PATHS.models, folder, name)):
+                continue
+            rev, sha, size = HF_PINNED.get((repo, path)) or (None, None, 0)
+            if not rev:
+                try:
+                    rev = hf_revision(repo)
+                    size, sha = hf_file_info(repo, path, rev)
+                except (RuntimeError, *NET_ERRORS) as e:       # busy or offline: the checksum is looked up when the file is there
+                    dbg(f"checksum of {path}", e)
+                    rev, size, sha = "main", 0, None
+            out[name] = dict(task=key, name=name, lookup=[repo, path, rev], url=f"https://huggingface.co/{repo}/resolve/{rev}/{urllib.parse.quote(path)}?download=true",
+                             page=f"https://huggingface.co/{repo}/blob/{rev}/{urllib.parse.quote(path)}", size=size, digest=sha,
+                             folder="models/" + folder)
+        if key in ("blender", "godot"):
+            ver, url, sums = latest_blender() if key == "blender" else latest_godot()
+            name = url.rsplit("/", 1)[-1]
+            out[name] = dict(task=key, name=name, url=url, page=sums, size=0, digest=published_sum(sums, name),
+                             folder="bin/" + key, version=ver)
+    return list(out.values())
+
+
+def engine_commands(settings, hw):
+    """The commands that put ComfyUI and PyTorch where Misa looks for them. Setup then finds them and adds what is missing."""
+    backend = effective_backend(settings, hw)
+    chosen, req, _ = torch_choice(backend, pick_gpu(hw), driver_info(hw))
+    idx = (chosen or torch_indexes(backend, settings.get("torch_channel")))[0]
+    where = f" {'--extra-index-url' if backend == 'cuda' else '--index-url'} {idx}" if idx else ""
+    return [f"cd {shlex.quote(PATHS.root)}",
+            f"git clone --depth 1 --branch {latest_comfy_tag()} {COMFY_GIT} bin/ComfyUI",
+            f"{shlex.quote(system_python() or 'python3')} -m venv bin/venv",
+            f"bin/venv/bin/python -m pip install {shlex.quote(req)} torchvision torchaudio{where}",
+            "bin/venv/bin/python -m pip install -r bin/ComfyUI/requirements.txt"]
+
+
+def setup_page(files, commands):
+    """downloads/DOWNLOADS.html: what to fetch, from where, how to check it. Plain HTML without scripts or outside parts."""
+    from html import escape as e
+    rows = "".join(
+        f"<tr><td><a href=\"{e(f['url'])}\">{e(f['name'])}</a></td><td>{f['size'] / 1e9:.2f} GB</td>" .replace("0.00 GB", "see site")
+        + f"<td>{e(f['url'].split('/')[2])}<br><a href=\"{e(f['page'])}\">{'checksum list' if f['task'] in ('blender', 'godot') else 'page of the file'}</a></td>"
+        f"<td><code>{e(f['digest'] or 'looked up by Misa when you continue')}</code></td></tr>\n" for f in files)
+    text = ("<!DOCTYPE html><html lang=\"en\"><meta charset=\"utf-8\"><title>Misa: files to download</title><style>"
+            "body{font:16px/1.5 sans-serif;max-width:70em;margin:2em auto;padding:0 1em}td,th{border:1px solid #999;padding:.4em;text-align:left;"
+            "vertical-align:top}table{border-collapse:collapse}code{font-size:12px;word-break:break-all}pre{background:#8882;padding:1em;overflow:auto}</style>"
+            "<h1>Files to download for Misa</h1><ol><li>Download the files below with your browser or any download program. Do not rename or unpack them.</li>"
+            f"<li>Put them all into this folder: <code>{e(PATHS.downloads)}</code></li>"
+            "<li>Start Misa again (or choose menu 12). It compares every file with the checksum below, puts it in its place and goes on.</li></ol>"
+            "<p>Nothing has to be complete at once: Misa says what is still missing.</p>"
+            f"<table><tr><th>File</th><th>Size</th><th>From</th><th>SHA256 (Godot: SHA512)</th></tr>\n{rows}</table>")
+    if commands:
+        text += ("<h2>ComfyUI and PyTorch</h2><p>These are not single files but a program and about a hundred Python packages. Misa can fetch them "
+                 "from github.com, download.pytorch.org and pypi.org when you continue, into its own folder only. Or run these commands yourself "
+                 "first; Misa finds the result" + (" (on AMD they fetch the libraries of every card generation, several GB more than Misa does)" if "/rocm" in " ".join(commands) else "") + ":</p><pre>" + e("\n".join(commands)) + "</pre>")
+    path = os.path.join(PATHS.downloads, "DOWNLOADS.html")
+    os.makedirs(PATHS.downloads, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text + "</html>\n")
+    return path
+
+
+def collect_downloads(plan):
+    """Check the files in downloads/ against the list and put the models in their place. Returns (names still missing,
+    {tool: (version, archive, digest)}). A wrong or unfinished file is left alone and named."""
+    missing, tools = [], {}
+    have = {}
+    for name in sorted(os.listdir(PATHS.downloads)) if os.path.isdir(PATHS.downloads) else []:
+        have.setdefault(re.sub(r" ?\(\d+\)(?=\.)", "", name), []).append(os.path.join(PATHS.downloads, name))    # "file (1).zip"
+    for f in plan.get("files") or []:
+        name, tool = os.path.basename(f["name"]), f["task"] in ("blender", "godot")
+        if plan["results"].get(f["task"]) == "done":
+            continue
+        dest = os.path.join(PATHS.root, *f["folder"].split("/"), name)
+        if not tool and os.path.isfile(dest):
+            continue
+        for path in have.get(name, []):
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            if not f["digest"]:
+                with contextlib.suppress(RuntimeError, *NET_ERRORS):
+                    f["size"], f["digest"] = hf_file_info(*f["lookup"])
+            if not f["digest"]:
+                warn(f"{os.path.basename(path)}: its checksum cannot be looked up now. Try again later. It was not used.")
+                continue
+            size = os.path.getsize(path)
+            if f["size"] and size != f["size"]:
+                warn(f"{os.path.basename(path)}: {human_mb(size / 2**20)} of {human_mb(f['size'] / 2**20)}. The download is not finished.")
+                continue
+            info(f"Checking {os.path.basename(path)} ...")
+            if file_digest(path, f["digest"]) != f["digest"]:
+                warn(f"{os.path.basename(path)} does not match its checksum. Download it again. It was not used.")
+                continue
+            if tool:
+                tools[f["task"]] = (f["version"], path, f["digest"])
+            else:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                os.replace(path, dest)
+            ok(f"{name} is right.")
+            break
+        else:
+            missing.append(name)
+    return missing, tools
+
+
+def setup_by_hand(settings, hw, plan):
+    """Go on with files the owner downloaded: check them, then install what is there."""
+    missing, tools = collect_downloads(plan)
+    waiting = set()
+    if missing:
+        info("Still missing: " + ", ".join(missing))
+        info("The list with the links: " + os.path.join(PATHS.downloads, "DOWNLOADS.html"))
+        i = choose("What now", ["Stop here; I get the missing files and come back", "Install what is there now", "Misa downloads the missing files"], default="")
+        if i in (None, 0):
+            return
+        if i == 1:
+            waiting = {f["task"] for f in plan["files"] if f["name"] in missing}
+    if "engine" in plan["tasks"] and plan["results"].get("engine") != "done" and not engine_installed():
+        if not yes("ComfyUI and PyTorch: may Misa get what is missing from github.com, download.pytorch.org and pypi.org?", True):
+            waiting |= {"engine", "check"}
+    setup_execute(settings, hw, plan, waiting=waiting, tools=tools)
+
+
+def setup_execute(settings, hw, plan, waiting=(), tools=None):
+    """Only run confirmed actions. Checkpoint each result before moving on. waiting: parts whose files the owner still
+    has to fetch. tools: Blender and Godot archives the owner fetched."""
     picks = {s["id"]:s for s in STARTER}
     def task(key):
         if key == "engine":
@@ -13028,7 +13178,8 @@ def setup_execute(settings, hw, plan):
         if key == "repair":
             return repair_engine(settings,hw)
         if key in ("blender","godot"):
-            return bool(tool_exe(settings,key) or install_tool(settings,key))
+            local = (tools or {}).get(key)
+            return bool(tool_exe(settings,key) or (install_tool(settings,key,local=local) if local else install_tool(settings,key)))
         if key == "check":
             return engine_installed() and act_gpu_check(settings,hw,confirmed=True,wait=False)
         item = picks[key]
@@ -13050,6 +13201,9 @@ def setup_execute(settings, hw, plan):
     try:
         for step,key in enumerate(plan["tasks"],1):
             if plan["results"].get(key)=="done":
+                continue
+            if key in waiting:
+                plan["results"][key] = "waiting"
                 continue
             name = {"engine":"ComfyUI and PyTorch","repair":"repair of ComfyUI's Python","check":"GPU check"}.get(key) or TOOL_LABEL.get(key) or \
                 picks[key]["label"].split(" (")[0].split(": ")[0]
@@ -13087,7 +13241,12 @@ def setup_wizard(settings, hw):
                 {entry["id"] for entry in STARTER}) for k in old["tasks"])
             and any(old["results"].get(k)!="done" for k in old["tasks"])):
         pending = [k for k in old["tasks"] if old["results"].get(k)!="done"]
-        if yes("Resume unfinished setup ("+", ".join(pending)+")?",True):
+        if old.get("files"):
+            if yes("Check the files in "+rel_to_root(PATHS.downloads)+"/ and go on with setup?",True):
+                return setup_by_hand(settings,hw,old)
+            if not yes("Choose everything again from the start?",False):
+                return
+        elif yes("Resume unfinished setup ("+", ".join(pending)+")?",True):
             return setup_execute(settings,hw,old)
     tasks = []
     backend = effective_backend(settings,hw)
@@ -13133,7 +13292,12 @@ def setup_wizard(settings, hw):
          "ComfyUI, PyTorch, Blender and Godot need several GB more.")
     if total>20e9:
         info("This can take hours. Setup shows each file with its progress and the time left.")
-    info("Downloads use upstream providers including Hugging Face. Restricted files and missing checksums are deferred.")
+    places = [("engine","github.com/Comfy-Org (ComfyUI), download.pytorch.org (PyTorch), pypi.org (Python packages)"),("blender","download.blender.org"),
+              ("godot","github.com/godotengine")]
+    places = (["huggingface.co (models)"] if sizes else [])+[text for key,text in places if key in tasks]
+    if places:
+        info("Everything comes from the makers' own pages: "+", ".join(places)+".")
+        info("Every model and program file is compared with its published checksum. All of it stays in the installation folder.")
     if total>free:
         warn("Insufficient disk space for the selected models.")
         return
@@ -13141,9 +13305,23 @@ def setup_wizard(settings, hw):
         settings["wizard_fp"] = fp
         save_settings(settings)
         return
-    if not yes("Confirm this queue and run unattended?",False):
+    how = choose("How do you want to get these",["Misa downloads, checks and installs everything (unattended)",
+                 "I download the files myself; Misa writes a list with links, then checks and installs them"],default="")
+    if how is None:
         return
     plan = dict(host=fp,version=MISA_VERSION,tasks=tasks,results={})
+    if how == 1:
+        try:
+            plan["files"] = setup_files(settings,tasks)
+            page = setup_page(plan["files"],engine_commands(settings,hw) if "engine" in tasks else [])
+        except (RuntimeError,*NET_ERRORS) as e:
+            err(f"Cannot make the list: {e}")
+            return
+        if save_json(setup_queue_path(),plan):
+            ok("The list is ready: "+page)
+            info("Put the files into "+PATHS.downloads+", then start Misa again or choose menu 12. Nothing was downloaded.")
+            open_file(page)
+        return
     if not save_json(setup_queue_path(),plan):
         warn("Cannot save setup plan. No downloads started.")
         return
