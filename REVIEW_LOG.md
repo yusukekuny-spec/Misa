@@ -596,3 +596,10 @@ copies and swinging hair checked again on the rebuilt files. The swing check of 
 while five jobs ran at the same time, and passed 3 of 3 times afterwards. How far this strand swings in the turn differs between runs (16 to 26 mm at
 144 frames a second), so that check is close to its limit for side strands on a busy computer.
 Limit: the earlier comparisons looked at the face outline down to the chin only, which is why this was missed.
+
+## Round 48 (2027-01-01, 0.2.0-alpha.9, the owner on the cheeks)
+The owner asked whether the cheekbones of the private character are too full. Measured on the front outline: the face was about 6 mm wider than drawn at
+mouth level; higher up, hair hides the edge in the picture, so nothing can be measured there. Only the private character changed.
+1. Lower cheeks narrowed, and a soft hollow added under the cheekbone. The hollow is a judgement: no picture shows a three-quarter view.
+Proof: at mouth level the width is now within about 1 mm of the picture (2.4 mm at the chin, as before); smile, blink, open mouth and both sides looked
+at; outfit table 6 of 6, clean import 5 of 5, lighter copies (one outfit) and all three hair chains pass on the rebuilt files.
