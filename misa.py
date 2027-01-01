@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.2.0-alpha.10"
+MISA_VERSION = "0.2.0-alpha.11"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -1695,6 +1695,40 @@ class DownloadCut(RuntimeError):
     """The connection broke; the .part file is kept and the next try continues from where it stopped."""
 
 
+class DownloadBar:
+    """Progress of one download: a line that is rewritten in a terminal; in a log, a line at every tenth part."""
+    def __init__(self, have, total):
+        self.have, self.total, self.start, self.last, self.tenth = have, total, time.monotonic(), 0.0, have * 10 // total if total else 0
+        self.tty = sys.stdout.isatty()
+
+    def text(self, done):
+        secs = time.monotonic() - self.start
+        speed = (done - self.have) / secs if secs > 1 else 0
+        out = human_mb(done / 2**20) + (f" of {human_mb(self.total / 2**20)}" if self.total else "")
+        if speed:
+            out += f", {speed / 2**20:.1f} MiB/s"
+            if self.total and done < self.total:
+                left = (self.total - done) / speed
+                out += f", about {int(left // 60) + 1} min left" if left < 5400 else f", about {left / 3600:.1f} h left"
+        return out
+
+    def show(self, done):
+        now = time.monotonic()
+        if self.tty:
+            if now - self.last < .25 and done != self.total:
+                return
+            self.last = now
+            pct = done * 100 // self.total if self.total else 0
+            print("\r  " + (f"[{'#' * (pct // 4):<25}] {pct:3d}%  " if self.total else "") + self.text(done) + "\033[K", end="", flush=True)
+        elif self.total >= 2**28 and done * 10 // self.total > self.tenth:
+            self.tenth = done * 10 // self.total
+            print(f"  {self.tenth * 10}%  {self.text(done)}", flush=True)
+
+    def end(self):
+        if self.tty and self.last:
+            print()
+
+
 def download(url, dest, digest=None, limit=MAX_DOWNLOAD, ask_unverified=True, quiet=False, progress=None):
     """Download url to dest with a progress bar; verify SHA256 when a 'sha256:<hex>' digest is given.
     A mismatch always aborts; a missing digest asks before keeping the file. A cut download keeps dest.part and
@@ -1729,10 +1763,12 @@ def download(url, dest, digest=None, limit=MAX_DOWNLOAD, ask_unverified=True, qu
                                f"have {human_mb(free / 2**20)}.")
         if resumed and not quiet:
             info(f"Continuing the earlier download from {human_mb(have / 2**20)} ...")
+        if resumed:                         # the checksum covers the whole file, so the part that is there counts too
             with open(part, "rb") as f:
                 for chunk in iter(lambda: f.read(1 << 20), b""):
                     h.update(chunk)
         done = have
+        bar = DownloadBar(have, total) if not quiet else None
         try:
             with open(part, "ab" if resumed else "wb") as f:
                 while True:
@@ -1746,18 +1782,17 @@ def download(url, dest, digest=None, limit=MAX_DOWNLOAD, ask_unverified=True, qu
                     done += len(chunk)
                     if progress is not None:
                         progress[dest] = (done, total)
-                    if total and sys.stdout.isatty() and not quiet:
-                        pct = done * 100 // total
-                        print(f"\r  [{'#' * (pct // 4):<25}] {pct:3d}%  {human_mb(done / 2**20)}", end="", flush=True)
-            if total and sys.stdout.isatty() and not quiet:
-                print()
+                    if bar:
+                        bar.show(done)
+            if bar:
+                bar.end()
             if total and done < total:
                 raise DownloadCut("the download was cut off before the end; run it again to continue.")
             if total and done > total:
                 raise RuntimeError("the server sent more data than it announced; the download was discarded.")
         except (DownloadCut, OSError, http.client.HTTPException, KeyboardInterrupt, SystemExit) as e:
-            if total and sys.stdout.isatty() and not quiet:
-                print()
+            if bar:
+                bar.end()
             if isinstance(e, OSError) and getattr(e, "errno", None) == errno.ENOSPC:
                 with contextlib.suppress(OSError):
                     os.remove(part)     # a full disk breaks everything else too: give the space back at once
@@ -10543,7 +10578,31 @@ def hf_file_info(repo, path, rev="main"):
     raise RuntimeError(f"{path} is not (or no longer) in {repo}")
 
 
-def download_model_file(repo, path, folder, quiet=False, progress=None):
+def starter_size(pick):
+    """(bytes still to download, False when a size is only the rough one from the label). The files with a fixed
+    version have a known size; the others are looked up, and without a network the label's number is used."""
+    total, exact, unknown = 0, True, False
+    for repo, path, folder in pick.get("files", []):
+        if os.path.isfile(os.path.join(PATHS.models, folder, os.path.basename(path))):
+            continue
+        size = HF_PINNED.get((repo, path), (None, None, 0))[2]
+        if not size and not unknown:            # no second wait when the first look-up fails
+            try:
+                size = hf_file_info(repo, path)[0]
+            except (RuntimeError, ValueError, *NET_ERRORS) as e:
+                dbg(f"size of {path}", e)
+                size = 0
+        unknown |= not size
+        total += size
+    if unknown:
+        m = re.search(r"\(([\d.]+) (GB|MB)", pick.get("label", ""))
+        total, exact = max(total, int(float(m.group(1)) * (1e9 if m.group(2) == "GB" else 1e6)) if m else 0), False
+    return total, exact
+
+
+def download_model_file(repo, path, folder, quiet=False, progress=None, unattended=False):
+    """quiet: nothing on the screen. unattended: shown as usual, but nothing is asked. A file without a published
+    checksum is refused in both."""
     name = os.path.basename(path)
     dest = os.path.join(PATHS.models, folder, name)
     if os.path.isfile(dest):
@@ -10556,7 +10615,7 @@ def download_model_file(repo, path, folder, quiet=False, progress=None):
     else:
         rev = hf_revision(repo)
         size, sha = hf_file_info(repo, path, rev)
-    if not sha and quiet:
+    if not sha and (quiet or unattended):
         raise RuntimeError(f"{name} has no published checksum; download it from menu 5 to decide")
     if not quiet:
         info(f"Downloading {name} ({human_mb(size / 2**20)}) from Hugging Face ({repo}) ...")
@@ -12969,7 +13028,7 @@ def setup_execute(settings, hw, plan):
         if key == "repair":
             return repair_engine(settings,hw)
         if key in ("blender","godot"):
-            return bool(tool_exe(settings,key) or install_tool(settings,key,quiet=True))
+            return bool(tool_exe(settings,key) or install_tool(settings,key))
         if key == "check":
             return engine_installed() and act_gpu_check(settings,hw,confirmed=True,wait=False)
         item = picks[key]
@@ -12980,7 +13039,7 @@ def setup_execute(settings, hw, plan):
                 if os.path.getsize(dest)!=pinned[2] or file_sha256(dest)!=pinned[1]:
                     raise RuntimeError("Existing model failed verification: "+os.path.basename(dest))
             else:
-                download_model_file(repo,path,folder,quiet=True)
+                download_model_file(repo,path,folder,unattended=True)
         if key not in STARTER_NOT_A_MODEL:
             switch_model(settings,rel_to_root(dest))
             save_settings(settings)
@@ -12989,10 +13048,12 @@ def setup_execute(settings, hw, plan):
     RT.noninteractive = True
     RT.setup_running = True
     try:
-        for key in plan["tasks"]:
+        for step,key in enumerate(plan["tasks"],1):
             if plan["results"].get(key)=="done":
                 continue
-            info("Setup: "+key)
+            name = {"engine":"ComfyUI and PyTorch","repair":"repair of ComfyUI's Python","check":"GPU check"}.get(key) or TOOL_LABEL.get(key) or \
+                picks[key]["label"].split(" (")[0].split(": ")[0]
+            info(f"Setup {step} of {len(plan['tasks'])}: {name}")
             try:
                 outcome = "done" if task(key) else "failed"
             except (RuntimeError, *NET_ERRORS, subprocess.SubprocessError, ComfyError) as exc:
@@ -13020,7 +13081,7 @@ def setup_wizard(settings, hw):
         return
     fp = hw["fingerprint"]
     old = load_json(setup_queue_path(),{})
-    if (isinstance(old,dict) and old.get("host")==fp and old.get("version")==MISA_VERSION
+    if (isinstance(old,dict) and old.get("host")==fp                    # also after an update of Misa
             and isinstance(old.get("tasks"),list) and isinstance(old.get("results"),dict)
             and all(isinstance(k,str) and k in ({"engine","repair","blender","godot","check"} |
                 {entry["id"] for entry in STARTER}) for k in old["tasks"])
@@ -13060,20 +13121,27 @@ def setup_wizard(settings, hw):
             tasks.append(key)
     if (installed or "engine" in tasks) and yes("Run GPU check after installation?",True):
         tasks.append("check")
-    total = 0
-    for key in tasks:
-        for repo,path,folder in picks.get(key,{}).get("files",[]):
-            if not os.path.isfile(os.path.join(PATHS.models,folder,os.path.basename(path))):
-                total += HF_PINNED.get((repo,path),(None,None,0))[2]
+    if tasks:
+        info("Looking up the download sizes ...")
+    sizes = {key:starter_size(picks[key]) for key in tasks if key in picks}
+    total = sum(size for size,_ in sizes.values())
     free = shutil.disk_usage(PATHS.root).free
     info("Queue: "+(", ".join(tasks) or "no downloads"))
-    info(f"Known model downloads: {total/1e9:.2f} GB. Free: {free/1e9:.2f} GB. "
-         "Additional space needed for engine, tools, optional picture models and extraction.")
+    for key,(size,exact) in sizes.items():
+        info(f"  {picks[key]['label'].split(' (')[0]}: {'' if exact else 'about '}{size/1e9:.1f} GB")
+    info(f"All models together: {'' if all(e for _,e in sizes.values()) else 'about '}{total/1e9:.1f} GB. Free: {free/1e9:.0f} GB. "
+         "ComfyUI, PyTorch, Blender and Godot need several GB more.")
+    if total>20e9:
+        info("This can take hours. Setup shows each file with its progress and the time left.")
     info("Downloads use upstream providers including Hugging Face. Restricted files and missing checksums are deferred.")
     if total>free:
         warn("Insufficient disk space for the selected models.")
         return
-    if tasks and not yes("Confirm this queue and run unattended?",False):
+    if not tasks:                 # an unfinished queue stays for menu 12; the questions do not come back at every start
+        settings["wizard_fp"] = fp
+        save_settings(settings)
+        return
+    if not yes("Confirm this queue and run unattended?",False):
         return
     plan = dict(host=fp,version=MISA_VERSION,tasks=tasks,results={})
     if not save_json(setup_queue_path(),plan):

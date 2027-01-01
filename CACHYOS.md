@@ -1,4 +1,4 @@
-# Misa 0.2.0-alpha.10 for CachyOS
+# Misa 0.2.0-alpha.11 for CachyOS
 
 ## New in Alpha 8
 
@@ -50,15 +50,15 @@ After the helper succeeds, run Misa and use 7 → 4 if still on Alpha 3. The hel
 * For a fresh installation, download the tar.gz and corresponding .sha256 into the same folder. In Fish run
 
 ```fish
-sha256sum -c Misa-0.2.0-alpha.10-CachyOS.tar.gz.sha256
-and tar -xzf Misa-0.2.0-alpha.10-CachyOS.tar.gz
-and cd Misa-0.2.0-alpha.10-CachyOS
+sha256sum -c Misa-0.2.0-alpha.11-CachyOS.tar.gz.sha256
+and tar -xzf Misa-0.2.0-alpha.11-CachyOS.tar.gz
+and cd Misa-0.2.0-alpha.11-CachyOS
 and ./misa.sh
 ```
 
 ## First run and menu 12
 
-Choose engine, reconstruction weights, optional picture model, portable tools and GPU check before confirming. Disk estimates cover known model sizes only. Leave the terminal open until setup exits. Run again for the normal menu. Menu 12 resumes unfinished work. See logs/setup-report.json. Checksum or download failures require review. No weights are bundled.
+Choose engine, reconstruction weights, optional picture model, portable tools and GPU check before confirming. The summary lists the size of every chosen model. Setup shows each file with progress and time left. Leave the terminal open until setup exits. Run again for the normal menu. Menu 12 resumes unfinished work. See logs/setup-report.json. Checksum or download failures require review. No weights are bundled.
 
 ## Character creation in menu 1
 

@@ -26,8 +26,8 @@ class FirstRunTest(unittest.TestCase):
             self.events.append(("install-end", time.time()))
             return True
 
-        def dl(repo, path, folder, quiet=False, progress=None):
-            self.events.append(("download", time.time(), quiet, threading.current_thread() is not threading.main_thread()))
+        def dl(repo, path, folder, quiet=False, progress=None, unattended=False):
+            self.events.append(("download", time.time(), unattended and not quiet, threading.current_thread() is not threading.main_thread()))
             dest = os.path.join(A.PATHS.models, folder, os.path.basename(path))
             t = next((t for f, n, t in L.SET_3D if n == os.path.basename(path)), L.VAE16)
             L.write_st(dest, t)

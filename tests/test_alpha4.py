@@ -18,8 +18,8 @@ class Alpha4(unittest.TestCase):
     def test_resume_only_failed(self):
         a = self.a
         plan = dict(tasks=["blender","godot"], results={})
-        def install(settings,key,quiet):
-            self.assertTrue(quiet and a.RT.noninteractive)
+        def install(settings,key):
+            self.assertTrue(a.RT.noninteractive)
             self.assertFalse(a.yes("no input",True))
             if key=="godot":
                 raise OSError("offline")
@@ -31,7 +31,7 @@ class Alpha4(unittest.TestCase):
         self.assertEqual(saved["results"],dict(blender="done",godot="failed"))
         with patch.object(a,"tool_exe",return_value=None), patch.object(a,"install_tool",return_value=True) as tool:
             a.setup_execute(self.settings,dict(fingerprint="test"),saved)
-            tool.assert_called_once_with(self.settings,"godot",quiet=True)
+            tool.assert_called_once_with(self.settings,"godot")
 
     def test_no_download_before_confirmation(self):
         a = self.a
@@ -87,6 +87,80 @@ class Alpha4(unittest.TestCase):
             self.assertIs(a.RT.overrides,saved)
             review.assert_called_once_with("second",False)
             self.assertFalse(save.call_args.args[1]["attempts"][1]["eligible"])
+
+    def queue(self, **over):
+        plan = dict(host="test",version="0.2.0-alpha.10",tasks=["qwen_edit","blender"],results={"qwen_edit":"failed"},**over)
+        self.a.save_json(self.a.setup_queue_path(),plan)
+        return plan
+
+    def test_no_to_everything_keeps_the_unfinished_queue(self):
+        a = self.a
+        plan = self.queue()
+        with patch.object(a,"yes",return_value=False), patch.object(a,"effective_backend",return_value="cpu"), \
+             patch.object(a,"setup_execute") as execute:
+            a.setup_wizard(self.settings,dict(fingerprint="test"))
+            execute.assert_not_called()
+        self.assertEqual(a.load_json(a.setup_queue_path(),{}),plan)
+        self.assertEqual(self.settings["wizard_fp"],"test")
+        with patch.object(a,"yes",return_value=True), patch.object(a,"setup_execute") as execute:      # menu 12, also after an update
+            a.setup_wizard(self.settings,dict(fingerprint="test"))
+            self.assertEqual(execute.call_args[0][2],plan)
+
+    def test_setup_shows_the_file_and_asks_nothing(self):
+        import contextlib, io
+        a = self.a
+        plan = dict(tasks=["qwen_edit"],results={})
+        out = io.StringIO()
+        with patch.object(a,"hf_revision",return_value="0"*40), patch.object(a,"hf_file_info",return_value=(20<<30,"a"*64)), \
+             patch.object(a,"download") as download, patch.object(a,"switch_model"), contextlib.redirect_stdout(out):
+            a.setup_execute(self.settings,dict(fingerprint="test"),plan)
+        self.assertEqual(plan["results"]["qwen_edit"],"done")
+        self.assertTrue(all(not c.kwargs["quiet"] for c in download.call_args_list))
+        self.assertIn("Setup 1 of 1: Qwen-Image-Edit 2511 fp8",out.getvalue())
+        self.assertIn("Downloading qwen_image_edit_2511_fp8mixed.safetensors (20.0 GiB)",out.getvalue())
+        plan = dict(tasks=["qwen_edit"],results={})
+        with patch.object(a,"hf_revision",return_value="0"*40), patch.object(a,"hf_file_info",return_value=(5,None)), \
+             patch.object(a,"download") as download, patch.object(a,"ask",side_effect=AssertionError("asked")):
+            a.setup_execute(self.settings,dict(fingerprint="test"),plan)
+            download.assert_not_called()
+        self.assertEqual(plan["results"]["qwen_edit"],"failed")
+
+    def test_size_before_confirmation_counts_every_model(self):
+        a = self.a
+        pick = next(x for x in a.STARTER if x["id"]=="qwen_edit")
+        with patch.object(a,"hf_file_info",return_value=(10**10,"x")):
+            self.assertEqual(a.starter_size(pick),(3*10**10,True))
+        with patch.object(a,"hf_file_info",side_effect=OSError("offline")):
+            self.assertEqual(a.starter_size(pick),(29*10**9,False))
+
+    def test_a_resumed_download_is_checked_as_a_whole(self):
+        """A quiet resume left the part on disk out of the checksum and threw the finished file away."""
+        import hashlib, io, os
+        a = self.a
+        data = os.urandom(3<<20)
+        class Reply(io.BytesIO):
+            status, headers = 206, {"Content-Length":str(2<<20),"Content-Range":f"bytes {1<<20}-{(3<<20)-1}/{3<<20}"}
+        for quiet in (True,False):
+            dest = os.path.join(a.PATHS.models,f"big{quiet}")
+            with open(dest+".part","wb") as f:
+                f.write(data[:1<<20])
+            with patch.object(a,"http_open",return_value=Reply(data[1<<20:])):
+                a.download("https://example.org/big",dest,"sha256:"+hashlib.sha256(data).hexdigest(),quiet=quiet)
+            with open(dest,"rb") as f:
+                self.assertEqual(f.read(),data)
+
+    def test_progress_line(self):
+        import contextlib, io
+        a = self.a
+        bar = a.DownloadBar(0,20<<30)
+        bar.start -= 100
+        self.assertEqual(bar.text(5<<30),"5.0 GiB of 20.0 GiB, 51.2 MiB/s, about 6 min left")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            bar.tty = False
+            for g in range(1,21):
+                bar.show(g<<30)
+        self.assertEqual(len(out.getvalue().splitlines()),10)
 
     def test_reject_changed_pinned_download(self):
         from pathlib import Path

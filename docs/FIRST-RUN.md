@@ -126,6 +126,12 @@ PC, Misa offers to tune again.
 
 # Changelog
 
+## New in 0.2.0-alpha.11
+- Setup shows every file it downloads, with its size, progress and the time left. Before, it looked stuck during big models.
+- Fixed: an interrupted model that setup continued was thrown away at the end and had to be downloaded again. Now it is kept.
+- The summary before you confirm counts all chosen models, the picture model too.
+- Answering no to everything in setup no longer forgets an unfinished queue; menu 12 still continues it, also after an update.
+
 ## New in 0.2.0-alpha.10
 - The optional face point finder (`--suggest-landmarks`) now finds small eyes under heavy brows, and no longer takes ears or a shaded nose for eyes or a
   mouth. Run it again for characters where it found nothing.

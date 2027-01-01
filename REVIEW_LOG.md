@@ -617,3 +617,14 @@ direction, number of figures, copies of known pictures, then loading, head crops
 Proof: new tests (three in `tests/test_suggest_landmarks.py`, one case in `tests/test_3d.py`) and points looked at on every picture.
 Limits: the rules were tuned on these same pictures. From the side, the chin point sits at the front of some chins and under others; correct it by hand. A line drawn as a mouth has no real lips, so its two lip points are the edges of the line. No 3D model
 was made: that needs the owner's graphics card. Real ComfyUI was not run again, because no request or job changed.
+
+## Round 50 (2027-01-01, 0.2.0-alpha.11, setup looked frozen)
+The owner's first setup stood at "Setup: qwen_edit" with nothing moving.
+1. **No sign of life.** Setup downloaded with `quiet=True`, which hides name, size and bar. It now shows them, with speed and time left, and still asks nothing: a file
+   without a published checksum fails as before (`unattended`). In a log file there is a line at every tenth part.
+2. **A resumed download was thrown away.** With `quiet`, the part already on disk was left out of the checksum, so a complete and correct file failed the check and was deleted. Shown with a local
+   server before the fix (mismatch, file gone) and after it (verified). It concerned setup, its tools, and the model that downloads beside the engine.
+3. **Sizes.** The summary counted only the files with a fixed version: 31.13 GB with a 29 GB picture model chosen. Every model is now listed; sizes are looked
+   up, or marked "about" without a network.
+4. **The queue.** No to every question saved an empty plan over the unfinished one. It now stays, and an update no longer drops it.
+Proof: five new tests in `tests/test_alpha4.py`; full suite. Not run: the real 29 GB download, real ComfyUI (no request or job changed).

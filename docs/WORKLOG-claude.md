@@ -93,6 +93,8 @@
   hairstyles that swap, a second body, compatibility table, large movements, finer cameras with a proof, face points from the side, shape fitting,
   frame times, a wider PC kit, a list of permitted uses and a rehearsal of training. `misa.py` changed in its version only. Checks: full suite;
   Godot 4.8 (REVIEW_LOG round 46).
+- 2027-01-01: 0.2.0-alpha.11, review round 50. First setup on the owner's PC looked frozen: progress, full sizes, resumed downloads and the unfinished
+  queue repaired in `misa.py`. Checks: full suite.
 - 2027-01-01: 0.2.0-alpha.10, review round 49. The owner sent pictures of seven more characters. Face point finder repaired, message for a zip of zips,
   training dropped by the owner. In `misa.py`: version and that message. Checks: full suite.
 - 2027-01-01: review round 48, no version change. Cheeks of the private character (private files only).
