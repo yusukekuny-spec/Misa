@@ -592,5 +592,7 @@ The owner saw fullness under the chin of the private character from the side. Ri
    taken at the moved points instead of the old ones. Both were seen in pictures and fixed.
 3. `docs/CHANGES-0.2-alpha7-9.md`: every change since Alpha 6 in one document.
 Proof: outlines beside the pictures from the front, left and right; idle, walk, run and open mouth looked at; compatibility table, clean import, lighter
-copies and swinging hair checked again on the rebuilt files.
+copies and swinging hair checked again on the rebuilt files. The swing check of the left side strand failed once ("depends on the frame rate")
+while five jobs ran at the same time, and passed 3 of 3 times afterwards. How far this strand swings in the turn differs between runs (16 to 26 mm at
+144 frames a second), so that check is close to its limit for side strands on a busy computer.
 Limit: the earlier comparisons looked at the face outline down to the chin only, which is why this was missed.

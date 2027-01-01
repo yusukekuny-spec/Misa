@@ -296,6 +296,7 @@ All of them only read their input and refuse an output that already exists. Ever
 - The scalp under generated hair is a guess. It hides holes and is not meant to be seen.
 - Side points were tried on one person. Front points work up to about 20 degrees of turn.
 - Clothes fitted to another body are a start, not a finished garment.
+- The swing check is close to its limit for side strands: it failed once on a busy computer and then passed three times.
 - Hair physics uses capsules for the body, so a strand can touch a shoulder in wild motion.
 - Speed on a real card, use of all pictures by the 3D models, and weight precision need the PC test kit.
 
@@ -1171,13 +1172,14 @@ All test files that are new or changed since Alpha 6. The name says what is test
 | File | State | Added | Removed |
 |---|---|---|---|
 | `CACHYOS.md` | changed | 32 | 12 |
-| `README.md` | changed | 6 | 0 |
-| `REVIEW_LOG.md` | changed | 263 | 0 |
+| `README.md` | changed | 8 | 0 |
+| `REVIEW_LOG.md` | changed | 275 | 0 |
 | `STATUS.md` | changed | 36 | 0 |
+| `docs/CHANGES-0.2-alpha7-9.md` | new | 1926 | 0 |
 | `docs/DEVELOPING.md` | changed | 29 | 0 |
 | `docs/FIRST-RUN.md` | changed | 18 | 0 |
 | `docs/NOTES-claude.md` | changed | 35 | 0 |
-| `docs/WORKLOG-claude.md` | changed | 10 | 0 |
+| `docs/WORKLOG-claude.md` | changed | 12 | 0 |
 | `docs/refinement.md` | changed | 223 | 0 |
 | `docs/training.md` | new | 44 | 0 |
 | `misa.py` | changed | 134 | 3 |
@@ -1290,6 +1292,7 @@ All test files that are new or changed since Alpha 6. The name says what is test
 | 6dbca69 | 2026-12-31 22:35 | Large-pose check, finer camera search with proof, side landmarks, shape fitting judged on an unseen picture, speed measurement |
 | 4f3f3bf | 2026-12-31 22:40 | PC test kit: does the model use every picture, three seeds and both precisions, Godot frame times, driver details |
 | fbc15c4 | 2026-12-31 23:07 | 0.2.0-alpha.9: list of permitted uses, training rehearsal, commands, instructions |
+| 2665b86 | 2027-01-01 00:32 | Every change since Alpha 6 in one document; review round 47 |
 
 ## Appendix F. Command line of every new tool
 
@@ -1922,5 +1925,7 @@ The owner saw fullness under the chin of the private character from the side. Ri
    taken at the moved points instead of the old ones. Both were seen in pictures and fixed.
 3. `docs/CHANGES-0.2-alpha7-9.md`: every change since Alpha 6 in one document.
 Proof: outlines beside the pictures from the front, left and right; idle, walk, run and open mouth looked at; compatibility table, clean import, lighter
-copies and swinging hair checked again on the rebuilt files.
+copies and swinging hair checked again on the rebuilt files. The swing check of the left side strand failed once ("depends on the frame rate")
+while five jobs ran at the same time, and passed 3 of 3 times afterwards. How far this strand swings in the turn differs between runs (16 to 26 mm at
+144 frames a second), so that check is close to its limit for side strands on a busy computer.
 Limit: the earlier comparisons looked at the face outline down to the chin only, which is why this was missed.
