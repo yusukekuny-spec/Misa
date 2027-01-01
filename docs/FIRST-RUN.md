@@ -126,6 +126,11 @@ PC, Misa offers to tune again.
 
 # Changelog
 
+## New in 0.2.0-alpha.10
+- The optional face point finder (`--suggest-landmarks`) now finds small eyes under heavy brows, and no longer takes ears or a shaded nose for eyes or a
+  mouth. Run it again for characters where it found nothing.
+- A zip that holds one zip per character now gives a clear message: unpack it and give Misa one of them.
+
 ## New in 0.2.0-alpha.9
 - New optional tools for characters made of separate pieces: change clothes and hair, fit clothes to another body, and a table of what goes
   together. Also: checks of large movements, a finer camera search, face points from the side, and frame times in Godot.

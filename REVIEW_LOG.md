@@ -603,3 +603,17 @@ mouth level; higher up, hair hides the edge in the picture, so nothing can be me
 1. Lower cheeks narrowed, and a soft hollow added under the cheekbone. The hollow is a judgement: no picture shows a three-quarter view.
 Proof: at mouth level the width is now within about 1 mm of the picture (2.4 mm at the chin, as before); smile, blink, open mouth and both sides looked
 at; outfit table 6 of 6, clean import 5 of 5, lighter copies (one outfit) and all three hair chains pass on the rebuilt files.
+
+## Round 49 (2027-01-01, 0.2.0-alpha.10, pictures of seven more characters)
+The owner sent twelve new picture sets of seven people (four views each, 1024 x 1536). They stay private. Checked: size, height of the figure in every view,
+direction, number of figures, copies of known pictures, then loading, head crops and face points.
+1. **Face points.** The finder looked at one picture size. Right on 5 of the 12 new sets, nothing on 6, and on one it gave the **ears** as pupils. Now it looks at
+   eight sizes and at two heights, and needs white beside the iris that ends again (a backdrop beside an ear does not). Right on all 12 and the 3 older
+   sets: at most 0.043 of the eye distance from marks set by hand.
+2. **Mouth.** A shaded nose counted as a second mouth, and a wide smile was not seen, so the shade under the lip was next in line. Both fixed: mouth points on 13 of the
+   15 sets, before on 6 of 15. The other two say why not.
+3. **Zip of zips.** Misa said the pictures had wrong names. It now says what the zip holds and what to do.
+4. One set contradicts itself: a bag hangs on the right hip from the front and back, but on the left side in the side views. Misa cannot see that; told to the owner.
+Proof: new tests (three in `tests/test_suggest_landmarks.py`, one case in `tests/test_3d.py`) and points looked at on every picture.
+Limits: the rules were tuned on these same pictures. From the side, the chin point sits at the front of some chins and under others; correct it by hand. A line drawn as a mouth has no real lips, so its two lip points are the edges of the line. No 3D model
+was made: that needs the owner's graphics card. Real ComfyUI was not run again, because no request or job changed.

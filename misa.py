@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.2.0-alpha.9"
+MISA_VERSION = "0.2.0-alpha.10"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -4568,6 +4568,14 @@ VIEWS_ZIP_MAX_FILE = 200 * 2**20
 VIEWS_ZIP_MAX_TOTAL = 800 * 2**20
 
 
+def zips_inside(path):
+    """Names of the zips in a zip (a delivery of several characters, each in its own zip), or []."""
+    with contextlib.suppress(OSError, zipfile.BadZipFile), zipfile.ZipFile(path) as z:
+        return sorted(os.path.basename(n) for n in z.namelist()[:VIEWS_ZIP_MAX_ENTRIES]
+                      if n.lower().endswith(".zip") and not os.path.basename(n).startswith("."))
+    return []
+
+
 def unpack_views_zip(path, dest):
     """Unpack the view pictures of a zip into dest, by base name only (nothing outside dest is written). Refuses
     zips that are too big or too many files, links, and two pictures with the same name; sizes are counted while
@@ -4767,6 +4775,12 @@ def _make_3d(settings, hw, picture, name=None, seed=None, quiet=False, source=No
             warn("Only the front view is used, so the sides and the back are guessed: " + (
                 "TRELLIS.2 is the chosen 3D engine and takes one picture." if "pixal3d_mv" in models else
                 "the other views need Pixal3D multi-view (menu 5 -> Download a starter model -> Pixal3D multi-view)."))
+    elif os.path.isfile(original) and zips_inside(original):
+        inside = zips_inside(original)
+        err(f"{os.path.basename(original)} holds {len(inside)} zip file(s), not pictures ({', '.join(inside[:6])}"
+            + (", ..." if len(inside) > 6 else "") + "). Unpack it, then give Misa one of them, for example "
+            f"{inside[0]}.", code="bad_picture")
+        return None
     elif os.path.isdir(original) or original.lower().endswith(".zip"):
         err(f"No views found in {os.path.basename(original)}: name the pictures <name>_front.png, <name>_left.png, "
             "<name>_back.png, <name>_right.png (the front is needed).", code="bad_picture")

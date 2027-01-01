@@ -1,4 +1,4 @@
-# Misa 0.2.0-alpha.9 for CachyOS
+# Misa 0.2.0-alpha.10 for CachyOS
 
 ## New in Alpha 8
 
@@ -50,9 +50,9 @@ After the helper succeeds, run Misa and use 7 → 4 if still on Alpha 3. The hel
 * For a fresh installation, download the tar.gz and corresponding .sha256 into the same folder. In Fish run
 
 ```fish
-sha256sum -c Misa-0.2.0-alpha.9-CachyOS.tar.gz.sha256
-and tar -xzf Misa-0.2.0-alpha.9-CachyOS.tar.gz
-and cd Misa-0.2.0-alpha.9-CachyOS
+sha256sum -c Misa-0.2.0-alpha.10-CachyOS.tar.gz.sha256
+and tar -xzf Misa-0.2.0-alpha.10-CachyOS.tar.gz
+and cd Misa-0.2.0-alpha.10-CachyOS
 and ./misa.sh
 ```
 

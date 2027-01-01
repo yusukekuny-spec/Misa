@@ -244,3 +244,5 @@ Characters made earlier keep the fault until they are checked again (menu 6, or 
   that front half way down too, because a face shape moves in a straight line.
 - Always compare with the pictures from the side as well: the front looked right long before the profile did.
 - The training rehearsal lost to the fixed rule on a finished character. Kept as evidence, not used anywhere.
+- 2027-01-01, the owner: no model is trained. Objectives 6.4 and 6.5 are dropped; do not propose them again.
+- Finding eyes at one picture size was tuned to one person. Looking at eight sizes and asking for white beside the iris works for seven others too.

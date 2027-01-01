@@ -741,6 +741,16 @@ class Flow3D(unittest.TestCase):
         self.assertEqual(sorted(k for k in cond["inputs"] if k in A.MV_VIEWS), ["back", "front", "left", "right"])
         spec = json.load(open(os.path.join(self.root, "assets", "troll_001", "spec.json")))
         self.assertEqual(spec["source"]["used"], "views front, left, back, right")
+        # Several characters in one delivery, each in its own zip: the names are right, so say what to do.
+        many = os.path.join(self.tmp, "delivery.zip")
+        with zipfile.ZipFile(many, "w") as zf:
+            zf.write(z, "cast/troll.zip")
+            zf.write(z, "cast/ogre.zip")
+        rc, out = self.misa("--make3d", many)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("holds 2 zip file(s)", out)
+        self.assertIn("for example ogre.zip", out)
+        self.assertNotIn("_front.png", out)
         empty = os.path.join(self.tmp, "nothing")
         os.makedirs(empty)
         rc, out = self.misa("--make3d", empty)

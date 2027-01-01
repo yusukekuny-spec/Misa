@@ -121,6 +121,63 @@ def person(size=600, turn=0., cover=None, mouth="closed", liner=False, freckle=F
     return img.resize((size, size), Image.Resampling.LANCZOS), {n: (x/600, y/600) for n, (x, y) in truth.items()}
 
 
+class SmallHead(unittest.TestCase):
+    def setUp(self):
+        try:
+            import scipy
+            from tools import suggest_landmarks
+        except ImportError:
+            self.skipTest("Optional Pillow, NumPy and SciPy")
+        self.tool = suggest_landmarks
+
+    def small_head(self, brow=True, white="white", smile=False, size=1000):
+        """A head that fills a third of the picture, with heavy brows close over the eyes, a shaded nose and a shaded lower lip."""
+        from PIL import Image, ImageDraw
+        k = 3
+        img = Image.new("RGB", (1000*k, 1000*k), "#dcdce4")
+        d = ImageDraw.Draw(img)
+        el = lambda x, y, w, h, c: d.ellipse(((x-w)*k, (y-h)*k, (x+w)*k, (y+h)*k), fill=c)
+        for x in (355, 645):
+            el(x, 420, 22, 42, "#e0a878")
+            el(x, 420, 8, 24, "#8a5030")
+        el(500, 430, 140, 180, "#eab88c")
+        d.pieslice((350*k, 230*k, 650*k, 480*k), 180, 360, fill="#3a2c28")
+        d.rectangle((400*k, 330*k, 600*k, 420*k), fill="#eab88c")
+        for x in (435, 565):
+            if brow:
+                d.rectangle(((x-32)*k, 362*k, (x+32)*k, 378*k), fill="#2c2420")
+            el(x, 397, 27, 13, "#241a18")
+            el(x, 400, 24, 11, white)
+            el(x, 399, 11, 11, "#6a4430")
+            el(x, 399, 6, 6, "#1a1010")
+        el(500, 480, 22, 8, "#b87850")
+        half = 62 if smile else 40
+        d.rectangle(((500-half)*k, 516*k, (500+half)*k, 520*k), fill="#6a3428")
+        el(500, 540, 20, 4, "#c48a62")
+        out = Image.new("RGB", (1000, 1000), "#dcdce4")
+        out.paste(img.resize((size, size), Image.Resampling.LANCZOS), ((1000-size)//2, 400-int(.4*size)))
+        return out
+
+    def test_small_eyes_under_heavy_brows(self):
+        for size in (1000, 750):
+            pair = self.tool.pupil_pair(self.small_head(size=size))
+            for name, way in (("Right pupil", -1), ("Left pupil", 1)):
+                self.assertAlmostEqual(pair[name][0], .5+way*.065*size/1000, delta=.005)
+                self.assertAlmostEqual(pair[name][1], .399, delta=.005)
+
+    def test_without_white_nothing_is_an_eye(self):
+        self.assertEqual(self.tool.pupil_pair(self.small_head(white="#eab88c")), {})
+
+    def test_a_shaded_nose_and_lip_are_no_mouth(self):
+        for smile in (False, True):
+            image = self.small_head(smile=smile)
+            found, missing = self.tool.features(image, {"Right pupil": [.435, .399], "Left pupil": [.565, .399]})
+            half = .062 if smile else .04
+            self.assertAlmostEqual(found["Right mouth corner"][0][0], .5-half, delta=.008)
+            self.assertAlmostEqual(found["Left mouth corner"][0][1], .518, delta=.008)
+            self.assertAlmostEqual(found["Nose tip"][0][1], .48, delta=.01)
+
+
 class OtherPoints(unittest.TestCase):
     """A front view, turned a little, one eye behind hair, one mark on a cheek, strong eyeliner, open mouth."""
     def setUp(self):

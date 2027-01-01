@@ -17,13 +17,91 @@ import math
 from pathlib import Path
 
 
+ZOOMS = (1, 1.2, 1.4, 1.6, 1.8, 2, 2.2, 2.4)
+
+
 def pupil_pair(image):
-    """Return normalized pupil points in anatomical order, or an empty dict if uncertain."""
+    """Return normalized pupil points in anatomical order, or an empty dict if uncertain.
+
+    One size of the picture is not enough: small eyes blur, and a brow or an ear can look like an eye at a single size.
+    So the search runs at several sizes, and a place counts only if sizes agree and there is white beside the iris."""
+    import numpy as np
+    if min(image.size) < 128 or image.width != image.height:
+        return {}
+    image, width, groups = image.convert("RGBA"), image.width, []
+    votes = {}                  # the best place at a size counts full, the others a quarter
+    for middle in (.38, .46):
+        for zoom in ZOOMS:
+            side = int(width/zoom)
+            if side < 128:
+                continue
+            left, top = (width-side)//2, int(np.clip(middle*width-side/2, 0, width-side))
+            for rank, pair in enumerate(pairs_at_one_size(image.crop((left, top, left+side, top+side)))):
+                found = np.array(pair)*side/width+[left/width, top/width]
+                for group in groups:
+                    if np.hypot(*(np.median(group, axis=0)-found).T).max() < .09*(found[1, 0]-found[0, 0]):
+                        group.append(found)
+                        votes[id(group)] += .25 if rank else 1
+                        break
+                else:
+                    groups.append([found])
+                    votes[id(groups[-1])] = .25 if rank else 1
+    rated = []
+    for group in groups:
+        pair = np.median(group, axis=0)
+        white = white_beside(image, pair) if len(group) > 1 else 0
+        if white > .8:
+            rated.append((white*votes[id(group)], white, len(group), pair))
+    rated.sort(key=lambda r: -r[0])
+    if not rated:
+        return {}
+    _, white, seen, best = rated[0]
+    for _, other, times, pair in rated[1:]:
+        # Spots inside one eye are no second face.
+        if other > .85*white and times > .4*seen and np.hypot(*(pair-best).T).max() > .35*(best[1, 0]-best[0, 0]):
+            return {}                       # two places are as good as each other
+    return {name: [float(v) for v in point] for name, point in zip(("Right pupil", "Left pupil"), best)}
+
+
+def white_beside(image, pair):
+    """How much white lies on the four sides of two irises, 0 to 4: pale and with less colour than the skin below."""
+    import numpy as np
+    from PIL import Image
+    span = float(np.hypot(*(pair[1]-pair[0])))
+    # Only the surroundings of the eyes, 180 pixels from one to the other.
+    side = max(8, int(2.4*span*image.width))
+    left, top = (int(v) for v in pair.mean(axis=0)*image.width-side/2)
+    part = image.crop((left, top, left+side, top+side))
+    pair, size = (pair*image.width-[left, top])/side, 432
+    flat = Image.new("RGBA", part.size, (128, 128, 128, 255))
+    flat.alpha_composite(part)
+    small = flat.convert("RGB").resize((size, size), Image.Resampling.LANCZOS)
+    skin = skin_tone(small, {"Right pupil": pair[0], "Left pupil": pair[1]})
+    if skin is None:
+        return 0
+    tone = lab(small)
+    colour, base = np.hypot(tone[..., 1], tone[..., 2]), max(1, np.hypot(*skin[1:]))
+    total = 0
+    for x, y in (pair*size).astype(int):
+        for way in (-1, 1):
+            run, runs = [], []
+            for step in range(10, 80, 3):
+                at = slice(max(0, y-5), y+6), slice(max(0, x+way*step-3), max(0, x+way*step+4))
+                pale = 1-colour[at].mean()/base if tone[at].size and tone[at][..., 0].mean() > skin[0]-12 else 0
+                if pale > .2:
+                    run.append(pale)
+                elif run:
+                    runs, run = [*runs, run], []
+            # White that goes on and on is the backdrop beside an ear, not an eye.
+            total += max((max(r) for r in runs if len(r) < 15), default=0)
+    return float(total)
+
+
+def pairs_at_one_size(image):
+    """Pairs of dark spots that could be pupils with the picture at 400 pixels, best first, as ((x, y), (x, y)) from 0 to 1."""
     import numpy as np
     from PIL import Image
     size = 400
-    if min(image.size) < 128 or image.width != image.height:
-        return {}
     img = image.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
     lum = np.asarray(img.convert("L"), dtype=np.float32) / 255
     alpha = np.asarray(img.getchannel("A"), dtype=np.float32)
@@ -92,17 +170,11 @@ def pupil_pair(image):
                 continue
             score = .6*min(q,Q) + .2*(q+Q) - abs(y-Y)/span - .03*abs(r-R) + .5*(same-.7)
             pairs.append((score, x, y, X, Y, r+R))
-    if not pairs:
-        return {}
-    score, x, y, X, Y, wide = max(pairs)
-    if score < .38:
-        return {}
-    for other, a, b, A, B, thin in pairs:
-        # A smaller dark spot in a corner of the same eye is no second face.
-        apart = .35 if thin < .7*wide else .15
-        if other > .91*score and max(math.hypot(x-a,y-b), math.hypot(X-A,Y-B)) > apart*(X-x):
-            return {}
-    return {"Right pupil": [(x+.5)/size, (y+.5)/size], "Left pupil": [(X+.5)/size, (Y+.5)/size]}
+    chosen = []
+    for score, x, y, X, Y, _ in sorted(pairs, reverse=True):
+        if score >= .38 and all(max(math.hypot(x-a, y-b), math.hypot(X-A, Y-B)) > .15*(X-x) for a, b, A, B in chosen):
+            chosen.append((x, y, X, Y))
+    return [(((x+.5)/size, (y+.5)/size), ((X+.5)/size, (Y+.5)/size)) for x, y, X, Y in chosen[:4]]
 
 
 FEATURES = ("Right inner eye", "Right outer eye", "Left inner eye", "Left outer eye", "Nose tip", "Right mouth corner",
@@ -178,7 +250,10 @@ def features(image, pair):
         rows.append(dict(x=x, y=y, wide=np.ptp(x)/d, high=np.ptp(y)/d, u=(x.mean()-middle[0])/d, v=(y.mean()-middle[1])/d,
                          strength=float(np.quantile(near[y, x], .8))))
 
-    mouths = [r for r in rows if .15 < r["wide"] < .75 and r["high"] < .8*r["wide"] and .55 < r["v"] < 1.5 and abs(r["u"]) < .4]
+    mouths = [r for r in rows if .15 < r["wide"] < 1.05 and r["high"] < .8*r["wide"] and .55 < r["v"] < 1.5 and abs(r["u"]) < .4]
+    # A shaded nose is as wide as a small mouth. With something below where a mouth can be, the upper mark is the nose.
+    nose = [r for r in mouths if r["v"] < .78 and any(.12 < o["v"]-r["v"] and o["v"] > .8 and o["wide"] > .5*r["wide"] for o in mouths)]
+    mouths = [r for r in mouths if not any(r is n for n in nose)]
     mouth = max(mouths, key=lambda r: r["wide"]*min(r["strength"], 40), default=None)
     if mouth is None or any(r is not mouth and r["wide"] > .6*mouth["wide"] and abs(r["v"]-mouth["v"]) > .2 for r in mouths):
         why = "no mouth line stands out from the skin" if mouth is None else "more than one line could be the mouth"
@@ -217,7 +292,7 @@ def features(image, pair):
                 found["Chin"] = norm(c, r), .6
 
     top = mouth["v"]-.15 if mouth and "Upper lip" in found else .8
-    noses = [r for r in rows if r["wide"] < .2 and r["high"] < .25 and .25 < r["v"] < top and abs(r["u"]) < .3]
+    noses = nose if len(nose) == 1 else [r for r in rows if r["wide"] < .2 and r["high"] < .25 and .25 < r["v"] < top and abs(r["u"]) < .3]
     if len(noses) == 1:
         found["Nose tip"] = norm(noses[0]["x"].mean(), noses[0]["y"].mean()), .4
     else:

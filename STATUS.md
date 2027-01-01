@@ -1,5 +1,13 @@
 # Misa 0.2 engineering status
 
+## 0.2.0-alpha.10 (2027-01-01)
+
+| Area | State |
+|---|---|
+| Other characters | twelve picture sets of seven more people load and pass the picture checks; no 3D model made from them yet |
+| Face points | pupils right on all twelve and on three known sets; tuned on the same pictures, so new ones still need a look |
+| Training | dropped by the owner; the rules and the rehearsal stay as a record |
+
 ## 0.2.0-alpha.9 (2026-12-31)
 
 | Area | State |

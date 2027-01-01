@@ -1,5 +1,8 @@
 # Training: rules, rehearsal and what is still needed
 
+**Decided by the owner on 2027-01-01: no model is trained.** Training a look (6.4) and the hardware decision for it (6.5) are dropped. This page stays as a
+record.
+
 Nothing in Misa is trained on anybody's pictures. This page holds the rules a training would follow and the result of a rehearsal with people
 drawn from random numbers. Real training needs the owner's yes, pictures with training rights, and hardware.
 
