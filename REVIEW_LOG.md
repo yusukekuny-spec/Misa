@@ -582,3 +582,15 @@ Limit: the profile iris is still narrower than drawn.
 4. Whole figures beside the pictures: the waistband of one outfit was too narrow and was cut again after the picture.
 Not run: the ComfyUI and Blender checks, because `misa.py` changed in its version number only; anything on a graphics card.
 Still visible: narrow iris in exact profile, stiff hands in the resting pose, cloth pulled a little under a fully raised arm.
+
+## Round 47 (2027-01-01, 0.2.0-alpha.9, the owner on the neck)
+The owner saw fullness under the chin of the private character from the side. Right: the skin ran down from the chin to the throat and lay about
+5 mm lower than drawn. Only the private character changed; no program file did.
+1. The underside now runs flat and turns sharply into the throat. The neck was up to 9 mm too narrow on each side under the jaw; the hair at the nape
+   ended too low and had a light stripe; the neck strap had a kink.
+2. First version left a step at the nape and a jagged throat in the run. The step came from a hard limit of height; the jagged edge from weights
+   taken at the moved points instead of the old ones. Both were seen in pictures and fixed.
+3. `docs/CHANGES-0.2-alpha7-9.md`: every change since Alpha 6 in one document.
+Proof: outlines beside the pictures from the front, left and right; idle, walk, run and open mouth looked at; compatibility table, clean import, lighter
+copies and swinging hair checked again on the rebuilt files.
+Limit: the earlier comparisons looked at the face outline down to the chin only, which is why this was missed.
