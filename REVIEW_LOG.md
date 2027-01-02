@@ -639,3 +639,17 @@ The owner: people should be able to download everything themselves, because the 
 Proof: two new tests (right, cut, damaged, missing file, busy site, no network needed once the files are there); the real list made; the printed commands run on a processor and
 accepted by Misa; the real Godot zip downloaded by hand, checked and installed.
 Limits: the ROCm command was not run (no AMD card here). By hand it fetches the libraries of every AMD generation, several GB more than Misa's own way.
+
+## Round 52 (2027-01-02, 0.2.0-alpha.13, refused update and wrong picture model)
+1. Menu 7 in alpha.10 refused the new version on the owner's PC: seven test files failed. Cause: they need SciPy and, unlike the other files, did not
+   skip without it. Updates run the tests with the system's Python; only ComfyUI's Python in the Misa folder is sure to have SciPy. Reproduced: a
+   Python with NumPy and Pillow only gives the same seven files and the same test names. Fixed in the tests, which the old updater takes from the new version.
+   The faults were in the tests only: character making uses ComfyUI's Python, Blender and Godot, none of which changed.
+2. Setup saved the last file of a download set as the picture model, for Qwen-Image-Edit its VAE. Now the first, the model. A saved VAE or text
+   encoder is replaced by the model of its set when settings are read, or cleared when that model is not there.
+3. Found while checking: with such a helper file saved as the model, working out the start options stopped with an error, so the ComfyUI GUI, background
+   server and settings menus could stop. 3D work does not use that model and was not affected. Now a file without a model family counts as no model.
+4. Found while checking: on a PC whose Python has no NumPy at all, 26 more test files failed, so the update would be refused there too. They now skip.
+Proof: two new tests (three sets; repair of saved settings; helper file as model); alpha.10's own updater, on Python 3.14 with NumPy and Pillow only,
+tested this version and installed it (311 s); the whole suite passes on three Pythons: complete, NumPy and Pillow only (3.14), and bare.
+Not explained: the owner's GPU check shows fp32 matrix speed far below fp16. The 3D models run in fp16/bf16, and the 3D test itself was fast, so nothing was changed.

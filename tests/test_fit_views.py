@@ -1,6 +1,10 @@
 """tools/fit_views.py on a made-up head with known mistakes. Run: python3 -m unittest tests.test_fit_views"""
 import io
+import importlib.util
 import unittest
+
+if not all(importlib.util.find_spec(m) for m in ("numpy", "PIL", "scipy")):
+    raise unittest.SkipTest("Requires NumPy, Pillow and SciPy")     # Misa's own Python has them, the system's may not
 
 import numpy as np
 from PIL import Image

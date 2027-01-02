@@ -53,7 +53,7 @@ import webbrowser
 import zipfile
 import zlib
 
-MISA_VERSION = "0.2.0-alpha.12"
+MISA_VERSION = "0.2.0-alpha.13"
 MAX_DOWNLOAD = 4 * 2**30          # largest program download (portable Python is ~60 MB, ComfyUI tarballs ~30 MB)
 MAX_MODEL_DOWNLOAD = 40 * 2**30   # largest model file Misa will fetch (a Flux checkpoint is ~23 GB)
 NET_ERRORS = (OSError, ValueError, KeyError, IndexError, http.client.HTTPException)
@@ -617,7 +617,20 @@ def load_settings():
     s = Settings(raw if isinstance(raw, dict) else {})
     for p in s.problems:
         dbg("settings.json: " + p)
+    folder = str(s.get("model") or "").replace("\\", "/").split("/")
+    if len(folder) > 2 and folder[0] == "models" and folder[1] in ("vae", "text_encoders", "clip"):
+        s["model"] = owner_of_part(folder[-1])      # setup before alpha.13 saved the last file of a set, not its model
     return s
+
+
+def owner_of_part(name):
+    """The picture model on disk whose download set contains this VAE or text encoder, as a path under Misa, or ""."""
+    for item in STARTER:
+        if item["id"] not in STARTER_NOT_A_MODEL and any(os.path.basename(path) == name for _, path, _ in item["files"]):
+            main = os.path.join(PATHS.models, item["files"][0][2], os.path.basename(item["files"][0][1]))
+            if os.path.isfile(main):
+                return rel_to_root(main)
+    return ""
 
 
 def save_settings(s):
@@ -1511,7 +1524,7 @@ def compute_plan(settings, hw, mi):
     gpu = pick_gpu(hw)
     backend = effective_backend(settings, hw)
     fam_name = (mi or {}).get("family") or "sd15"
-    fam = family_spec(mi) if mi and fam_name in FAMILIES else FAMILIES.get(fam_name, FAMILIES["sd15"])
+    fam = family_spec(mi) if (mi or {}).get("family") in FAMILIES else FAMILIES.get(fam_name, FAMILIES["sd15"])
     notes, launch = [], []
     cpu_only = backend == "cpu" or not gpu
     dev_i, n_dev = best_torch_device(hw)
@@ -13192,7 +13205,8 @@ def setup_execute(settings, hw, plan, waiting=(), tools=None):
             else:
                 download_model_file(repo,path,folder,unattended=True)
         if key not in STARTER_NOT_A_MODEL:
-            switch_model(settings,rel_to_root(dest))
+            _,path,folder = item["files"][0]                    # the model itself comes first, then its helpers
+            switch_model(settings,rel_to_root(os.path.join(PATHS.models,folder,os.path.basename(path))))
             save_settings(settings)
         return True
     old = RT.noninteractive

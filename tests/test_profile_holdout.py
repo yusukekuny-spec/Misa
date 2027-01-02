@@ -3,6 +3,11 @@ import json
 import struct
 import unittest
 
+import importlib.util
+
+if not importlib.util.find_spec("numpy"):
+    raise unittest.SkipTest("Requires NumPy")
+
 from PIL import Image
 
 from tools.profile_holdout import digest, evaluate

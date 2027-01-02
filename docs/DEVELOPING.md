@@ -191,6 +191,8 @@ Unit tests and fakes hide real bugs. After a change to the engine, server, API o
 - A 3D self-fix is per PC (state `fixes_3d`), not per picture model: `remember_fix(..., scope="3d")`.
 
 ## Releasing
+Updates run the tests with the owner's system Python, which may lack NumPy, Pillow or SciPy. Test files that need one must skip without it. Before
+each release also run the suite with a `python3 -m venv` Python that has none of them, and one with only NumPy and Pillow.
 1. Bump `MISA_VERSION`. 2. `python3 tests/run_tests.py misa.py`, and the real-ComfyUI run above when engine code changed.
 3. Update `docs/WORKLOG-claude.md`, the changelog in `docs/FIRST-RUN.md`, and `README.md` if what Misa does changed.
 4. Commit (messages end with the session's attribution trailers) and push `main` of `yusukekuny-spec/Misa`. Installed

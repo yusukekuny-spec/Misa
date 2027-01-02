@@ -2,12 +2,13 @@ import importlib.util
 from pathlib import Path
 import unittest
 
+if not all(importlib.util.find_spec(m) for m in ("numpy", "PIL", "scipy")):
+    raise unittest.SkipTest("Requires NumPy, Pillow and SciPy")     # Misa's own Python has them, the system's may not
+
 import numpy as np
 
-HAVE = importlib.util.find_spec("scipy")
-if HAVE:
-    from tools import hairstyle, lod, refine
-    from tests.test_hairstyle import character
+from tools import hairstyle, lod, refine
+from tests.test_hairstyle import character
 
 
 def plate(n=21, seam=False, bump=0.):
@@ -26,7 +27,6 @@ def plate(n=21, seam=False, bump=0.):
     return points, faces, wedge
 
 
-@unittest.skipUnless(HAVE, "Requires SciPy")
 class Lod(unittest.TestCase):
     def run_plate(self, limit=.001, fixed=None, **k):
         p, f, w = plate(**k)

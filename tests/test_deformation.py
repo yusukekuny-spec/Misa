@@ -1,5 +1,9 @@
 """tools/deformation.py on a bending tube with known answers. Run: python3 -m unittest tests.test_deformation"""
+import importlib.util
 import unittest
+
+if not all(importlib.util.find_spec(m) for m in ("numpy", "PIL", "scipy")):
+    raise unittest.SkipTest("Requires NumPy, Pillow and SciPy")     # Misa's own Python has them, the system's may not
 
 import numpy as np
 

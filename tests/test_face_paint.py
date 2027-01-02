@@ -4,6 +4,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
+if not importlib.util.find_spec("numpy"):
+    raise unittest.SkipTest("Requires NumPy")
+
 import numpy as np
 from PIL import Image
 

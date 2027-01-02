@@ -93,6 +93,8 @@
   hairstyles that swap, a second body, compatibility table, large movements, finer cameras with a proof, face points from the side, shape fitting,
   frame times, a wider PC kit, a list of permitted uses and a rehearsal of training. `misa.py` changed in its version only. Checks: full suite;
   Godot 4.8 (REVIEW_LOG round 46).
+- 2027-01-02: 0.2.0-alpha.13, review round 52. The update from alpha.10 was refused on the owner's PC: seven test files needed SciPy, which a
+  system Python need not have. Also: setup saved the VAE of a set as the picture model.
 - 2027-01-01: 0.2.0-alpha.12, review round 51. The owner asked for a way to download everything by hand, because the setup did not look trustworthy.
   Checks: full suite; the printed commands and a hand-downloaded Godot run for real on a processor.
 - 2027-01-01: 0.2.0-alpha.11, review round 50. First setup on the owner's PC looked frozen: progress, full sizes, resumed downloads and the unfinished

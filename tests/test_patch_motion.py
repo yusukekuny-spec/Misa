@@ -1,5 +1,10 @@
 import unittest
 
+import importlib.util
+
+if not importlib.util.find_spec("numpy"):
+    raise unittest.SkipTest("Requires NumPy")
+
 import numpy as np
 
 from tools.hair_patch import split_with_attributes

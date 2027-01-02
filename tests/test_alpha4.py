@@ -166,6 +166,30 @@ class Alpha4(unittest.TestCase):
             a.setup_wizard(self.settings,dict(fingerprint="test"))
             self.assertEqual(execute.call_args[0][2],plan)
 
+    def test_setup_chooses_the_model_not_its_last_file(self):
+        import os
+        a = self.a
+        for key,main in (("qwen_edit","qwen_image_edit_2511_fp8mixed.safetensors"),("zimage","z_image_turbo_bf16.safetensors"),("sd15",None)):
+            item = next(s for s in a.STARTER if s["id"]==key)
+            self.settings["model"] = ""
+            with patch.object(a,"download_model_file",return_value=True), patch.object(a,"file_sha256",return_value=""):
+                a.setup_execute(self.settings,dict(fingerprint="test"),dict(tasks=[key],results={}))
+            self.assertEqual(os.path.basename(self.settings["model"]),main or os.path.basename(item["files"][0][1]))
+            self.assertIn(self.settings["model"].split("/")[1],("diffusion_models","checkpoints"))
+
+    def test_a_vae_saved_as_the_model_is_repaired(self):
+        import os
+        a = self.a
+        self.settings["model"] = "models/vae/qwen_image_vae.safetensors"
+        a.save_settings(self.settings)
+        self.assertEqual(a.load_settings()["model"],"")
+        main = os.path.join(a.PATHS.models,"diffusion_models","qwen_image_edit_2511_fp8mixed.safetensors")
+        os.makedirs(os.path.dirname(main),exist_ok=True)
+        open(main,"wb").close()
+        self.assertEqual(a.load_settings()["model"],"models/diffusion_models/qwen_image_edit_2511_fp8mixed.safetensors")
+        helper = dict(name="vae.safetensors",family=None,role="vae_qwen")       # a file without a family must not stop the GUI
+        self.assertEqual(a.compute_plan(self.settings,{},helper)["launch"],a.compute_plan(self.settings,{},None)["launch"])
+
     def test_setup_shows_the_file_and_asks_nothing(self):
         import contextlib, io
         a = self.a

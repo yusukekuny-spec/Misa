@@ -5,6 +5,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+if not importlib.util.find_spec("numpy"):
+    raise unittest.SkipTest("Requires NumPy")
+
 import numpy as np
 
 HAVE = importlib.util.find_spec("scipy") and importlib.util.find_spec("PIL")

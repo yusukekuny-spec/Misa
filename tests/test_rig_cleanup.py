@@ -1,6 +1,11 @@
 import json
 import struct
 import unittest
+import importlib.util
+
+if not importlib.util.find_spec("numpy"):
+    raise unittest.SkipTest("Requires NumPy")
+
 import numpy as np
 
 from tools.audit_neck_blender import inspect_mesh

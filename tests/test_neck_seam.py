@@ -1,3 +1,4 @@
+import importlib.util
 import unittest
 
 from tools.neck_seam import neck_loop
@@ -36,6 +37,7 @@ class NeckSeamTests(unittest.TestCase):
             neck_loop(ring() + ring(5), [0, 1, 2, 6, 7, 8])
 
 
+@unittest.skipUnless(importlib.util.find_spec("numpy"), "Requires NumPy")
 class TaperedNeckTests(unittest.TestCase):
     def setUp(self):
         from tools.neck_seam import neck_changes

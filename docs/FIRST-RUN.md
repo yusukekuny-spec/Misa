@@ -126,6 +126,10 @@ PC, Misa offers to tune again.
 
 # Changelog
 
+## New in 0.2.0-alpha.13
+- Menu 7 no longer refuses the update on a PC whose own Python has NumPy and Pillow but not SciPy.
+- Setup no longer saves a helper file (`qwen_image_vae.safetensors`) as the picture model. An earlier wrong choice is corrected at the next start.
+
 ## New in 0.2.0-alpha.12
 - Setup names every place it downloads from, and lets you choose: Misa downloads everything, or you do it yourself.
 - Yourself: Misa writes `downloads/DOWNLOADS.html` with a link, size and checksum for each model, Blender and Godot. Put the files into `downloads/`

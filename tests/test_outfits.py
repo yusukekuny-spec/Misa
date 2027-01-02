@@ -1,7 +1,11 @@
 """tools/assemble.py and tools/outfits.py on a small made-up character. Run: python3 tests/test_outfits.py"""
 import sys
+import importlib.util
 import unittest
 from pathlib import Path
+
+if not all(importlib.util.find_spec(m) for m in ("numpy", "PIL", "scipy")):
+    raise unittest.SkipTest("Requires NumPy, Pillow and SciPy")     # Misa's own Python has them, the system's may not
 
 import numpy as np
 

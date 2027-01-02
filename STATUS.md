@@ -1,5 +1,9 @@
 # Misa 0.2 engineering status
 
+## 0.2.0-alpha.13 (2027-01-02)
+
+Updates install on a PC without SciPy in its system Python; setup chooses the picture model itself, not its VAE.
+
 ## 0.2.0-alpha.12 (2027-01-01)
 
 Setup can work with files the owner downloads by hand, and names its sources.

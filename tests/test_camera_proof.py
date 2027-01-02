@@ -1,5 +1,9 @@
 """tools/camera_proof.py on a small made-up character. Run: python3 -m unittest tests.test_camera_proof"""
+import importlib.util
 import unittest
+
+if not all(importlib.util.find_spec(m) for m in ("numpy", "PIL", "scipy")):
+    raise unittest.SkipTest("Requires NumPy, Pillow and SciPy")     # Misa's own Python has them, the system's may not
 
 import numpy as np
 
